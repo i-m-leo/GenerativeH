@@ -5,6 +5,9 @@
 [![JAX + Equinox](https://img.shields.io/badge/JAX-Equinox_%2B_e3nn--jax-9C27B0)](https://github.com/patrick-kidger/equinox)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](pyproject.toml)
 
+> [!NOTE]
+> **100% AI 自动开发说明**：本项目完全由 AI 从零人类代码自动开发完成（仓库中没有任何一行人类手写代码），基于开发者的领域知识、现有学术论文与开源项目构建，主要目的是验证神经网络架构想法与提升模型效率。
+
 **GenerativeH**（*Generative Construction of First-Principles Hamiltonians*）是一个面向**三维周期性晶体体系**的现代化开源机器学习密度泛函理论（DFT）哈密顿量框架。项目融合了 [**EquiformerV3**](https://github.com/atomicarchitects/equiformer_v3)（`arXiv:2604.09130`）的局部坐标 $SO(2)$ 降维算子、跨阶次合并归一化（Merged LayerNorm）、平滑多项式截断注意力及球面网格激活技术，与 [**DeepH-2**](https://arxiv.org/abs/2401.17015) 的节点-边双流局部坐标等变 Transformer（ELCT）及 [**DeepH-E3**](https://github.com/Xiaoxun-Gong/DeepH-E3) 的 Wigner-Eckart 轨道张量重构架构。
 
 ## 核心特性
