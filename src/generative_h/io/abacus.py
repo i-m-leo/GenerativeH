@@ -228,7 +228,7 @@ def load_abacus_directory(
     job_dir: str | Path,
     *,
     cutoff: float = 8.7,
-    species_table: Sequence[int] = (6,),
+    species_table: Sequence[int] | None = None,
     out_subdir: str = "OUT.ABACUS",
     dtype: jnp.dtype = jnp.float64,
 ) -> AbacusSample:
@@ -244,6 +244,9 @@ def load_abacus_directory(
         log_path = out_dir / "running_get_S.log"
     structure, elem_orbitals, nspin = _parse_abacus_log(log_path)
     spinful = nspin == 4
+    resolved_species = (
+        tuple(sorted(elem_orbitals.keys())) if species_table is None else tuple(species_table)
+    )
 
     sr_path = out_dir / "data-SR-sparse_SPIN0.csr"
     if not sr_path.exists():
@@ -256,7 +259,7 @@ def load_abacus_directory(
     graph = build_periodic_graph(
         structure=structure,
         cutoff=cutoff,
-        species_table=species_table,
+        species_table=resolved_species,
         dtype=dtype,
     )
 
@@ -384,7 +387,7 @@ def load_deeph_hdf5(
     data_dir: str | Path,
     *,
     cutoff: float = 8.7,
-    species_table: Sequence[int] = (6,),
+    species_table: Sequence[int] | None = None,
     dtype: jnp.dtype = jnp.float64,
 ) -> AbacusSample:
     """Load a DeepH-dock / EquiHam HDF5 directory (`info.json`, `hamiltonian.h5`, `overlap.h5`)."""
@@ -400,6 +403,9 @@ def load_deeph_hdf5(
         int(k): tuple(int(x) for x in v) for k, v in info["elements_orbital_map"].items()
     }
     spinful = bool(info["spinful"])
+    resolved_species = (
+        tuple(sorted(elem_orbitals.keys())) if species_table is None else tuple(species_table)
+    )
 
     with h5py.File(dpath / "overlap.h5", "r") as sf:
         s_pairs = sf["atom_pairs"][:]
@@ -413,7 +419,7 @@ def load_deeph_hdf5(
         h_entries = hf["entries"][:]
 
     graph = build_periodic_graph(
-        structure=structure, cutoff=cutoff, species_table=species_table, dtype=dtype
+        structure=structure, cutoff=cutoff, species_table=resolved_species, dtype=dtype
     )
     d_orb = int(s_shapes[0, 0])
     dtype = np.complex128 if spinful else np.float64
@@ -469,7 +475,7 @@ def load_sample_auto(
     path: str | Path,
     *,
     cutoff: float = 8.7,
-    species_table: Sequence[int] = (6,),
+    species_table: Sequence[int] | None = None,
     dtype: jnp.dtype = jnp.float64,
 ) -> AbacusSample:
     """Auto-detect and load either a DeepH HDF5 folder (`info.json`) or raw ABACUS folder."""

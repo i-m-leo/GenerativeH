@@ -12,6 +12,7 @@ from generative_h.symmetry import (
     TimeReversalIrrep,
     TimeReversalIrreps,
     abacus_to_standard_block,
+    openmx_to_standard_block,
     physical_spherical_harmonics,
     physical_wigner_d,
     standard_to_abacus_block,
@@ -94,3 +95,20 @@ def test_time_reversal_irreps_and_spinor_soc_converter() -> None:
         -np.asarray(h_odd),
         atol=1e-14,
     )
+
+
+def test_openmx_basis_permutation_preserves_spectrum() -> None:
+    """Verify OpenMX -> physical real SH transform is orthogonal and matches physical Y_lm order."""
+    rng = np.random.default_rng(11)
+    ls = (0, 0, 0, 1, 1, 2, 2)  # s3p2d2 (19 orbitals, e.g. MoTe2)
+    h_raw = rng.normal(size=(19, 19))
+    h_raw = 0.5 * (h_raw + h_raw.T)
+    h_std = openmx_to_standard_block(h_raw, ls, ls, spinful=False)
+    np.testing.assert_allclose(
+        np.linalg.eigvalsh(h_std), np.linalg.eigvalsh(h_raw), atol=1e-13
+    )
+    # Check p-shell [px, py, pz] -> [py, pz, px]
+    u = np.array([0.3, -0.5, 0.8])
+    s_openmx = np.outer(np.array([1.0]), u)
+    s_std = openmx_to_standard_block(s_openmx, (0,), (1,), spinful=False)
+    np.testing.assert_allclose(s_std[0], np.array([u[1], u[2], u[0]]), atol=1e-15)

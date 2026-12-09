@@ -14,7 +14,14 @@ import numpy as np
 from generative_h.io.abacus import load_sample_auto
 from generative_h.model import GenerativeHConfig, GenerativeHModel
 from generative_h.physics.band import compute_band_structure, plot_band_comparison
-from generative_h.train import TrainConfig, evaluate_samples, train_generative_h
+from generative_h.train import (
+    TrainConfig,
+    compute_shape_buckets,
+    evaluate_samples,
+    evaluate_species_pairs,
+    predict_sample,
+    train_generative_h,
+)
 
 # Enable x64 capability in JAX and full IEEE matmul precision so training defaults to
 # strict float64 (protecting high-symmetry k-space band degeneracies such as Dirac cones),
@@ -30,9 +37,23 @@ def _default_dataset_dir() -> Path:
     return Path("data/graphene_abacus_16")
 
 
+def _infer_global_species_table(dataset_dir: Path, sample_names: list[str]) -> tuple[int, ...] | None:
+    """Scan DeepH `info.json` files (when present) to build a consistent global `species_table`."""
+    species: set[int] = set()
+    found_info = False
+    for name in sample_names:
+        info_path = dataset_dir / name / "info.json"
+        if info_path.exists():
+            found_info = True
+            info = json.loads(info_path.read_text(encoding="utf-8"))
+            species.update(int(k) for k in info["elements_orbital_map"].keys())
+            species.update(int(z) for z in info.get("atomic_numbers", []))
+    return tuple(sorted(species)) if (found_info and species) else None
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Train GenerativeH (SO(2)/O(2) Equivariant Hamiltonian Transformer) and plot bands."
+        description="Train GenerativeH (SO(2)/O(2) Equivariant Hamiltonian Transformer) and evaluate."
     )
     parser.add_argument(
         "--dataset-dir",
@@ -46,15 +67,52 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default="float64",
         help="Training tensor precision: 'float64' (default, protects exact k-space degeneracies) or 'float32'.",
     )
+    # Model architecture hyperparameters
     parser.add_argument("--activation-mode", choices=["strict", "s2"], default="strict")
     parser.add_argument("--c-model", type=int, default=32)
     parser.add_argument("--num-layers", type=int, default=3)
     parser.add_argument("--num-heads", type=int, default=4)
     parser.add_argument("--ffn-hidden", type=int, default=48)
+    parser.add_argument("--lmax", type=int, default=None, help="Override lmax (default: 2*max_l [+1 if SOC]).")
+    parser.add_argument("--num-radial-basis", type=int, default=24)
+    parser.add_argument("--radial-dim", type=int, default=48)
     parser.add_argument("--cutoff", type=float, default=8.7)
+
+    # Optimization & scheduling hyperparameters
     parser.add_argument("--epochs", type=int, default=350)
     parser.add_argument("--lr", type=float, default=2.8e-3)
+    parser.add_argument("--min-lr", type=float, default=2.0e-5)
+    parser.add_argument("--weight-decay", type=float, default=1e-5)
+    parser.add_argument("--grad-clip-norm", type=float, default=1.0)
+    parser.add_argument("--huber-delta", type=float, default=0.05)
+    parser.add_argument("--mae-loss-weight", type=float, default=0.35)
+    parser.add_argument(
+        "--onsite-loss-weight",
+        type=float,
+        default=0.0,
+        help="Explicit weight for balanced on-site vs off-site loss (>0 enables separate mean balance).",
+    )
+    parser.add_argument("--scheduler", choices=["cosine", "plateau"], default="cosine")
+    parser.add_argument("--lr-factor", type=float, default=0.5)
+    parser.add_argument("--lr-patience", type=int, default=5)
+    parser.add_argument("--lr-min-rel-delta", type=float, default=0.01)
+    parser.add_argument("--warmup-epochs", type=int, default=5)
+    parser.add_argument("--num-buckets", type=int, default=4)
+    parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--log-every", type=int, default=25)
+
+    # Transfer learning & evaluation
+    parser.add_argument(
+        "--init-checkpoint",
+        type=Path,
+        default=None,
+        help="Optional pretrained Equinox `.eqx` checkpoint to fine-tune (full-parameter transfer learning).",
+    )
+    parser.add_argument(
+        "--skip-band-plot",
+        action="store_true",
+        help="Skip built-in band plot generation (useful for large supercells evaluated by external scripts).",
+    )
     parser.add_argument(
         "--output-dir",
         type=Path,
@@ -70,30 +128,63 @@ def main(argv: list[str] | None = None) -> dict:
     args.output_dir.mkdir(parents=True, exist_ok=True)
 
     devices = jax.devices()
-    print(f"JAX backend: {jax.default_backend()} | devices: {devices} | train dtype: {args.dtype}")
+    print(
+        f"JAX backend: {jax.default_backend()} | devices: {devices} | train dtype: {args.dtype}",
+        flush=True,
+    )
 
     splits = json.loads((args.dataset_dir / "splits.json").read_text(encoding="utf-8"))
+    val_key = "val" if "val" in splits else "validation"
+    train_names = list(splits["train"])
+    val_names = list(splits.get(val_key, []))
+    test_names = list(splits.get("test", []))
+
+    global_species = _infer_global_species_table(
+        args.dataset_dir, train_names + val_names + test_names
+    )
+
     train_samples = [
-        load_sample_auto(args.dataset_dir / name, cutoff=args.cutoff, dtype=dtype)
-        for name in splits["train"]
+        load_sample_auto(
+            args.dataset_dir / name,
+            cutoff=args.cutoff,
+            species_table=global_species,
+            dtype=dtype,
+        )
+        for name in train_names
     ]
     val_samples = [
-        load_sample_auto(args.dataset_dir / name, cutoff=args.cutoff, dtype=dtype)
-        for name in splits["val"]
+        load_sample_auto(
+            args.dataset_dir / name,
+            cutoff=args.cutoff,
+            species_table=global_species,
+            dtype=dtype,
+        )
+        for name in val_names
     ]
     test_samples = [
-        load_sample_auto(args.dataset_dir / name, cutoff=args.cutoff, dtype=dtype)
-        for name in splits["test"]
+        load_sample_auto(
+            args.dataset_dir / name,
+            cutoff=args.cutoff,
+            species_table=global_species,
+            dtype=dtype,
+        )
+        for name in test_names
     ]
     print(
-        f"Loaded {len(train_samples)} train, {len(val_samples)} val, {len(test_samples)} test crystals."
+        f"Loaded {len(train_samples)} train, {len(val_samples)} val, {len(test_samples)} test crystals.",
+        flush=True,
     )
 
     # Infer species & orbital shells directly from the dataset
     first = train_samples[0]
-    species_table = tuple(sorted(first.element_orbitals.keys()))
+    species_table = (
+        global_species
+        if global_species is not None
+        else tuple(sorted(first.element_orbitals.keys()))
+    )
     shell_ls = first.element_orbitals[species_table[0]]
-    lmax = 2 * max(shell_ls) + (1 if first.spinful else 0)
+    min_lmax = 2 * max(shell_ls) + (1 if first.spinful else 0)
+    lmax = min_lmax if args.lmax is None else int(args.lmax)
 
     model_cfg = GenerativeHConfig(
         shell_ls=shell_ls,
@@ -103,102 +194,218 @@ def main(argv: list[str] | None = None) -> dict:
         num_layers=args.num_layers,
         num_heads=args.num_heads,
         ffn_hidden=args.ffn_hidden,
+        num_radial_basis=args.num_radial_basis,
+        radial_dim=args.radial_dim,
         cutoff=args.cutoff,
         activation_mode=args.activation_mode,
         spinful_soc=first.spinful,
     )
-    model = GenerativeHModel(model_cfg, dtype=dtype, key=jax.random.PRNGKey(2026))
+    model = GenerativeHModel(model_cfg, dtype=dtype, key=jax.random.PRNGKey(2026 + args.seed))
+
+    if args.init_checkpoint is not None:
+        model = eqx.tree_deserialise_leaves(args.init_checkpoint, model)
+        print(f"Loaded pretrained weights from {args.init_checkpoint}", flush=True)
 
     all_leaves = sum(
         x.size for x in jax.tree_util.tree_leaves(eqx.filter(model, eqx.is_inexact_array))
     )
     frozen_cg = sum(
         t.size
-        for proj in (model.head.onsite_ls0_even, model.head.offsite_ls0_even)
+        for proj in (
+            model.head.onsite_ls0_even,
+            model.head.offsite_ls0_even,
+            model.head.onsite_ls1_even,
+            model.head.offsite_ls1_even,
+            model.head.onsite_ls0_odd,
+            model.head.offsite_ls0_odd,
+            model.head.onsite_ls1_odd,
+            model.head.offsite_ls1_odd,
+        )
+        if proj is not None
         for t in proj.cg_tensors
     )
     trainable_params = all_leaves - frozen_cg
     print(
-        f"GenerativeHModel initialized (mode={args.activation_mode!r}, "
-        f"lmax={lmax}, trainable_params={trainable_params:,})."
+        f"GenerativeHModel initialized (species={species_table}, shells={shell_ls}, "
+        f"mode={args.activation_mode!r}, lmax={lmax}, c_model={args.c_model}, "
+        f"layers={args.num_layers}, trainable_params={trainable_params:,}).",
+        flush=True,
     )
 
+    ckpt_path = args.output_dir / "best_model.eqx"
     train_cfg = TrainConfig(
         epochs=args.epochs,
         learning_rate=args.lr,
+        min_learning_rate=args.min_lr,
+        weight_decay=args.weight_decay,
+        grad_clip_norm=args.grad_clip_norm,
+        huber_delta=args.huber_delta,
+        mae_loss_weight=args.mae_loss_weight,
+        onsite_loss_weight=args.onsite_loss_weight,
+        scheduler=args.scheduler,
+        lr_factor=args.lr_factor,
+        lr_patience=args.lr_patience,
+        lr_min_rel_delta=args.lr_min_rel_delta,
+        warmup_epochs=args.warmup_epochs,
+        num_buckets=args.num_buckets,
+        init_onsite_bias=(args.init_checkpoint is None),
+        checkpoint_path=ckpt_path,
         log_every=args.log_every,
+        seed=args.seed,
     )
     trained_model, history = train_generative_h(model, train_samples, val_samples, train_cfg)
-
-    ckpt_path = args.output_dir / "best_model.eqx"
     eqx.tree_serialise_leaves(ckpt_path, trained_model)
 
-    test_metrics = evaluate_samples(trained_model, test_samples)
-    eq_sample = test_samples[0]
-    eq_metrics = evaluate_samples(trained_model, [eq_sample])
+    @eqx.filter_jit
+    def _jit_eval(m: GenerativeHModel, g):
+        return m(g)
 
-    pred_on_eq, pred_off_eq = trained_model(eq_sample.graph)
-    dft_band = compute_band_structure(
-        eq_sample.structure,
-        eq_sample.graph,
-        eq_sample.h_onsite,
-        eq_sample.h_offsite,
-        eq_sample.s_onsite,
-        eq_sample.s_offsite,
-        points_per_segment=61,
-    )
-    pred_band = compute_band_structure(
-        eq_sample.structure,
-        eq_sample.graph,
-        np.asarray(pred_on_eq, dtype=np.float64),
-        np.asarray(pred_off_eq, dtype=np.float64),
-        eq_sample.s_onsite,
-        eq_sample.s_offsite,
-        points_per_segment=61,
+    eval_buckets = compute_shape_buckets(
+        list(train_samples) + list(val_samples) + list(test_samples),
+        num_buckets=args.num_buckets,
     )
 
-    band_mae_6_mev = float(
-        np.mean(np.abs(pred_band.eigenvalues_ev[:, :6] - dft_band.eigenvalues_ev[:, :6])) * 1e3
+    val_metrics = (
+        evaluate_samples(trained_model, val_samples, jit_eval_fn=_jit_eval, buckets=eval_buckets)
+        if val_samples
+        else None
     )
-    k_pos = pred_band.tick_positions[2]
-    k_idx = int(np.argmin(np.abs(pred_band.k_dist - k_pos)))
-    dirac_gap_pred_mev = float(
-        abs(pred_band.eigenvalues_ev[k_idx, 4] - pred_band.eigenvalues_ev[k_idx, 3]) * 1e3
+    test_metrics = (
+        evaluate_samples(trained_model, test_samples, jit_eval_fn=_jit_eval, buckets=eval_buckets)
+        if test_samples
+        else val_metrics
+    )
+    test_pair_metrics = (
+        evaluate_species_pairs(
+            trained_model, test_samples, jit_eval_fn=_jit_eval, buckets=eval_buckets
+        )
+        if test_samples
+        else {}
+    )
+    val_pair_metrics = (
+        evaluate_species_pairs(
+            trained_model, val_samples, jit_eval_fn=_jit_eval, buckets=eval_buckets
+        )
+        if val_samples
+        else {}
     )
 
-    plot_path = args.output_dir / "graphene_band_comparison.png"
-    subtitle = (
-        f"Held-out Equilibrium Graphene | H MAE: {eq_metrics.overall_mae_mev:.2f} meV "
-        f"(On-site: {eq_metrics.onsite_mae_mev:.2f} meV, Off-site: {eq_metrics.offsite_mae_mev:.2f} meV) | "
-        f"Valence+π* Band MAE: {band_mae_6_mev:.2f} meV"
-    )
-    plot_band_comparison(
-        dft_band=dft_band,
-        pred_band=pred_band,
-        output_path=plot_path,
-        title="Periodic Monolayer Graphene Band Structure: ABACUS DFT vs. GenerativeH",
-        subtitle_metrics=subtitle,
-    )
-
-    summary = {
+    summary: dict = {
         "backend": jax.default_backend(),
         "dtype": args.dtype,
+        "species_table": list(species_table),
+        "shell_ls": list(shell_ls),
         "activation_mode": args.activation_mode,
+        "c_model": args.c_model,
+        "num_layers": args.num_layers,
+        "num_heads": args.num_heads,
+        "ffn_hidden": args.ffn_hidden,
+        "lmax": lmax,
+        "num_radial_basis": args.num_radial_basis,
+        "radial_dim": args.radial_dim,
+        "cutoff": args.cutoff,
+        "scheduler": args.scheduler,
+        "lr": args.lr,
+        "min_lr": args.min_lr,
+        "onsite_loss_weight": args.onsite_loss_weight,
         "trainable_params": trainable_params,
         "epochs": args.epochs,
-        "test_overall_mae_mev": test_metrics.overall_mae_mev,
-        "test_overall_rmse_mev": test_metrics.overall_rmse_mev,
-        "equilibrium_h_mae_mev": eq_metrics.overall_mae_mev,
-        "equilibrium_band_mae_6bands_mev": band_mae_6_mev,
-        "equilibrium_dirac_splitting_mev": dirac_gap_pred_mev,
         "checkpoint": str(ckpt_path),
-        "band_plot": str(plot_path),
-        "history_tail": history[-3:],
     }
+
+    if val_metrics is not None:
+        summary.update(
+            {
+                "val_overall_mae_mev": val_metrics.overall_mae_mev,
+                "val_onsite_mae_mev": val_metrics.onsite_mae_mev,
+                "val_offsite_mae_mev": val_metrics.offsite_mae_mev,
+                "val_overall_rmse_mev": val_metrics.overall_rmse_mev,
+                "val_max_error_mev": val_metrics.max_error_mev,
+                "val_species_pairs": val_pair_metrics,
+            }
+        )
+    if test_metrics is not None:
+        summary.update(
+            {
+                "test_overall_mae_mev": test_metrics.overall_mae_mev,
+                "test_onsite_mae_mev": test_metrics.onsite_mae_mev,
+                "test_offsite_mae_mev": test_metrics.offsite_mae_mev,
+                "test_overall_rmse_mev": test_metrics.overall_rmse_mev,
+                "test_max_error_mev": test_metrics.max_error_mev,
+                "test_species_pairs": test_pair_metrics,
+            }
+        )
+
+    # Built-in Graphene band plot (for canonical 2-atom Carbon graphene benchmark)
+    is_graphene_benchmark = (
+        not args.skip_band_plot
+        and bool(test_samples)
+        and species_table == (6,)
+        and test_samples[0].structure.num_atoms == 2
+    )
+    if is_graphene_benchmark:
+        eq_sample = test_samples[0]
+        eq_metrics = evaluate_samples(
+            trained_model, [eq_sample], jit_eval_fn=_jit_eval, buckets=eval_buckets
+        )
+        pred_on_eq, pred_off_eq = predict_sample(
+            trained_model, eq_sample, jit_eval_fn=_jit_eval, buckets=eval_buckets
+        )
+        dft_band = compute_band_structure(
+            eq_sample.structure,
+            eq_sample.graph,
+            eq_sample.h_onsite,
+            eq_sample.h_offsite,
+            eq_sample.s_onsite,
+            eq_sample.s_offsite,
+            points_per_segment=61,
+        )
+        pred_band = compute_band_structure(
+            eq_sample.structure,
+            eq_sample.graph,
+            np.asarray(pred_on_eq, dtype=np.float64),
+            np.asarray(pred_off_eq, dtype=np.float64),
+            eq_sample.s_onsite,
+            eq_sample.s_offsite,
+            points_per_segment=61,
+        )
+        band_mae_6_mev = float(
+            np.mean(np.abs(pred_band.eigenvalues_ev[:, :6] - dft_band.eigenvalues_ev[:, :6])) * 1e3
+        )
+        k_pos = pred_band.tick_positions[2]
+        k_idx = int(np.argmin(np.abs(pred_band.k_dist - k_pos)))
+        dirac_gap_pred_mev = float(
+            abs(pred_band.eigenvalues_ev[k_idx, 4] - pred_band.eigenvalues_ev[k_idx, 3]) * 1e3
+        )
+        plot_path = args.output_dir / "graphene_band_comparison.png"
+        subtitle = (
+            f"Held-out Equilibrium Graphene | H MAE: {eq_metrics.overall_mae_mev:.2f} meV "
+            f"(On-site: {eq_metrics.onsite_mae_mev:.2f} meV, Off-site: {eq_metrics.offsite_mae_mev:.2f} meV) | "
+            f"Valence+π* Band MAE: {band_mae_6_mev:.2f} meV"
+        )
+        plot_band_comparison(
+            dft_band=dft_band,
+            pred_band=pred_band,
+            output_path=plot_path,
+            title="Periodic Monolayer Graphene Band Structure: ABACUS DFT vs. GenerativeH",
+            subtitle_metrics=subtitle,
+        )
+        summary.update(
+            {
+                "equilibrium_h_mae_mev": eq_metrics.overall_mae_mev,
+                "equilibrium_band_mae_6bands_mev": band_mae_6_mev,
+                "equilibrium_dirac_splitting_mev": dirac_gap_pred_mev,
+                "band_plot": str(plot_path),
+            }
+        )
+
+    summary["history"] = history
     metrics_path = args.output_dir / "eval_metrics.json"
     metrics_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
-    print("\n=== GenerativeH Evaluation Summary ===")
-    print(json.dumps(summary, indent=2))
+    print("\n=== GenerativeH Evaluation Summary ===", flush=True)
+    summary_print = {k: v for k, v in summary.items() if k != "history"}
+    summary_print["history_tail"] = history[-3:]
+    print(json.dumps(summary_print, indent=2), flush=True)
     return summary
 
 

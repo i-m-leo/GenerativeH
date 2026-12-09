@@ -211,6 +211,53 @@ def standard_to_abacus_block(
     return reshaped.transpose((0, 2, 1, 3)).reshape((2 * n1, 2 * n2))
 
 
+def openmx_orbital_perm(orbital_ls: Sequence[int]) -> np.ndarray:
+    """Return index permutation from native OpenMX real SH order to standard physical real SH.
+
+    OpenMX orders real spherical harmonics without Condon-Shortley phase as:
+      - `l = 0`: `[s]` -> `[0]`
+      - `l = 1`: `[px, py, pz]` -> standard `[py, pz, px]` (`[1, 2, 0]`)
+      - `l = 2`: `[3z^2-r^2, x^2-y^2, xy, xz, yz]` -> standard `[xy, yz, 3z^2-r^2, xz, x^2-y^2]`
+                 (`[2, 4, 0, 3, 1]`)
+      - `l = 3`: `[z(5z^2-3r^2), x(5z^2-r^2), y(5z^2-r^2), z(x^2-y^2), xyz, x(x^2-3y^2), y(3x^2-y^2)]`
+                 -> standard `m = -3..+3` (`[6, 4, 2, 0, 1, 3, 5]`)
+    All signs are `+1`, matching DeepH-E3 `Rotate.Us_openmx2wiki` and `physical_spherical_harmonics`.
+    """
+    perm_table: dict[int, list[int]] = {
+        0: [0],
+        1: [1, 2, 0],
+        2: [2, 4, 0, 3, 1],
+        3: [6, 4, 2, 0, 1, 3, 5],
+    }
+    indices: list[np.ndarray] = []
+    offset = 0
+    for l in orbital_ls:
+        if l not in perm_table:
+            raise ValueError(f"Unsupported OpenMX angular momentum shell l={l}")
+        indices.append(offset + np.array(perm_table[l], dtype=np.int64))
+        offset += 2 * l + 1
+    return np.concatenate(indices, axis=0)
+
+
+def openmx_to_standard_block(
+    block: np.ndarray,
+    ls_row: Sequence[int],
+    ls_col: Sequence[int],
+    spinful: bool = False,
+) -> np.ndarray:
+    """Transform a native OpenMX orbital block into standard physical real SH order."""
+    idx1 = openmx_orbital_perm(ls_row)
+    idx2 = openmx_orbital_perm(ls_col)
+    if not spinful:
+        return block[idx1, :][:, idx2]
+    n1, n2 = len(idx1), len(idx2)
+    if block.shape != (2 * n1, 2 * n2):
+        raise ValueError(f"Expected spinful block shape {(2 * n1, 2 * n2)}, got {block.shape}")
+    full_idx1 = np.concatenate([idx1, n1 + idx1])
+    full_idx2 = np.concatenate([idx2, n2 + idx2])
+    return block[full_idx1, :][:, full_idx2]
+
+
 # ---------------------------------------------------------------------------
 # Reserved E(3) x {I, T} Time-Reversal & Spin-Orbit Coupling (SOC) Interface
 # (Reference: He Li PhD Dissertation Ch. 4, xDeepH; Gong et al. DeepH-E3)
