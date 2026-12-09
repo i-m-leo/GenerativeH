@@ -1,0 +1,29 @@
+# Byte-compiled / caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Distribution / packaging
+build/
+dist/
+*.egg-info/
+.eggs/
+
+# Virtual environments
+.venv/
+venv/
+ENV/
+
+# Checkpoints & local training outputs
+checkpoints/
+outputs/
+*.eqx
+wandb/
+
+# OS / IDE metadata
+.DS_Store
+.idea/
+.vscode/

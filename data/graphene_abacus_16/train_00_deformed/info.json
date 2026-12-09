@@ -1,0 +1,49 @@
+{
+  "atoms_quantity": 2,
+  "orbits_quantity": 26,
+  "orthogonal_basis": false,
+  "spinful": false,
+  "fermi_energy_eV": -1.5865032964,
+  "elements_orbital_map": {
+    "6": [
+      0,
+      0,
+      1,
+      1,
+      2
+    ]
+  },
+  "lattice_angstrom": [
+    [
+      2.42002,
+      -0.0024151,
+      0.0
+    ],
+    [
+      -1.2121,
+      2.1461,
+      0.0
+    ],
+    [
+      0.0,
+      0.0,
+      15.0
+    ]
+  ],
+  "atomic_numbers": [
+    6,
+    6
+  ],
+  "cart_coords_angstrom": [
+    [
+      1.1936750289626599,
+      2.127725789728616,
+      7.5639140145
+    ],
+    [
+      0.043172518207756,
+      1.3944371133530291,
+      7.533612657
+    ]
+  ]
+}

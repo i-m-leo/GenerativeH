@@ -1,0 +1,24 @@
+{
+  "train": [
+    "train_00_deformed",
+    "train_01_deformed",
+    "train_02_deformed",
+    "train_03_deformed",
+    "train_04_deformed",
+    "train_05_deformed",
+    "train_06_deformed",
+    "train_07_deformed",
+    "train_08_deformed",
+    "train_09_deformed",
+    "train_10_supercell2x2_a",
+    "train_11_supercell2x2_b"
+  ],
+  "val": [
+    "val_00_deformed",
+    "val_01_deformed"
+  ],
+  "test": [
+    "test_00_equilibrium",
+    "test_01_strained_rotated3d"
+  ]
+}

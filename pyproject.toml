@@ -1,0 +1,61 @@
+[build-system]
+requires = ["setuptools>=68.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "generative-h"
+version = "0.1.0"
+description = "GenerativeH: Periodic DFT Hamiltonian Construction via O(2)/SO(2) Local-Coordinate Equivariant Transformers (EquiformerV3 + DeepH-2) in JAX/Equinox"
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+authors = [
+    { name = "GenerativeH Contributors" }
+]
+keywords = [
+    "DFT",
+    "Hamiltonian",
+    "GenerativeH",
+    "equivariant-neural-networks",
+    "SO2",
+    "O3",
+    "EquiformerV3",
+    "DeepH-2",
+    "ABACUS",
+    "JAX",
+    "Equinox",
+]
+dependencies = [
+    "jax>=0.4.30",
+    "equinox>=0.11.5",
+    "e3nn-jax>=0.20.7",
+    "optax>=0.2.2",
+    "numpy>=1.26.0",
+    "scipy>=1.12.0",
+    "h5py>=3.10.0",
+    "matplotlib>=3.8.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+    "ruff>=0.4.0",
+]
+
+[project.scripts]
+generative-h-train = "generative_h.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-v --tb=short"
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+ignore = ["E501", "E741"]
