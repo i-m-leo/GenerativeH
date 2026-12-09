@@ -4,6 +4,7 @@
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](pyproject.toml)
 [![JAX + Equinox](https://img.shields.io/badge/JAX-Equinox_%2B_e3nn--jax-9C27B0)](https://github.com/patrick-kidger/equinox)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](pyproject.toml)
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/i-m-leo/GenerativeH/blob/main/notebooks/GenerativeH_Colab_GPU_Train.ipynb)
 
 > [!NOTE]
 > **100% AI 自动开发说明**：本项目完全由 AI 从零人类代码自动开发完成（仓库中没有任何一行人类手写代码），基于开发者的领域知识、现有学术论文与开源项目构建，主要目的是验证神经网络架构想法与提升模型效率。
@@ -61,7 +62,7 @@ GenerativeH/
 ### 1. 本地或 GPU 服务器安装
 
 ```bash
-git clone https://github.com/<YOUR_GITHUB_USERNAME>/GenerativeH.git
+git clone https://github.com/i-m-leo/GenerativeH.git
 cd GenerativeH
 
 # CPU 开发与测试环境
@@ -81,11 +82,13 @@ pytest
 
 ### 3. 在 Google Colab 调用免费 / Pro GPU 训练
 
-将仓库推送至 GitHub 后，可直接在浏览器访问以下地址一键用 Colab T4 / L4 / A100 GPU 打开训练脚本（将 `<YOUR_GITHUB_USERNAME>` 替换为你的 GitHub 用户名）：
+可直接点击下方按钮或访问链接，一键在 Google Colab（T4 / L4 / A100 GPU）中打开并运行训练 Notebook：
 
-`https://colab.research.google.com/github/<YOUR_GITHUB_USERNAME>/GenerativeH/blob/main/notebooks/GenerativeH_Colab_GPU_Train.ipynb`
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/i-m-leo/GenerativeH/blob/main/notebooks/GenerativeH_Colab_GPU_Train.ipynb)
 
-或者直接在 [Google Colab](https://colab.research.google.com/) 中上传 `notebooks/GenerativeH_Colab_GPU_Train.ipynb`，将运行时切换为 **GPU** 后按顺序执行单元格即可在约 15 秒内完成周期性石墨烯（`2s2p1d` 13 轨道/原子）训练与 $\Gamma - M - K - \Gamma$ 狄拉克锥能带验证。
+<https://colab.research.google.com/github/i-m-leo/GenerativeH/blob/main/notebooks/GenerativeH_Colab_GPU_Train.ipynb>
+
+或者直接在 [Google Colab](https://colab.research.google.com/) 中上传 `notebooks/GenerativeH_Colab_GPU_Train.ipynb`，将运行时切换为 **GPU** 后按顺序执行单元格，完成首次 XLA 编译后即可快速完成周期性石墨烯（`2s2p1d` 13 轨道/原子）训练与 $\Gamma - M - K - \Gamma$ 狄拉克锥能带验证。
 
 ### 4. 命令行端到端训练与能带出图
 
