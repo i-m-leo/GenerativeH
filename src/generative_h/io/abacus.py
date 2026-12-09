@@ -431,27 +431,32 @@ def load_deeph_hdf5(
     h_offsite = np.zeros((n_edges, d_orb, d_orb), dtype=dtype)
     s_offsite = np.zeros((n_edges, d_orb, d_orb), dtype=dtype)
 
+    shifts_np = np.asarray(graph.cell_shifts)
+    src_np = np.asarray(graph.edge_src)
+    dst_np = np.asarray(graph.edge_dst)
     edge_lookup = {
         (
-            int(graph.cell_shifts[e, 0]),
-            int(graph.cell_shifts[e, 1]),
-            int(graph.cell_shifts[e, 2]),
-            int(graph.edge_src[e]),
-            int(graph.edge_dst[e]),
+            int(shifts_np[e, 0]),
+            int(shifts_np[e, 1]),
+            int(shifts_np[e, 2]),
+            int(src_np[e]),
+            int(dst_np[e]),
         ): e
         for e in range(n_edges)
     }
 
-    for k, row in enumerate(s_pairs):
-        key = (int(row[0]), int(row[1]), int(row[2]), int(row[3]), int(row[4]))
+    s_pairs_list = s_pairs.tolist()
+    h_pairs_list = h_pairs.tolist()
+    for k, row in enumerate(s_pairs_list):
+        key = (row[0], row[1], row[2], row[3], row[4])
         blk = s_entries[s_bounds[k] : s_bounds[k + 1]].reshape(d_orb, d_orb)
         if key[:3] == (0, 0, 0) and key[3] == key[4]:
             s_onsite[key[3]] = blk
         elif key in edge_lookup:
             s_offsite[edge_lookup[key]] = blk
 
-    for k, row in enumerate(h_pairs):
-        key = (int(row[0]), int(row[1]), int(row[2]), int(row[3]), int(row[4]))
+    for k, row in enumerate(h_pairs_list):
+        key = (row[0], row[1], row[2], row[3], row[4])
         blk = h_entries[h_bounds[k] : h_bounds[k + 1]].reshape(d_orb, d_orb)
         if key[:3] == (0, 0, 0) and key[3] == key[4]:
             h_onsite[key[3]] = blk
