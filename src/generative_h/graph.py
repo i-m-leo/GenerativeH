@@ -229,6 +229,7 @@ def pad_periodic_graph(
     max_nodes: int,
     max_edges: int,
     cutoff: float,
+    dtype: jnp.dtype | None = None,
 ) -> PeriodicCrystalGraph:
     """Pad a `PeriodicCrystalGraph` to static `(max_nodes, max_edges)` shapes for `jax.jit`.
 
@@ -251,7 +252,7 @@ def pad_periodic_graph(
 
     dn = max_nodes - n_real
     de = max_edges - e_real
-    dtype = graph.edge_vec.dtype
+    target_dtype = graph.edge_vec.dtype if dtype is None else jnp.dtype(dtype)
     dummy_node = n_real if dn > 0 else 0
 
     atomic_numbers = jnp.pad(
@@ -264,10 +265,14 @@ def pad_periodic_graph(
     edge_dst = jnp.pad(graph.edge_dst, (0, de), constant_values=dummy_node)
     cell_shifts = jnp.pad(graph.cell_shifts, ((0, de), (0, 0)), constant_values=0)
 
-    dummy_vec = jnp.broadcast_to(jnp.array([0.0, 0.0, cutoff + 1.0], dtype=dtype), (de, 3))
-    edge_vec = jnp.concatenate([graph.edge_vec, dummy_vec], axis=0)
+    dummy_vec = jnp.broadcast_to(jnp.array([0.0, 0.0, cutoff + 1.0], dtype=target_dtype), (de, 3))
+    edge_vec = jnp.concatenate([graph.edge_vec.astype(target_dtype), dummy_vec], axis=0)
     edge_dist = jnp.concatenate(
-        [graph.edge_dist, jnp.full((de,), cutoff + 1.0, dtype=dtype)], axis=0
+        [
+            graph.edge_dist.astype(target_dtype),
+            jnp.full((de,), cutoff + 1.0, dtype=target_dtype),
+        ],
+        axis=0,
     )
     dummy_conj = jnp.arange(e_real, max_edges, dtype=jnp.int32)
     conj_edge_index = jnp.concatenate([graph.conj_edge_index, dummy_conj], axis=0)

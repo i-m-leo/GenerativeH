@@ -91,14 +91,30 @@ class AbacusSample:
     s_offsite: np.ndarray  # (E, D_orb, D_orb) dimensionless overlap aligned with graph edges
 
     def padded_for_training(
-        self, max_nodes: int, max_edges: int, cutoff: float
+        self,
+        max_nodes: int,
+        max_edges: int,
+        cutoff: float,
+        dtype: jnp.dtype | None = None,
     ) -> tuple[PeriodicCrystalGraph, jnp.ndarray, jnp.ndarray]:
         """Return statically padded `(graph, h_onsite, h_offsite)` JAX arrays for `jax.jit`."""
-        p_graph = pad_periodic_graph(self.graph, max_nodes, max_edges, cutoff)
+        p_graph = pad_periodic_graph(self.graph, max_nodes, max_edges, cutoff, dtype=dtype)
         dn = max_nodes - self.h_onsite.shape[0]
         de = max_edges - self.h_offsite.shape[0]
-        h_on = jnp.asarray(np.pad(self.h_onsite, ((0, dn), (0, 0), (0, 0)), constant_values=0.0))
-        h_off = jnp.asarray(np.pad(self.h_offsite, ((0, de), (0, 0), (0, 0)), constant_values=0.0))
+        if dtype is None:
+            h_dtype = None
+        elif self.spinful:
+            h_dtype = jnp.complex64 if jnp.dtype(dtype) == jnp.float32 else jnp.complex128
+        else:
+            h_dtype = jnp.dtype(dtype)
+        h_on = jnp.asarray(
+            np.pad(self.h_onsite, ((0, dn), (0, 0), (0, 0)), constant_values=0.0),
+            dtype=h_dtype,
+        )
+        h_off = jnp.asarray(
+            np.pad(self.h_offsite, ((0, de), (0, 0), (0, 0)), constant_values=0.0),
+            dtype=h_dtype,
+        )
         return p_graph, h_on, h_off
 
 
