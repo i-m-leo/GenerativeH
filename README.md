@@ -11,21 +11,9 @@
 
 **GenerativeH**（*Generative Construction of First-Principles Hamiltonians*）是一个面向**三维周期性晶体体系**的现代化开源机器学习密度泛函理论（DFT）哈密顿量框架。项目融合了 [**EquiformerV3**](https://github.com/atomicarchitects/equiformer_v3)（`arXiv:2604.09130`）的局部坐标 $SO(2)$ 降维算子、跨阶次合并归一化（Merged LayerNorm）、平滑多项式截断注意力及球面网格激活技术，与 [**DeepH-2**](https://arxiv.org/abs/2401.17015) 的节点-边双流局部坐标等变 Transformer（ELCT）及 [**DeepH-E3**](https://github.com/Xiaoxun-Gong/DeepH-E3) 的 Wigner-Eckart 轨道张量重构架构。
 
-## 核心特性
+## 模型架构
 
-1. **严格的满群 $O(3) = SO(3) \times \{I, -I\}$ 局部坐标 $O(2)$ 等变性**：
-   - 通过引入键轴稳定子群 $O(2) = SO(2) \rtimes \{I, M_{y'}\}$ 下的镜面约化宇称 $\sigma = p(-1)^l \in \{+1, -1\}$，将 $SO(2)$ 实部对角权重路由至保宇称通道（$\sigma \to \sigma$）、虚部反对称权重路由至翻宇称通道（$\sigma \to -\sigma$）。
-   - 在保持 $O(L_{\max}^2)$ 局部坐标线性复杂度的同时，自然生成 $p\text{-}p, p\text{-}d, d\text{-}d$ 轨道块必需的赝矢量与赝张量不可约表示（`0o, 1e, 2o, 3e, 4o`），实现双精度 `< 1e-12` 的三维任意旋转与空间反演机器精度等变性。
-2. **无万向节死锁的多项式 Clebsch-Gordan Wigner-$D$ 递推**：
-   - 摒弃欧拉角 `arctan2/arccos` 分解，直接由 $D^{(1)}(R)$ 经等距 Clebsch-Gordan 张量多项式递推生成任意高阶 Wigner-$D$ 矩阵，无极点梯度奇异性且大幅缩短 XLA/JIT 编译耗时。
-3. **双模式可切换等变激活函数（`strict` 与 `s2`）**：
-   - `activation_mode="strict"`（默认）：基于高阶不变量内积门控的代数严格等变 SwiGLU，严密保护高对称 $\mathbf{k}$ 点能带简并（如石墨烯 $K$ 点狄拉克锥零带隙简并）。
-   - `activation_mode="s2"`：EquiformerV3 风格球面高斯求积网格 `SwiGLU-S²`（采用偶数方位角中心对称网格 $\mathcal{G} = -\mathcal{G}$，严格保持空间反演宇称）。
-4. **预留完整的自旋轨道耦合（SOC）与时间反演对称性接口**：
-   - 内置 `TimeReversalIrreps` $(l, p, t)$ 与 $SU(2) \times O(3) \times \{I, \mathcal{T}\}$ 旋量分解算子 `SpinorSOCConverter`，支持复数 $2N_{\text{orb}} \times 2N_{\text{orb}}$ SOC 哈密顿量重构及时间反演不变性 $\mathcal{T} H \mathcal{T}^{-1} = H$。
-5. **原生 ABACUS 3.10LTS 与 DeepH HDF5 接口 + GPU `float32/float64` 混合精度**：
-   - 原生解析 [**ABACUS**](https://github.com/deepmodeling/abacus-develop) `running_scf.log` 与 `data-HR/SR-sparse_SPIN*.csr`（自动完成奇偶磁量子数重排、`(-1)^m` Condon-Shortley 相位对齐及 Ry $\to$ eV 转换）。
-   - 支持在 NVIDIA T4 / L4 / RTX / A100 GPU 上使用 `--dtype float32` 高速训练，并在 Bloch 广义本征方程 $H(\mathbf{k}) v_{n\mathbf{k}} = \varepsilon_{n\mathbf{k}} S(\mathbf{k}) v_{n\mathbf{k}}$ 求解阶段自动提升至 `complex128` 双精度。
+![GenerativeH Architecture](fig/generative_h_architecture.png)
 
 ## 仓库目录结构
 
@@ -33,6 +21,8 @@
 GenerativeH/
 ├── pyproject.toml                         # PEP 621 现代打包、依赖、Ruff 与 Pytest 配置
 ├── .github/workflows/ci.yml               # GitHub Actions 自动化代码检查与单元测试流水线
+├── fig/
+│   └── generative_h_architecture.png      # GenerativeH 网络架构总览图
 ├── data/graphene_abacus_16/               # 真实 ABACUS v3.10.1 周期性单层石墨烯 16 构型基准数据集 (2s2p1d)
 ├── docs/
 │   ├── architecture.md                    # 数学原理、局部坐标 O(2) 推导、SOC 接口与语言框架选型对比
@@ -112,7 +102,10 @@ generative-h-train \
 
 ## 致谢与核心参考文献
 
-- **EquiformerV3**: Y.-L. Liao et al., *EquiformerV3: Scaling Up Equivariant Networks for Atomic Systems* ([arXiv:2604.09130](https://arxiv.org/abs/2604.09130), [GitHub](https://github.com/atomicarchitects/equiformer_v3))
-- **DeepH-2**: Y. Wang, H. Li, Z. Tang et al., *Universal Materials Model of Deep-Learning Density Functional Theory Hamiltonian* ([arXiv:2401.17015](https://arxiv.org/abs/2401.17015))
-- **DeepH-E3 / xDeepH**: X. Gong, H. Li et al., *General framework for E(3)-equivariant neural network representation of density functional theory Hamiltonian*, *Nat. Commun.* **14**, 2848 (2023) ([GitHub](https://github.com/Xiaoxun-Gong/DeepH-E3))
-- **ABACUS**: M. Chen, G.-C. Guo, L. He / DeepModeling Community ([GitHub](https://github.com/deepmodeling/abacus-develop))
+- **EquiformerV3**: Y.-L. Liao et al., *EquiformerV3: Scaling Up Equivariant Networks for Atomic Systems*, [arXiv:2604.09130](https://arxiv.org/abs/2604.09130) ([GitHub](https://github.com/atomicarchitects/equiformer_v3)).
+- **DeepH-2**: Y. Wang, H. Li, Z. Tang, H. Tao, Y. Wang, Z. Yuan, Z. Chen, W. Duan, and Y. Xu, *DeepH-2: Enhancing deep-learning electronic structure via an equivariant local-coordinate transformer* (*Universal Hamiltonian learning with rotational and basis equivariance*), [arXiv:2401.17015](https://arxiv.org/abs/2401.17015) (2024).
+- **DeepH-E3**: X. Gong, H. Li, N. Zou, R. Xu, W. Duan, and Y. Xu, *General framework for E(3)-equivariant neural network representation of density functional theory Hamiltonian*, *Nat. Commun.* **14**, 2848 (2023), [DOI: 10.1038/s41467-023-38468-8](https://doi.org/10.1038/s41467-023-38468-8) ([GitHub](https://github.com/Xiaoxun-Gong/DeepH-E3)).
+- **xDeepH**: H. Li, Z. Tang, X. Gong, N. Zou, W. Duan, and Y. Xu, *Deep-learning electronic-structure calculation of magnetic superstructures*, *Nat. Comput. Sci.* **3**, 321–327 (2023), [DOI: 10.1038/s43588-023-00424-3](https://doi.org/10.1038/s43588-023-00424-3) ([GitHub](https://github.com/mzjb/xDeepH)).
+- **ABACUS**:
+  - M. Chen, G.-C. Guo, and L. He, *Systematically improvable optimized atomic basis sets for ab initio calculations*, *J. Phys.: Condens. Matter* **22**, 445501 (2010), [DOI: 10.1088/0953-8984/22/44/445501](https://doi.org/10.1088/0953-8984/22/44/445501).
+  - P. Li, X. Liu, M. Chen, P. Lin, X. Ren, L. Lin, C. Yang, and L. He, *Large-scale ab initio simulations based on systematically improvable atomic basis*, *Comput. Mater. Sci.* **112**, 503–517 (2016), [DOI: 10.1016/j.commatsci.2015.07.004](https://doi.org/10.1016/j.commatsci.2015.07.004) ([GitHub](https://github.com/deepmodeling/abacus-develop)).
