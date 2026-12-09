@@ -16,9 +16,11 @@ from generative_h.model import GenerativeHConfig, GenerativeHModel
 from generative_h.physics.band import compute_band_structure, plot_band_comparison
 from generative_h.train import TrainConfig, evaluate_samples, train_generative_h
 
-# Enable x64 capability in JAX so Bloch generalized eigensolving always runs in complex128,
-# while model weights/activations can run in fast float32 on T4/L4/RTX GPUs or float64 on A100/CPU.
+# Enable x64 capability in JAX and full IEEE matmul precision so training defaults to
+# strict float64 (protecting high-symmetry k-space band degeneracies such as Dirac cones),
+# while optional float32 avoids TF32 mantissa truncation on Ampere/Hopper GPUs.
 jax.config.update("jax_enable_x64", True)
+jax.config.update("jax_default_matmul_precision", "highest")
 
 
 def _default_dataset_dir() -> Path:
@@ -40,9 +42,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--dtype",
-        choices=["float32", "float64"],
-        default="float32",
-        help="Training tensor precision: 'float32' (recommended for T4/L4/RTX GPUs) or 'float64'.",
+        choices=["float64", "float32"],
+        default="float64",
+        help="Training tensor precision: 'float64' (default, protects exact k-space degeneracies) or 'float32'.",
     )
     parser.add_argument("--activation-mode", choices=["strict", "s2"], default="strict")
     parser.add_argument("--c-model", type=int, default=32)

@@ -83,10 +83,10 @@ pytest
 ### 4. 命令行端到端训练与能带出图
 
 ```bash
-# GPU 推荐使用 float32 训练（能带对角化自动提升至 complex128）
+# 默认使用 float64 双精度训练（严密保护高对称 k 点能带简并，如石墨烯 K 点狄拉克锥）
 generative-h-train \
   --dataset-dir data/graphene_abacus_16 \
-  --dtype float32 \
+  --dtype float64 \
   --activation-mode strict \
   --epochs 400 \
   --output-dir outputs/graphene_strict
@@ -94,7 +94,7 @@ generative-h-train \
 # 切换为 EquiformerV3 球面网格激活模式 SwiGLU-S² 进行对比实验
 generative-h-train \
   --dataset-dir data/graphene_abacus_16 \
-  --dtype float32 \
+  --dtype float64 \
   --activation-mode s2 \
   --epochs 400 \
   --output-dir outputs/graphene_s2
