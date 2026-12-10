@@ -11,7 +11,7 @@
 >
 > 本项目并非严肃的科研项目，而是一个兴趣驱动的实验性项目，旨在进行技术探索并促进开源计算软件的发展，非常欢迎大家参与贡献与讨论。尽管如此，开发组仍在持续进行严格测试以保障软件可靠性，相关 benchmark 也在逐步推进中。
 
-**GenerativeH**（*Generative Construction of First-Principles Hamiltonians*）是一个面向**三维周期性晶体体系**的现代化开源机器学习密度泛函理论（DFT）哈密顿量框架。项目融合了 [**EquiformerV3**](https://github.com/atomicarchitects/equiformer_v3)（`arXiv:2604.09130`）的局部坐标 $SO(2)$ 降维算子、跨阶次合并归一化（Merged LayerNorm）、平滑多项式截断注意力及球面网格激活技术，与 [**DeepH-2**](https://arxiv.org/abs/2401.17015) 的节点-边双流局部坐标等变 Transformer（ELCT）及 [**DeepH-E3**](https://github.com/Xiaoxun-Gong/DeepH-E3) 的 Wigner-Eckart 轨道张量重构架构。
+**GenerativeH**（*Generative Construction of First-Principles Hamiltonians*）是一个面向**三维周期性晶体体系**的现代化开源机器学习密度泛函理论（DFT）哈密顿量框架。项目的核心创新在于将 [**EquiformerV3**](https://github.com/atomicarchitects/equiformer_v3)（`arXiv:2604.09130`）与 [**Local $O(2)$ 宇称完备局部标架架构**](https://arxiv.org/abs/2608.16592)（*Through the Looking-Glass: Efficient Parity-Complete Learning via Local O(2) Frames*, `arXiv:2608.16592`）深度融合：在保留 EquiformerV3 跨阶次合并归一化（Merged LayerNorm）、平滑多项式截断注意力及球面网格激活（`SwiGLU-S²` / `strict`）的同时，将局部坐标 $SO(2)$ 算子升级为具备镜面反射完备性的 $O(2)$ 算子（通过镜面约化特征标 $\sigma = p(-1)^l$ 统一处理自然宇称与赝张量通道，以低阶复杂度实现严格全局 $O(3)$ 旋转与空间反演等变性），并结合节点-边双流局部坐标更新与 Wigner-Eckart 轨道张量重构（借鉴自 DeepH 系列工作：[DeepH-2](https://arxiv.org/abs/2401.17015) `arXiv:2401.17015`、[DeepH-E3](https://arxiv.org/abs/2210.13955) `arXiv:2210.13955`）实现高效、高精度的周期性哈密顿量预测。
 
 ## 模型架构
 
@@ -39,7 +39,7 @@ GenerativeH/
 │   ├── so2_ops.py                         # 键对齐局部标架、满 O(3) 宇称 O2Linear 与全局通道混合层
 │   ├── norm.py                            # EquiformerV3 跨阶次合并等变归一化 EquivariantMergeLayerNorm
 │   ├── activation.py                      # 平滑多项式截断包络、Bessel 径向基与 strict / SwiGLU-S² 双激活
-│   ├── elct.py                            # DeepH-2 节点多头平滑截断注意力 + O(|E|) 局部坐标边更新模块
+│   ├── elct.py                            # 局部坐标多头平滑截断注意力 + O(|E|) 边更新模块
 │   ├── heads.py                           # Wigner-Eckart CG 轨道张量重构、精确厄米化与复数 SOC 输出头
 │   ├── model.py                           # GenerativeHModel 顶层 Equinox 模型与 GenerativeHConfig
 │   ├── train.py                           # 单次 JIT 编译 Optax AdamW 训练引擎与 L=0 迹解析初始化
@@ -105,9 +105,10 @@ generative-h-train \
 ## 致谢与核心参考文献
 
 - **EquiformerV3**: Y.-L. Liao et al., *EquiformerV3: Scaling Up Equivariant Networks for Atomic Systems*, [arXiv:2604.09130](https://arxiv.org/abs/2604.09130) ([GitHub](https://github.com/atomicarchitects/equiformer_v3)).
+- **Local $O(2)$ Frames**: Z. Xu and W. Xie, *Through the Looking-Glass: Efficient Parity-Complete Learning via Local $O(2)$ Frames*, [arXiv:2608.16592](https://arxiv.org/abs/2608.16592).
 - **DeepH-2**: Y. Wang, H. Li, Z. Tang, H. Tao, Y. Wang, Z. Yuan, Z. Chen, W. Duan, and Y. Xu, *DeepH-2: Enhancing deep-learning electronic structure via an equivariant local-coordinate transformer* (*Universal Hamiltonian learning with rotational and basis equivariance*), [arXiv:2401.17015](https://arxiv.org/abs/2401.17015) (2024).
-- **DeepH-E3**: X. Gong, H. Li, N. Zou, R. Xu, W. Duan, and Y. Xu, *General framework for E(3)-equivariant neural network representation of density functional theory Hamiltonian*, *Nat. Commun.* **14**, 2848 (2023), [DOI: 10.1038/s41467-023-38468-8](https://doi.org/10.1038/s41467-023-38468-8) ([GitHub](https://github.com/Xiaoxun-Gong/DeepH-E3)).
-- **xDeepH**: H. Li, Z. Tang, X. Gong, N. Zou, W. Duan, and Y. Xu, *Deep-learning electronic-structure calculation of magnetic superstructures*, *Nat. Comput. Sci.* **3**, 321–327 (2023), [DOI: 10.1038/s43588-023-00424-3](https://doi.org/10.1038/s43588-023-00424-3) ([GitHub](https://github.com/mzjb/xDeepH)).
+- **DeepH-E3**: X. Gong, H. Li, N. Zou, R. Xu, W. Duan, and Y. Xu, *General framework for E(3)-equivariant neural network representation of density functional theory Hamiltonian*, *Nat. Commun.* **14**, 2848 (2023), [DOI: 10.1038/s41467-023-38468-8](https://doi.org/10.1038/s41467-023-38468-8), [arXiv:2210.13955](https://arxiv.org/abs/2210.13955) ([GitHub](https://github.com/Xiaoxun-Gong/DeepH-E3)).
+- **xDeepH**: H. Li, Z. Tang, X. Gong, N. Zou, W. Duan, and Y. Xu, *Deep-learning electronic-structure calculation of magnetic superstructures*, *Nat. Comput. Sci.* **3**, 321–327 (2023), [DOI: 10.1038/s43588-023-00424-3](https://doi.org/10.1038/s43588-023-00424-3), [arXiv:2211.10604](https://arxiv.org/abs/2211.10604) ([GitHub](https://github.com/mzjb/xDeepH)).
 - **ABACUS**:
   - M. Chen, G.-C. Guo, and L. He, *Systematically improvable optimized atomic basis sets for ab initio calculations*, *J. Phys.: Condens. Matter* **22**, 445501 (2010), [DOI: 10.1088/0953-8984/22/44/445501](https://doi.org/10.1088/0953-8984/22/44/445501).
   - P. Li, X. Liu, M. Chen, P. Lin, X. Ren, L. Lin, C. Yang, and L. He, *Large-scale ab initio simulations based on systematically improvable atomic basis*, *Comput. Mater. Sci.* **112**, 503–517 (2016), [DOI: 10.1016/j.commatsci.2015.07.004](https://doi.org/10.1016/j.commatsci.2015.07.004) ([GitHub](https://github.com/deepmodeling/abacus-develop)).
