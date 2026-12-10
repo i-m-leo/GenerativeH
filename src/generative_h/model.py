@@ -16,6 +16,7 @@ from dataclasses import dataclass
 import equinox as eqx
 import jax
 import jax.numpy as jnp
+import numpy as np
 from jax import Array
 
 from generative_h.activation import ActivationMode, RadialBesselMLP
@@ -23,7 +24,14 @@ from generative_h.elct import ELCTBlock
 from generative_h.graph import PeriodicCrystalGraph
 from generative_h.heads import Mapping_or_Array, WignerEckartHamiltonianHead
 from generative_h.magnetic import MagneticNodeEdgeInjector
-from generative_h.so2_ops import _degree_index_map, _scalar_00_mask, compute_bond_wigner_d
+from generative_h.so2_ops import (
+    _active_cl_mask,
+    _degree_index_map,
+    _is_uniform_channels,
+    _resolve_channels_tuple,
+    _scalar_00_mask,
+    compute_bond_wigner_d,
+)
 from generative_h.symmetry import physical_spherical_harmonics
 
 
@@ -36,6 +44,7 @@ class GenerativeHConfig:
     species_shell_ls: tuple[tuple[int, ...], ...] | None = None
     lmax: int = 4
     c_model: int = 32
+    channels_by_l: tuple[int, ...] | None = None
     num_layers: int = 3
     num_heads: int = 4
     ffn_hidden: int = 48
@@ -79,6 +88,16 @@ class GenerativeHConfig:
         return max(self.species_orbital_dims)
 
     @property
+    def resolved_channels_by_l(self) -> tuple[int, ...]:
+        """Per-degree channel counts `(C_0, ..., C_{lmax})`."""
+        return _resolve_channels_tuple(self.channels_by_l, self.c_model, self.lmax)
+
+    @property
+    def resolved_c_model(self) -> int:
+        """Maximum channel width across degrees."""
+        return max(self.resolved_channels_by_l)
+
+    @property
     def is_heterogeneous_basis(self) -> bool:
         return len(set(self.resolved_species_shells)) > 1
 
@@ -112,10 +131,14 @@ class GenerativeHModel(eqx.Module):
         num_pairs = num_species * num_species
         n_sectors = config.n_sectors
 
+        c_by_l = config.resolved_channels_by_l
+        c_max = max(c_by_l)
+        c_is_uniform = _is_uniform_channels(c_by_l, c_max)
+
         keys = jax.random.split(key, 5 + config.num_layers)
         self.node_species_emb = jax.random.normal(
-            keys[0], (num_species, config.c_model), dtype=dtype
-        ) / math.sqrt(config.c_model)
+            keys[0], (num_species, c_max), dtype=dtype
+        ) / math.sqrt(c_max)
 
         self.radial_mlp = RadialBesselMLP(
             cutoff=config.cutoff,
@@ -124,17 +147,23 @@ class GenerativeHModel(eqx.Module):
             dtype=dtype,
             key=keys[1],
         )
-        self.edge_radial_to_l = jax.random.normal(
+        e_rad = jax.random.normal(
             keys[2],
-            (num_pairs, config.radial_dim, config.c_model, config.lmax + 1),
+            (num_pairs, config.radial_dim, c_max, config.lmax + 1),
             dtype=dtype,
         ) / math.sqrt(config.radial_dim)
+        if not c_is_uniform:
+            rad_mask = np.zeros((1, 1, c_max, config.lmax + 1), dtype=np.float64)
+            for l, c_l in enumerate(c_by_l):
+                rad_mask[0, 0, :c_l, l] = 1.0
+            e_rad = e_rad * jnp.asarray(rad_mask, dtype=dtype)
+        self.edge_radial_to_l = e_rad
 
         if config.magnetic:
             self.mag_injector = MagneticNodeEdgeInjector(
                 num_species=num_species,
                 lmax=config.lmax,
-                c_model=config.c_model,
+                c_model=c_max,
                 radial_dim=config.radial_dim,
                 lmax_mag=config.lmax_mag,
                 num_mag_radial=config.num_mag_radial,
@@ -149,11 +178,12 @@ class GenerativeHModel(eqx.Module):
         block_list = [
             ELCTBlock(
                 lmax=config.lmax,
-                c_model=config.c_model,
+                c_model=c_max,
                 num_heads=config.num_heads,
                 ffn_hidden=config.ffn_hidden,
                 radial_dim=config.radial_dim,
                 cutoff=config.cutoff,
+                channels_by_l=c_by_l,
                 n_sectors=n_sectors,
                 activation_mode=config.activation_mode,
                 dtype=dtype,
@@ -169,7 +199,7 @@ class GenerativeHModel(eqx.Module):
         self.head = WignerEckartHamiltonianHead(
             shell_ls=config.shell_ls,
             lmax=config.lmax,
-            c_model=config.c_model,
+            c_model=c_max,
             cutoff=config.cutoff,
             num_species=num_species,
             species_shell_ls=config.species_shell_ls,
@@ -240,6 +270,9 @@ class GenerativeHModel(eqx.Module):
             if n_sectors == 2
             else jnp.stack([e_pos, z_sec, z_sec, z_sec], axis=2)
         )
+        c_by_l = cfg.resolved_channels_by_l
+        if not _is_uniform_channels(c_by_l, max(c_by_l)):
+            e = e * jnp.asarray(_active_cl_mask(c_by_l, cfg.lmax), dtype=dtype)
 
         # 4. Precompute J-absorbed bond-frame O(2) x Z_2^T Wigner-D matrices once
         bond_wigner_d = compute_bond_wigner_d(graph.edge_vec, cfg.lmax, n_sectors=n_sectors)

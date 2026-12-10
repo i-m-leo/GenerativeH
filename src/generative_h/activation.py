@@ -23,8 +23,11 @@ from jax import Array
 from generative_h.so2_ops import (
     EquivariantChannelLinear,
     O2Linear,
+    _active_cl_mask,
     _build_j_basis_matrix,
     _degree_index_map,
+    _is_uniform_channels,
+    _resolve_channels_tuple,
     _scalar_00_mask,
 )
 from generative_h.symmetry import physical_spherical_harmonics
@@ -165,6 +168,8 @@ class EquivariantSwiGLUCore(eqx.Module):
 
     lmax: int = eqx.field(static=True)
     c_hidden: int = eqx.field(static=True)
+    c_hidden_by_l: tuple[int, ...] = eqx.field(static=True)
+    is_uniform: bool = eqx.field(static=True)
     n_sectors: int = eqx.field(static=True)
     mode: ActivationMode = eqx.field(static=True)
     is_local_frame: bool = eqx.field(static=True)
@@ -179,6 +184,7 @@ class EquivariantSwiGLUCore(eqx.Module):
         c_hidden: int,
         mode: ActivationMode = "strict",
         *,
+        c_hidden_by_l: tuple[int, ...] | None = None,
         n_sectors: int = 2,
         is_local_frame: bool = False,
         dtype: jnp.dtype = jnp.float64,
@@ -186,18 +192,25 @@ class EquivariantSwiGLUCore(eqx.Module):
         if mode not in ("strict", "s2"):
             raise ValueError(f"Unsupported activation_mode={mode!r}; expected 'strict' or 's2'.")
         self.lmax = int(lmax)
-        self.c_hidden = int(c_hidden)
+        h_by_l = _resolve_channels_tuple(c_hidden_by_l, c_hidden, self.lmax)
+        self.c_hidden_by_l = h_by_l
+        self.c_hidden = max(h_by_l)
+        self.is_uniform = _is_uniform_channels(h_by_l, self.c_hidden)
         self.n_sectors = int(n_sectors)
         self.mode = mode
         self.is_local_frame = bool(is_local_frame)
         if mode == "s2":
             _build_s2_quadrature(self.lmax)
 
-        self.gate_proj = jnp.full((c_hidden, n_sectors, lmax + 1), 0.2, dtype=dtype)
+        self.gate_proj = jnp.full((self.c_hidden, n_sectors, lmax + 1), 0.2, dtype=dtype)
         self.local_m0_scale = (
-            jnp.full((c_hidden, n_sectors, lmax + 1), 0.25, dtype=dtype) if is_local_frame else None
+            jnp.full((self.c_hidden, n_sectors, lmax + 1), 0.25, dtype=dtype)
+            if is_local_frame
+            else None
         )
-        self.time_cross_scale = jnp.full((c_hidden,), 0.25, dtype=dtype) if n_sectors == 4 else None
+        self.time_cross_scale = (
+            jnp.full((self.c_hidden,), 0.25, dtype=dtype) if n_sectors == 4 else None
+        )
 
     def _local_m0_enhancement(self, x1: Array, x2: Array) -> Array:
         """Local O(2) x Z_2^T `m = 0` full-degree nonlinearity (`arXiv:2608.16592v2` Fig. 2b & Table 1).
@@ -227,8 +240,17 @@ class EquivariantSwiGLUCore(eqx.Module):
         c = self.c_hidden
         n_l = self.lmax + 1
         d_sh = n_l * n_l
-        x1 = x_two[..., :c, :, :]
-        x2 = x_two[..., c:, :, :]
+        if self.is_uniform:
+            x1 = x_two[..., :c, :, :]
+            x2 = x_two[..., c:, :, :]
+        else:
+            batch_shape = x_two.shape[:-3]
+            x1 = jnp.zeros((*batch_shape, c, self.n_sectors, d_sh), dtype=x_two.dtype)
+            x2 = jnp.zeros((*batch_shape, c, self.n_sectors, d_sh), dtype=x_two.dtype)
+            for l, c_l in enumerate(self.c_hidden_by_l):
+                s0, s1 = l * l, (l + 1) * (l + 1)
+                x1 = x1.at[..., :c_l, :, s0:s1].set(x_two[..., :c_l, :, s0:s1])
+                x2 = x2.at[..., :c_l, :, s0:s1].set(x_two[..., c_l : 2 * c_l, :, s0:s1])
 
         s1 = extra_scalars[..., :c]
         s2 = extra_scalars[..., c : 2 * c]
@@ -263,7 +285,10 @@ class EquivariantSwiGLUCore(eqx.Module):
                 y = y + s_0eo[..., None, None] * x1_tflip
 
             merged_0e = (y[..., :, 0, 0] + scalar_swiglu) * scale_rt2
-            return y + (merged_0e - y[..., :, 0, 0])[..., None, None] * mask_00
+            y = y + (merged_0e - y[..., :, 0, 0])[..., None, None] * mask_00
+            if not self.is_uniform:
+                y = y * jnp.asarray(_active_cl_mask(self.c_hidden_by_l, self.lmax), dtype=y.dtype)
+            return y
 
         # Mode == "s2": S^2 quadrature activation supporting n_sectors in {2, 4}
         if self.is_local_frame:
@@ -340,16 +365,23 @@ class GlobalVertexFFN(eqx.Module):
         c_hidden: int,
         mode: ActivationMode = "strict",
         *,
+        channels_by_l: tuple[int, ...] | None = None,
+        c_hidden_by_l: tuple[int, ...] | None = None,
         n_sectors: int = 2,
         dtype: jnp.dtype = jnp.float64,
         key: Array,
     ) -> None:
         k1, k2 = jax.random.split(key)
-        extra_dim = (2 + n_sectors * (lmax + 1)) * c_hidden
+        c_by_l = _resolve_channels_tuple(channels_by_l, c_model, lmax)
+        h_by_l = _resolve_channels_tuple(c_hidden_by_l, c_hidden, lmax)
+        h_max = max(h_by_l)
+        extra_dim = (2 + n_sectors * (lmax + 1)) * h_max
         self.fc1 = EquivariantChannelLinear(
             lmax,
-            c_model,
-            2 * c_hidden,
+            max(c_by_l),
+            2 * h_max,
+            c_in_by_l=c_by_l,
+            c_out_by_l=tuple(2 * h for h in h_by_l),
             extra_scalar_out=extra_dim,
             n_sectors=n_sectors,
             dtype=dtype,
@@ -357,14 +389,22 @@ class GlobalVertexFFN(eqx.Module):
         )
         self.act = EquivariantSwiGLUCore(
             lmax,
-            c_hidden,
+            h_max,
             mode=mode,
+            c_hidden_by_l=h_by_l,
             n_sectors=n_sectors,
             is_local_frame=False,
             dtype=dtype,
         )
         self.fc2 = EquivariantChannelLinear(
-            lmax, c_hidden, c_model, n_sectors=n_sectors, dtype=dtype, key=k2
+            lmax,
+            h_max,
+            max(c_by_l),
+            c_in_by_l=h_by_l,
+            c_out_by_l=c_by_l,
+            n_sectors=n_sectors,
+            dtype=dtype,
+            key=k2,
         )
 
     def __call__(self, v: Array) -> Array:
@@ -390,16 +430,25 @@ class LocalBondFFN(eqx.Module):
         radial_dim: int,
         mode: ActivationMode = "strict",
         *,
+        c_in_by_l: tuple[int, ...] | None = None,
+        c_hidden_by_l: tuple[int, ...] | None = None,
+        c_out_by_l: tuple[int, ...] | None = None,
         n_sectors: int = 2,
         dtype: jnp.dtype = jnp.float64,
         key: Array,
     ) -> None:
         k1, k2, k3 = jax.random.split(key, 3)
-        extra_dim = (2 + n_sectors * (lmax + 1)) * c_hidden
+        in_by_l = _resolve_channels_tuple(c_in_by_l, c_in, lmax)
+        h_by_l = _resolve_channels_tuple(c_hidden_by_l, c_hidden, lmax)
+        out_by_l = _resolve_channels_tuple(c_out_by_l, c_out, lmax)
+        h_max = max(h_by_l)
+        extra_dim = (2 + n_sectors * (lmax + 1)) * h_max
         self.fc1 = O2Linear(
             lmax,
-            c_in,
-            2 * c_hidden,
+            max(in_by_l),
+            2 * h_max,
+            c_in_by_l=in_by_l,
+            c_out_by_l=tuple(2 * h for h in h_by_l),
             extra_m0_out=extra_dim,
             n_sectors=n_sectors,
             dtype=dtype,
@@ -411,13 +460,23 @@ class LocalBondFFN(eqx.Module):
         )
         self.act = EquivariantSwiGLUCore(
             lmax,
-            c_hidden,
+            h_max,
             mode=mode,
+            c_hidden_by_l=h_by_l,
             n_sectors=n_sectors,
             is_local_frame=True,
             dtype=dtype,
         )
-        self.fc2 = O2Linear(lmax, c_hidden, c_out, n_sectors=n_sectors, dtype=dtype, key=k3)
+        self.fc2 = O2Linear(
+            lmax,
+            h_max,
+            max(out_by_l),
+            c_in_by_l=h_by_l,
+            c_out_by_l=out_by_l,
+            n_sectors=n_sectors,
+            dtype=dtype,
+            key=k3,
+        )
 
     def __call__(self, x_local: Array, radial_emb: Array) -> Array:
         x_two, extra = self.fc1(x_local)

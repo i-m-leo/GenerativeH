@@ -10,7 +10,13 @@ import jax.numpy as jnp
 import numpy as np
 from jax import Array
 
-from generative_h.so2_ops import _degree_index_map, _scalar_00_mask
+from generative_h.so2_ops import (
+    _active_cl_mask,
+    _degree_index_map,
+    _is_uniform_channels,
+    _resolve_channels_tuple,
+    _scalar_00_mask,
+)
 
 
 @functools.cache
@@ -24,6 +30,20 @@ def _degree_balance_weights(lmax: int, n_sectors: int = 2) -> np.ndarray:
     return w
 
 
+@functools.cache
+def _degree_balance_weights_flex(
+    lmax: int, channels_by_l: tuple[int, ...], n_sectors: int = 2
+) -> np.ndarray:
+    """Return `(C_max, n_sectors, (lmax+1)**2)` degree-balanced weights summing to `1.0`."""
+    c_max = max(channels_by_l)
+    d_sh = (lmax + 1) ** 2
+    w = np.zeros((c_max, n_sectors, d_sh), dtype=np.float64)
+    for l, c_l in enumerate(channels_by_l):
+        val = 1.0 / (float(c_l) * float(n_sectors) * (lmax + 1) * (2 * l + 1))
+        w[:c_l, :, l * l : (l + 1) * (l + 1)] = val
+    return w
+
+
 class EquivariantMergeLayerNorm(eqx.Module):
     """EquiformerV3 Merged LayerNorm for `(..., C, n_sectors, (lmax+1)**2)` equivariant tensors.
 
@@ -33,6 +53,8 @@ class EquivariantMergeLayerNorm(eqx.Module):
 
     lmax: int = eqx.field(static=True)
     channels: int = eqx.field(static=True)
+    channels_by_l: tuple[int, ...] = eqx.field(static=True)
+    is_uniform: bool = eqx.field(static=True)
     n_sectors: int = eqx.field(static=True)
     centering: bool = eqx.field(static=True)
     eps: float = eqx.field(static=True)
@@ -45,29 +67,47 @@ class EquivariantMergeLayerNorm(eqx.Module):
         lmax: int,
         channels: int,
         *,
+        channels_by_l: tuple[int, ...] | None = None,
         n_sectors: int = 2,
         centering: bool = True,
         eps: float = 1e-6,
         dtype: jnp.dtype = jnp.float64,
     ) -> None:
         self.lmax = int(lmax)
-        self.channels = int(channels)
+        c_by_l = _resolve_channels_tuple(channels_by_l, channels, self.lmax)
+        self.channels_by_l = c_by_l
+        self.channels = max(c_by_l)
+        self.is_uniform = _is_uniform_channels(c_by_l, self.channels)
         self.n_sectors = int(n_sectors)
         self.centering = bool(centering)
         self.eps = float(eps)
-        self.affine_weight = jnp.ones((channels, n_sectors, lmax + 1), dtype=dtype)
-        self.affine_bias_0e = jnp.zeros((channels,), dtype=dtype) if centering else None
+        self.affine_weight = jnp.ones((self.channels, n_sectors, lmax + 1), dtype=dtype)
+        self.affine_bias_0e = jnp.zeros((self.channels,), dtype=dtype) if centering else None
 
     def __call__(self, x: Array) -> Array:
         d_sh = (self.lmax + 1) ** 2
         mask_00 = jnp.asarray(_scalar_00_mask(d_sh, self.n_sectors), dtype=x.dtype)
+        c0 = self.channels_by_l[0]
         if self.centering:
-            mean_0e = jnp.mean(x[..., :, 0, 0], axis=-1, keepdims=True)
-            x = x - mean_0e[..., None, None] * mask_00
+            if self.is_uniform or c0 == self.channels:
+                mean_0e = jnp.mean(x[..., :, 0, 0], axis=-1, keepdims=True)
+                x = x - mean_0e[..., None, None] * mask_00
+            else:
+                mean_0e = jnp.mean(x[..., :c0, 0, 0], axis=-1, keepdims=True)
+                x = x.at[..., :c0, 0, 0].add(-mean_0e)
 
-        bal = jnp.asarray(_degree_balance_weights(self.lmax, self.n_sectors), dtype=x.dtype)
-        sq_weighted = (x * x) * bal
-        shared_var = jnp.mean(jnp.sum(sq_weighted, axis=(-2, -1)), axis=-1)
+        if self.is_uniform:
+            bal = jnp.asarray(_degree_balance_weights(self.lmax, self.n_sectors), dtype=x.dtype)
+            sq_weighted = (x * x) * bal
+            shared_var = jnp.mean(jnp.sum(sq_weighted, axis=(-2, -1)), axis=-1)
+        else:
+            bal = jnp.asarray(
+                _degree_balance_weights_flex(self.lmax, self.channels_by_l, self.n_sectors),
+                dtype=x.dtype,
+            )
+            sq_weighted = (x * x) * bal
+            shared_var = jnp.sum(sq_weighted, axis=(-3, -2, -1))
+
         inv_rms = jax.lax.rsqrt(shared_var + jnp.asarray(self.eps, dtype=x.dtype))[
             ..., None, None, None
         ]
@@ -76,5 +116,10 @@ class EquivariantMergeLayerNorm(eqx.Module):
         gamma = self.affine_weight[:, :, l_map]
         y = (x * inv_rms) * gamma
         if self.affine_bias_0e is not None:
-            y = y + self.affine_bias_0e[:, None, None] * mask_00
+            if self.is_uniform or c0 == self.channels:
+                y = y + self.affine_bias_0e[:, None, None] * mask_00
+            else:
+                y = y.at[..., :c0, 0, 0].add(self.affine_bias_0e[:c0])
+        if not self.is_uniform:
+            y = y * jnp.asarray(_active_cl_mask(self.channels_by_l, self.lmax), dtype=x.dtype)
         return y

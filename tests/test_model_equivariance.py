@@ -214,3 +214,70 @@ def test_generative_h_spinful_soc_su2_o3_and_time_reversal() -> None:
 
         h_on_exp = np.einsum("ab,nbc,dc->nad", u_tot, np.asarray(h_on), np.conj(u_tot))
         np.testing.assert_allclose(np.asarray(h_on_r), h_on_exp, atol=1e-12)
+
+
+def test_generative_h_channel_flexible_o3_equivariance_and_grad() -> None:
+    """Verify channel-flexible eSCN (`channels_by_l`) reduces params, keeps O(3) equivariance, and trains."""
+    cfg_uni = GenerativeHConfig(
+        shell_ls=(0, 1),
+        species_table=(6,),
+        lmax=2,
+        c_model=16,
+        num_layers=2,
+        num_heads=4,
+        ffn_hidden=24,
+        cutoff=3.5,
+        activation_mode="strict",
+    )
+    cfg_flex = GenerativeHConfig(
+        shell_ls=(0, 1),
+        species_table=(6,),
+        lmax=2,
+        c_model=16,
+        channels_by_l=(16, 8, 4),
+        num_layers=2,
+        num_heads=4,
+        ffn_hidden=24,
+        cutoff=3.5,
+        activation_mode="strict",
+    )
+    m_uni = GenerativeHModel(cfg_uni, key=jax.random.PRNGKey(606))
+    m_flex = GenerativeHModel(cfg_flex, key=jax.random.PRNGKey(606))
+    p_uni = sum(x.size for x in jax.tree_util.tree_leaves(eqx.filter(m_uni, eqx.is_inexact_array)))
+    p_flex = sum(x.size for x in jax.tree_util.tree_leaves(eqx.filter(m_flex, eqx.is_inexact_array)))
+    assert p_flex < 0.65 * p_uni
+
+    struct = _sample_distorted_graphene()
+    graph = build_periodic_graph(struct, cutoff=cfg_flex.cutoff)
+    h_on, h_off = m_flex(graph)
+
+    rot = Rotation.from_euler("zyx", [0.42, -0.91, 0.77]).as_matrix()
+    for sign in (1.0, -1.0):
+        o3_mat = sign * rot
+        d_site = np.asarray(physical_wigner_d("0e + 1o", jnp.asarray(o3_mat)))
+        rot_struct = CrystalStructure(
+            lattice=struct.lattice @ o3_mat.T,
+            atomic_numbers=struct.atomic_numbers,
+            cart_coords=struct.cart_coords @ o3_mat.T,
+        )
+        g_rot = build_periodic_graph(rot_struct, cutoff=cfg_flex.cutoff)
+        h_on_r, h_off_r = m_flex(g_rot)
+
+        h_on_exp = np.einsum("ab,nbc,dc->nad", d_site, np.asarray(h_on), d_site)
+        np.testing.assert_allclose(np.asarray(h_on_r), h_on_exp, atol=1e-12)
+
+        map_orig = _edge_lookup(graph)
+        map_rot = _edge_lookup(g_rot)
+        for key_tuple, idx_orig in map_orig.items():
+            idx_rot = map_rot[key_tuple]
+            blk_exp = d_site @ np.asarray(h_off[idx_orig]) @ d_site.T
+            np.testing.assert_allclose(np.asarray(h_off_r[idx_rot]), blk_exp, atol=1e-12)
+
+    target_on = jnp.zeros_like(h_on)
+    target_off = jnp.zeros_like(h_off)
+    (loss_val, _), grads = eqx.filter_value_and_grad(hamiltonian_loss, has_aux=True)(
+        m_flex, graph, target_on, target_off
+    )
+    assert jnp.isfinite(loss_val)
+    grad_leaves = [g for g in jax.tree_util.tree_leaves(grads) if eqx.is_array(g)]
+    assert any(float(jnp.linalg.norm(g)) > 1e-8 for g in grad_leaves)

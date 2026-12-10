@@ -56,6 +56,84 @@ def _build_j_basis_matrix(lmax: int) -> np.ndarray:
 
 
 @functools.cache
+def _active_cl_mask(channels_by_l: tuple[int, ...], lmax: int) -> np.ndarray:
+    """Return `(1, C_max, 1, D)` mask with 1.0 for active `(c < channels_by_l[l], l)` slots."""
+    c_max = max(channels_by_l)
+    d_sh = (lmax + 1) ** 2
+    mask = np.zeros((1, c_max, 1, d_sh), dtype=np.float64)
+    for l, c_l in enumerate(channels_by_l):
+        mask[0, :c_l, 0, l * l : (l + 1) * (l + 1)] = 1.0
+    return mask
+
+
+def _resolve_channels_tuple(
+    channels_by_l: tuple[int, ...] | None, c_scalar: int, lmax: int
+) -> tuple[int, ...]:
+    if channels_by_l is None:
+        return (int(c_scalar),) * (lmax + 1)
+    if len(channels_by_l) != lmax + 1:
+        raise ValueError(f"channels_by_l length ({len(channels_by_l)}) != lmax+1 ({lmax + 1}).")
+    return tuple(int(c) for c in channels_by_l)
+
+
+def _is_uniform_channels(channels_by_l: tuple[int, ...], c_scalar: int) -> bool:
+    return all(c == c_scalar for c in channels_by_l)
+
+
+@functools.cache
+def _o2_flex_tables(
+    lmax: int,
+    c_in_by_l: tuple[int, ...],
+    c_out_by_l: tuple[int, ...],
+) -> tuple[
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    np.ndarray,
+    tuple[np.ndarray, ...],
+    tuple[np.ndarray, ...],
+]:
+    """Precompute flat `(C * 2 * D)` gather/scatter indices for channel-flexible O(2) linear."""
+    d_sh = (lmax + 1) ** 2
+    stride_in = 2 * d_sh
+    stride_out = 2 * d_sh
+
+    def _m0_idx(c_by_l: tuple[int, ...], sec: int, stride: int) -> np.ndarray:
+        return np.array(
+            [
+                c * stride + sec * d_sh + (l * l + l)
+                for l, c_l in enumerate(c_by_l)
+                for c in range(c_l)
+            ],
+            dtype=np.int32,
+        )
+
+    m0_pos_in = _m0_idx(c_in_by_l, 0, stride_in)
+    m0_neg_in = _m0_idx(c_in_by_l, 1, stride_in)
+    m0_pos_out = _m0_idx(c_out_by_l, 0, stride_out)
+    m0_neg_out = _m0_idx(c_out_by_l, 1, stride_out)
+
+    def _pair_idx(c_by_l: tuple[int, ...], m: int, stride: int) -> np.ndarray:
+        pos = [
+            c * stride + s * d_sh + (l * l + l + m)
+            for s in (0, 1)
+            for l in range(m, lmax + 1)
+            for c in range(c_by_l[l])
+        ]
+        neg = [
+            c * stride + s * d_sh + (l * l + l - m)
+            for s in (0, 1)
+            for l in range(m, lmax + 1)
+            for c in range(c_by_l[l])
+        ]
+        return np.stack([np.array(pos, dtype=np.int32), np.array(neg, dtype=np.int32)], axis=0)
+
+    pair_in_tuple = tuple(_pair_idx(c_in_by_l, m, stride_in) for m in range(1, lmax + 1))
+    pair_out_tuple = tuple(_pair_idx(c_out_by_l, m, stride_out) for m in range(1, lmax + 1))
+    return m0_pos_in, m0_neg_in, m0_pos_out, m0_neg_out, pair_in_tuple, pair_out_tuple
+
+
+@functools.cache
 def _o2_packing_tables(
     lmax: int,
 ) -> tuple[np.ndarray, np.ndarray, tuple[np.ndarray, ...], np.ndarray]:
@@ -173,6 +251,45 @@ def _apply_two_sector_o2(
     return y_out, out_m0_p[..., main_m0_dim:]
 
 
+def _apply_two_sector_o2_flex(
+    x_2sec: Array,
+    lmax: int,
+    c_in_max: int,
+    c_out_max: int,
+    c_in_by_l: tuple[int, ...],
+    c_out_by_l: tuple[int, ...],
+    w_m0_pos: Array,
+    b_m0_pos: Array | None,
+    w_m0_neg: Array,
+    w_m: tuple[Array, ...],
+) -> tuple[Array, Array]:
+    """Channel-flexible per-order O(2) linear map on a 2-sector `(..., C_in, 2, D)` block."""
+    batch_shape = x_2sec.shape[:-3]
+    d_sh = (lmax + 1) ** 2
+    m0_pos_in, m0_neg_in, m0_pos_out, m0_neg_out, pair_in_t, pair_out_t = _o2_flex_tables(
+        lmax, c_in_by_l, c_out_by_l
+    )
+
+    x_flat = x_2sec.reshape(*batch_shape, c_in_max * 2 * d_sh)
+
+    out_m0_p = x_flat[..., m0_pos_in] @ w_m0_pos
+    if b_m0_pos is not None:
+        out_m0_p = out_m0_p + b_m0_pos
+
+    main_m0_dim = sum(c_out_by_l)
+    y_flat = jnp.zeros((*batch_shape, c_out_max * 2 * d_sh), dtype=x_2sec.dtype)
+    y_flat = y_flat.at[..., m0_pos_out].set(out_m0_p[..., :main_m0_dim])
+    y_flat = y_flat.at[..., m0_neg_out].set(x_flat[..., m0_neg_in] @ w_m0_neg)
+
+    for idx_m in range(lmax):
+        xm = x_flat[..., pair_in_t[idx_m]]  # (..., 2, sum_in_m)
+        ym = xm @ w_m[idx_m]  # (..., 2, sum_out_m)
+        y_flat = y_flat.at[..., pair_out_t[idx_m]].set(ym)
+
+    y_out = y_flat.reshape(*batch_shape, c_out_max, 2, d_sh)
+    return y_out, out_m0_p[..., main_m0_dim:]
+
+
 class O2Linear(eqx.Module):
     """Fused single-GEMM `O(2) x Z_2^T`-equivariant local linear layer (`n_sectors in {2, 4}`).
 
@@ -184,6 +301,9 @@ class O2Linear(eqx.Module):
     lmax: int = eqx.field(static=True)
     c_in: int = eqx.field(static=True)
     c_out: int = eqx.field(static=True)
+    c_in_by_l: tuple[int, ...] = eqx.field(static=True)
+    c_out_by_l: tuple[int, ...] = eqx.field(static=True)
+    is_uniform: bool = eqx.field(static=True)
     extra_m0_out: int = eqx.field(static=True)
     use_bias: bool = eqx.field(static=True)
     n_sectors: int = eqx.field(static=True)
@@ -204,6 +324,8 @@ class O2Linear(eqx.Module):
         c_in: int,
         c_out: int,
         *,
+        c_in_by_l: tuple[int, ...] | None = None,
+        c_out_by_l: tuple[int, ...] | None = None,
         extra_m0_out: int = 0,
         use_bias: bool = True,
         n_sectors: int = 2,
@@ -213,15 +335,22 @@ class O2Linear(eqx.Module):
         if n_sectors not in (2, 4):
             raise ValueError(f"n_sectors must be 2 or 4, got {n_sectors}")
         self.lmax = int(lmax)
-        self.c_in = int(c_in)
-        self.c_out = int(c_out)
+        in_by_l = _resolve_channels_tuple(c_in_by_l, c_in, self.lmax)
+        out_by_l = _resolve_channels_tuple(c_out_by_l, c_out, self.lmax)
+        self.c_in_by_l = in_by_l
+        self.c_out_by_l = out_by_l
+        self.c_in = max(in_by_l)
+        self.c_out = max(out_by_l)
+        self.is_uniform = _is_uniform_channels(in_by_l, self.c_in) and _is_uniform_channels(
+            out_by_l, self.c_out
+        )
         self.extra_m0_out = int(extra_m0_out)
         self.use_bias = bool(use_bias)
         self.n_sectors = int(n_sectors)
 
-        n_m0_in = (lmax + 1) * c_in
-        n_m0_out_pos = (lmax + 1) * c_out + extra_m0_out
-        n_m0_out_neg = (lmax + 1) * c_out
+        n_m0_in = sum(in_by_l)
+        n_m0_out_pos = sum(out_by_l) + extra_m0_out
+        n_m0_out_neg = sum(out_by_l)
 
         k_te, k_to = jax.random.split(key)
         keys = jax.random.split(k_te, 2 + lmax)
@@ -232,10 +361,9 @@ class O2Linear(eqx.Module):
 
         wm_list = []
         for m in range(1, lmax + 1):
-            n_l = lmax - m + 1
-            fan_in = 2 * n_l * c_in
-            fan_out = 2 * n_l * c_out
-            std_m = 1.0 / math.sqrt(fan_in)
+            fan_in = 2 * sum(in_by_l[m:])
+            fan_out = 2 * sum(out_by_l[m:])
+            std_m = 1.0 / math.sqrt(max(fan_in, 1))
             wm_list.append(jax.random.normal(keys[1 + m], (fan_in, fan_out), dtype=dtype) * std_m)
         self.w_m = tuple(wm_list)
 
@@ -249,10 +377,9 @@ class O2Linear(eqx.Module):
             )
             wm_to_list = []
             for m in range(1, lmax + 1):
-                n_l = lmax - m + 1
-                fan_in = 2 * n_l * c_in
-                fan_out = 2 * n_l * c_out
-                std_m = 1.0 / math.sqrt(fan_in)
+                fan_in = 2 * sum(in_by_l[m:])
+                fan_out = 2 * sum(out_by_l[m:])
+                std_m = 1.0 / math.sqrt(max(fan_in, 1))
                 wm_to_list.append(
                     jax.random.normal(keys_to[1 + m], (fan_in, fan_out), dtype=dtype) * std_m
                 )
@@ -264,31 +391,62 @@ class O2Linear(eqx.Module):
 
     def __call__(self, x_local: Array) -> Array | tuple[Array, Array]:
         """Apply `O(2) x Z_2^T`-equivariant linear projection on `(..., C_in, n_sectors, D)`."""
-        y_te, extra = _apply_two_sector_o2(
-            x_local[..., :2, :],
-            self.lmax,
-            self.c_in,
-            self.c_out,
-            self.w_m0_pos,
-            self.b_m0_pos,
-            self.w_m0_neg,
-            self.w_m,
-        )
-        if self.n_sectors == 4:
-            assert self.w_m0_pos_to is not None and self.w_m0_neg_to is not None
-            y_to, _ = _apply_two_sector_o2(
-                x_local[..., 2:4, :],
+        if self.is_uniform:
+            y_te, extra = _apply_two_sector_o2(
+                x_local[..., :2, :],
                 self.lmax,
                 self.c_in,
                 self.c_out,
-                self.w_m0_pos_to,
-                None,
-                self.w_m0_neg_to,
-                self.w_m_to,
+                self.w_m0_pos,
+                self.b_m0_pos,
+                self.w_m0_neg,
+                self.w_m,
             )
-            y_out = jnp.concatenate([y_te, y_to], axis=-2)
+            if self.n_sectors == 4:
+                assert self.w_m0_pos_to is not None and self.w_m0_neg_to is not None
+                y_to, _ = _apply_two_sector_o2(
+                    x_local[..., 2:4, :],
+                    self.lmax,
+                    self.c_in,
+                    self.c_out,
+                    self.w_m0_pos_to,
+                    None,
+                    self.w_m0_neg_to,
+                    self.w_m_to,
+                )
+                y_out = jnp.concatenate([y_te, y_to], axis=-2)
+            else:
+                y_out = y_te
         else:
-            y_out = y_te
+            y_te, extra = _apply_two_sector_o2_flex(
+                x_local[..., :2, :],
+                self.lmax,
+                self.c_in,
+                self.c_out,
+                self.c_in_by_l,
+                self.c_out_by_l,
+                self.w_m0_pos,
+                self.b_m0_pos,
+                self.w_m0_neg,
+                self.w_m,
+            )
+            if self.n_sectors == 4:
+                assert self.w_m0_pos_to is not None and self.w_m0_neg_to is not None
+                y_to, _ = _apply_two_sector_o2_flex(
+                    x_local[..., 2:4, :],
+                    self.lmax,
+                    self.c_in,
+                    self.c_out,
+                    self.c_in_by_l,
+                    self.c_out_by_l,
+                    self.w_m0_pos_to,
+                    None,
+                    self.w_m0_neg_to,
+                    self.w_m_to,
+                )
+                y_out = jnp.concatenate([y_te, y_to], axis=-2)
+            else:
+                y_out = y_te
 
         if self.extra_m0_out > 0:
             return y_out, extra
@@ -301,11 +459,15 @@ class EquivariantChannelLinear(eqx.Module):
     lmax: int = eqx.field(static=True)
     c_in: int = eqx.field(static=True)
     c_out: int = eqx.field(static=True)
+    c_in_by_l: tuple[int, ...] = eqx.field(static=True)
+    c_out_by_l: tuple[int, ...] = eqx.field(static=True)
+    is_uniform: bool = eqx.field(static=True)
     extra_scalar_out: int = eqx.field(static=True)
     use_bias: bool = eqx.field(static=True)
     n_sectors: int = eqx.field(static=True)
 
-    weight: Array  # (n_sectors, lmax + 1, c_in, c_out)
+    weight: Array  # (n_sectors, lmax + 1, c_in, c_out) or per-l tuple when flexible
+    weight_per_l: tuple[Array, ...]
     bias_0e: Array | None
     w_extra: Array | None
     b_extra: Array | None
@@ -316,6 +478,8 @@ class EquivariantChannelLinear(eqx.Module):
         c_in: int,
         c_out: int,
         *,
+        c_in_by_l: tuple[int, ...] | None = None,
+        c_out_by_l: tuple[int, ...] | None = None,
         extra_scalar_out: int = 0,
         use_bias: bool = True,
         n_sectors: int = 2,
@@ -323,19 +487,45 @@ class EquivariantChannelLinear(eqx.Module):
         key: Array,
     ) -> None:
         self.lmax = int(lmax)
-        self.c_in = int(c_in)
-        self.c_out = int(c_out)
+        in_by_l = _resolve_channels_tuple(c_in_by_l, c_in, self.lmax)
+        out_by_l = _resolve_channels_tuple(c_out_by_l, c_out, self.lmax)
+        self.c_in_by_l = in_by_l
+        self.c_out_by_l = out_by_l
+        self.c_in = max(in_by_l)
+        self.c_out = max(out_by_l)
+        self.is_uniform = _is_uniform_channels(in_by_l, self.c_in) and _is_uniform_channels(
+            out_by_l, self.c_out
+        )
         self.extra_scalar_out = int(extra_scalar_out)
         self.use_bias = bool(use_bias)
         self.n_sectors = int(n_sectors)
 
         k1, k2 = jax.random.split(key)
-        std = 1.0 / math.sqrt(c_in)
-        self.weight = jax.random.normal(k1, (n_sectors, lmax + 1, c_in, c_out), dtype=dtype) * std
-        self.bias_0e = jnp.zeros((c_out,), dtype=dtype) if use_bias else None
+        if self.is_uniform:
+            std = 1.0 / math.sqrt(self.c_in)
+            self.weight = (
+                jax.random.normal(k1, (n_sectors, lmax + 1, self.c_in, self.c_out), dtype=dtype)
+                * std
+            )
+            self.weight_per_l = ()
+        else:
+            self.weight = jnp.zeros((0,), dtype=dtype)
+            l_keys = jax.random.split(k1, lmax + 1)
+            self.weight_per_l = tuple(
+                jax.random.normal(
+                    l_keys[l], (n_sectors, in_by_l[l], out_by_l[l]), dtype=dtype
+                )
+                / math.sqrt(in_by_l[l])
+                for l in range(lmax + 1)
+            )
+
+        self.bias_0e = jnp.zeros((out_by_l[0],), dtype=dtype) if use_bias else None
 
         if extra_scalar_out > 0:
-            self.w_extra = jax.random.normal(k2, (c_in, extra_scalar_out), dtype=dtype) * std
+            std0 = 1.0 / math.sqrt(in_by_l[0])
+            self.w_extra = (
+                jax.random.normal(k2, (in_by_l[0], extra_scalar_out), dtype=dtype) * std0
+            )
             self.b_extra = jnp.zeros((extra_scalar_out,), dtype=dtype) if use_bias else None
         else:
             self.w_extra = None
@@ -343,15 +533,30 @@ class EquivariantChannelLinear(eqx.Module):
 
     def __call__(self, x: Array) -> Array | tuple[Array, Array]:
         d_sh = (self.lmax + 1) ** 2
-        l_map = _degree_index_map(self.lmax)
-        w_expanded = self.weight[:, l_map, :, :]
-        y = jnp.einsum("...csd,sdco->...osd", x, w_expanded)
+        if self.is_uniform:
+            l_map = _degree_index_map(self.lmax)
+            w_expanded = self.weight[:, l_map, :, :]
+            y = jnp.einsum("...csd,sdco->...osd", x, w_expanded)
+        else:
+            batch_shape = x.shape[:-3]
+            y = jnp.zeros((*batch_shape, self.c_out, self.n_sectors, d_sh), dtype=x.dtype)
+            for l in range(self.lmax + 1):
+                c_i, c_o = self.c_in_by_l[l], self.c_out_by_l[l]
+                s0, s1 = l * l, (l + 1) * (l + 1)
+                x_l = x[..., :c_i, :, s0:s1]
+                y_l = jnp.einsum("...csd,sco->...osd", x_l, self.weight_per_l[l])
+                y = y.at[..., :c_o, :, s0:s1].set(y_l)
+
         if self.bias_0e is not None:
-            mask_00 = jnp.asarray(_scalar_00_mask(d_sh, self.n_sectors), dtype=x.dtype)
-            y = y + self.bias_0e[:, None, None] * mask_00
+            c0 = self.c_out_by_l[0]
+            if self.is_uniform or c0 == self.c_out:
+                mask_00 = jnp.asarray(_scalar_00_mask(d_sh, self.n_sectors), dtype=x.dtype)
+                y = y + self.bias_0e[:, None, None] * mask_00
+            else:
+                y = y.at[..., :c0, 0, 0].add(self.bias_0e)
 
         if self.extra_scalar_out > 0 and self.w_extra is not None:
-            s_in = x[..., :, 0, 0]
+            s_in = x[..., : self.c_in_by_l[0], 0, 0]
             extra = s_in @ self.w_extra
             if self.b_extra is not None:
                 extra = extra + self.b_extra

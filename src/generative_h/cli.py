@@ -104,6 +104,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--activation-mode", choices=["strict", "s2"], default="strict")
     parser.add_argument("--c-model", type=int, default=32)
+    parser.add_argument(
+        "--channels-by-l",
+        type=str,
+        default=None,
+        help="Optional comma-separated channel widths per degree l=0..lmax (e.g. '64,32,16,8,4').",
+    )
     parser.add_argument("--num-layers", type=int, default=3)
     parser.add_argument("--num-heads", type=int, default=4)
     parser.add_argument("--ffn-hidden", type=int, default=48)
@@ -251,12 +257,18 @@ def main(argv: list[str] | None = None) -> dict:
     min_lmax = 2 * max_l_orb + (1 if spinful_soc else 0)
     lmax = min_lmax if args.lmax is None else int(args.lmax)
 
+    channels_by_l = (
+        tuple(int(x.strip()) for x in args.channels_by_l.split(",") if x.strip())
+        if args.channels_by_l
+        else None
+    )
     model_cfg = GenerativeHConfig(
         shell_ls=shell_ls,
         species_table=species_table,
         species_shell_ls=species_shell_ls if is_hetero else None,
         lmax=lmax,
-        c_model=args.c_model,
+        c_model=max(channels_by_l) if channels_by_l is not None else args.c_model,
+        channels_by_l=channels_by_l,
         num_layers=args.num_layers,
         num_heads=args.num_heads,
         ffn_hidden=args.ffn_hidden,
@@ -282,7 +294,8 @@ def main(argv: list[str] | None = None) -> dict:
     print(
         f"GenerativeHModel initialized (species={species_table}, shells={shell_ls}, "
         f"soc={spinful_soc}, magnetic={magnetic}, sectors={model_cfg.n_sectors}, "
-        f"mode={args.activation_mode!r}, lmax={lmax}, c_model={args.c_model}, "
+        f"mode={args.activation_mode!r}, lmax={lmax}, c_model={model_cfg.resolved_c_model}, "
+        f"channels_by_l={model_cfg.resolved_channels_by_l}, "
         f"layers={args.num_layers}, trainable_params={trainable_params:,}).",
         flush=True,
     )
@@ -357,7 +370,8 @@ def main(argv: list[str] | None = None) -> dict:
         "magnetic": magnetic,
         "n_sectors": model_cfg.n_sectors,
         "activation_mode": args.activation_mode,
-        "c_model": args.c_model,
+        "c_model": model_cfg.resolved_c_model,
+        "channels_by_l": list(model_cfg.resolved_channels_by_l),
         "num_layers": args.num_layers,
         "num_heads": args.num_heads,
         "ffn_hidden": args.ffn_hidden,

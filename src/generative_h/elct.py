@@ -21,6 +21,8 @@ from generative_h.norm import EquivariantMergeLayerNorm
 from generative_h.so2_ops import (
     EquivariantChannelLinear,
     O2Linear,
+    _is_uniform_channels,
+    _resolve_channels_tuple,
     rotate_to_global,
     rotate_to_local,
 )
@@ -31,6 +33,8 @@ class SO2MultiHeadVertexAttention(eqx.Module):
 
     lmax: int = eqx.field(static=True)
     c_model: int = eqx.field(static=True)
+    channels_by_l: tuple[int, ...] = eqx.field(static=True)
+    is_uniform: bool = eqx.field(static=True)
     num_heads: int = eqx.field(static=True)
     head_dim: int = eqx.field(static=True)
     alpha_dim: int = eqx.field(static=True)
@@ -55,29 +59,38 @@ class SO2MultiHeadVertexAttention(eqx.Module):
         radial_dim: int,
         cutoff: float,
         *,
+        channels_by_l: tuple[int, ...] | None = None,
         n_sectors: int = 2,
         alpha_dim: int = 16,
         activation_mode: ActivationMode = "strict",
         dtype: jnp.dtype = jnp.float64,
         key: Array,
     ) -> None:
-        if c_model % num_heads != 0:
-            raise ValueError(f"c_model ({c_model}) must be divisible by num_heads ({num_heads}).")
         self.lmax = int(lmax)
-        self.c_model = int(c_model)
+        c_by_l = _resolve_channels_tuple(channels_by_l, c_model, self.lmax)
+        c_max = max(c_by_l)
+        if any(c % num_heads != 0 for c in c_by_l):
+            raise ValueError(
+                f"All channels_by_l ({c_by_l}) must be divisible by num_heads ({num_heads})."
+            )
+        self.channels_by_l = c_by_l
+        self.c_model = c_max
+        self.is_uniform = _is_uniform_channels(c_by_l, c_max)
         self.num_heads = int(num_heads)
-        self.head_dim = c_model // num_heads
+        self.head_dim = c_max // num_heads
         self.alpha_dim = int(alpha_dim)
         self.n_sectors = int(n_sectors)
 
         k1, k2, k3, k4, k5, k6 = jax.random.split(key, 6)
-        extra_act_dim = (2 + n_sectors * (lmax + 1)) * c_model
+        extra_act_dim = (2 + n_sectors * (lmax + 1)) * c_max
         total_extra = extra_act_dim + num_heads * alpha_dim
 
         self.msg_in = O2Linear(
             lmax,
-            3 * c_model,
-            2 * c_model,
+            3 * c_max,
+            2 * c_max,
+            c_in_by_l=tuple(3 * c for c in c_by_l),
+            c_out_by_l=tuple(2 * c for c in c_by_l),
             extra_m0_out=total_extra,
             n_sectors=n_sectors,
             dtype=dtype,
@@ -89,13 +102,23 @@ class SO2MultiHeadVertexAttention(eqx.Module):
         )
         self.msg_act = EquivariantSwiGLUCore(
             lmax,
-            c_model,
+            c_max,
             mode=activation_mode,
+            c_hidden_by_l=c_by_l,
             n_sectors=n_sectors,
             is_local_frame=True,
             dtype=dtype,
         )
-        self.msg_val = O2Linear(lmax, c_model, c_model, n_sectors=n_sectors, dtype=dtype, key=k3)
+        self.msg_val = O2Linear(
+            lmax,
+            c_max,
+            c_max,
+            c_in_by_l=c_by_l,
+            c_out_by_l=c_by_l,
+            n_sectors=n_sectors,
+            dtype=dtype,
+            key=k3,
+        )
 
         self.alpha_norm = eqx.nn.LayerNorm(alpha_dim, dtype=dtype)
         self.alpha_norm = jax.tree_util.tree_map(
@@ -110,7 +133,14 @@ class SO2MultiHeadVertexAttention(eqx.Module):
         )
         self.envelope = PolynomialEnvelope(cutoff=cutoff, exponent=5)
         self.out_proj = EquivariantChannelLinear(
-            lmax, c_model, c_model, n_sectors=n_sectors, dtype=dtype, key=k6
+            lmax,
+            c_max,
+            c_max,
+            c_in_by_l=c_by_l,
+            c_out_by_l=c_by_l,
+            n_sectors=n_sectors,
+            dtype=dtype,
+            key=k6,
         )
 
     def __call__(
@@ -179,10 +209,16 @@ class SO2MultiHeadVertexAttention(eqx.Module):
         )
         attn = exp_weights / denom[edge_src]
 
-        val_heads = val_local.reshape(n_edges, self.num_heads, self.head_dim, self.n_sectors, d_sh)
-        weighted_local = (val_heads * attn[:, :, None, None, None]).reshape(
-            n_edges, self.c_model, self.n_sectors, d_sh
-        )
+        if self.is_uniform:
+            val_heads = val_local.reshape(
+                n_edges, self.num_heads, self.head_dim, self.n_sectors, d_sh
+            )
+            weighted_local = (val_heads * attn[:, :, None, None, None]).reshape(
+                n_edges, self.c_model, self.n_sectors, d_sh
+            )
+        else:
+            head_idx = jnp.arange(self.c_model, dtype=jnp.int32) % self.num_heads
+            weighted_local = val_local * attn[:, head_idx, None, None]
         weighted_global = rotate_to_global(bond_wigner_d, weighted_local)
 
         agg_nodes = jax.ops.segment_sum(weighted_global, edge_src, num_segments=n_nodes)
@@ -214,46 +250,67 @@ class ELCTBlock(eqx.Module):
         radial_dim: int,
         cutoff: float,
         *,
+        channels_by_l: tuple[int, ...] | None = None,
         n_sectors: int = 2,
         activation_mode: ActivationMode = "strict",
         dtype: jnp.dtype = jnp.float64,
         key: Array,
     ) -> None:
         k1, k2, k3 = jax.random.split(key, 3)
-        self.v_norm1 = EquivariantMergeLayerNorm(lmax, c_model, n_sectors=n_sectors, dtype=dtype)
-        self.e_norm1 = EquivariantMergeLayerNorm(lmax, c_model, n_sectors=n_sectors, dtype=dtype)
+        c_by_l = _resolve_channels_tuple(channels_by_l, c_model, lmax)
+        c_max = max(c_by_l)
+        ffn_by_l = tuple(max(1, round(c * ffn_hidden / c_max)) for c in c_by_l)
+        ffn_max = max(ffn_by_l)
+        self.v_norm1 = EquivariantMergeLayerNorm(
+            lmax, c_max, channels_by_l=c_by_l, n_sectors=n_sectors, dtype=dtype
+        )
+        self.e_norm1 = EquivariantMergeLayerNorm(
+            lmax, c_max, channels_by_l=c_by_l, n_sectors=n_sectors, dtype=dtype
+        )
         self.attn = SO2MultiHeadVertexAttention(
             lmax=lmax,
-            c_model=c_model,
+            c_model=c_max,
             num_heads=num_heads,
             radial_dim=radial_dim,
             cutoff=cutoff,
+            channels_by_l=c_by_l,
             n_sectors=n_sectors,
             activation_mode=activation_mode,
             dtype=dtype,
             key=k1,
         )
 
-        self.v_norm2 = EquivariantMergeLayerNorm(lmax, c_model, n_sectors=n_sectors, dtype=dtype)
+        self.v_norm2 = EquivariantMergeLayerNorm(
+            lmax, c_max, channels_by_l=c_by_l, n_sectors=n_sectors, dtype=dtype
+        )
         self.v_ffn = GlobalVertexFFN(
             lmax=lmax,
-            c_model=c_model,
-            c_hidden=ffn_hidden,
+            c_model=c_max,
+            c_hidden=ffn_max,
             mode=activation_mode,
+            channels_by_l=c_by_l,
+            c_hidden_by_l=ffn_by_l,
             n_sectors=n_sectors,
             dtype=dtype,
             key=k2,
         )
 
-        self.v_norm3 = EquivariantMergeLayerNorm(lmax, c_model, n_sectors=n_sectors, dtype=dtype)
-        self.e_norm2 = EquivariantMergeLayerNorm(lmax, c_model, n_sectors=n_sectors, dtype=dtype)
+        self.v_norm3 = EquivariantMergeLayerNorm(
+            lmax, c_max, channels_by_l=c_by_l, n_sectors=n_sectors, dtype=dtype
+        )
+        self.e_norm2 = EquivariantMergeLayerNorm(
+            lmax, c_max, channels_by_l=c_by_l, n_sectors=n_sectors, dtype=dtype
+        )
         self.e_ffn = LocalBondFFN(
             lmax=lmax,
-            c_in=3 * c_model,
-            c_hidden=ffn_hidden,
-            c_out=c_model,
+            c_in=3 * c_max,
+            c_hidden=ffn_max,
+            c_out=c_max,
             radial_dim=radial_dim,
             mode=activation_mode,
+            c_in_by_l=tuple(3 * c for c in c_by_l),
+            c_hidden_by_l=ffn_by_l,
+            c_out_by_l=c_by_l,
             n_sectors=n_sectors,
             dtype=dtype,
             key=k3,
