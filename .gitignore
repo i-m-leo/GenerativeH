@@ -23,6 +23,9 @@ outputs/
 *.eqx
 wandb/
 
+# Paper drafts (local only)
+paper/
+
 # OS / IDE metadata
 .DS_Store
 .idea/
