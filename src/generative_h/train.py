@@ -1,4 +1,6 @@
-"""JIT-compiled Optax training & evaluation engine for `GenerativeHModel`."""
+"""JIT-compiled Optax training & evaluation engine for `GenerativeHModel` with `jax.vmap`
+mini-batching within static shape buckets.
+"""
 
 from __future__ import annotations
 
@@ -9,6 +11,7 @@ from pathlib import Path
 from typing import Literal
 
 import equinox as eqx
+import jax
 import jax.numpy as jnp
 import numpy as np
 import optax
@@ -26,6 +29,7 @@ class TrainConfig:
     """Training hyperparameters for `GenerativeHModel`."""
 
     epochs: int = 240
+    batch_size: int = 4
     learning_rate: float = 2.5e-3
     min_learning_rate: float = 2.0e-5
     weight_decay: float = 1e-5
@@ -60,13 +64,7 @@ def compute_shape_buckets(
     samples: Sequence[AbacusSample],
     num_buckets: int = 4,
 ) -> list[tuple[int, int]]:
-    """Compute sorted static `(max_nodes, max_edges)` padding buckets for single/multi-size datasets.
-
-    Each bucket reserves `+1` dummy node and `+1` dummy edge slot for padded scattering.
-    If the number of distinct crystal atom counts is `<= num_buckets`, each distinct size
-    gets its own tight bucket (zero cross-size waste). Otherwise samples are partitioned
-    into `num_buckets` edge-count quantiles.
-    """
+    """Compute sorted static `(max_nodes, max_edges)` padding buckets for single/multi-size datasets."""
     if not samples:
         raise ValueError("Cannot compute shape buckets from empty sample list.")
     n_buckets = max(1, int(num_buckets))
@@ -80,9 +78,7 @@ def compute_shape_buckets(
     if len(by_nodes) <= n_buckets:
         raw = [(n + 1, max(es) + 1) for n, es in sorted(by_nodes.items())]
     else:
-        pairs = sorted(
-            (int(s.h_offsite.shape[0]), int(s.h_onsite.shape[0])) for s in samples
-        )
+        pairs = sorted((int(s.h_offsite.shape[0]), int(s.h_onsite.shape[0])) for s in samples)
         chunks = np.array_split(np.arange(len(pairs)), n_buckets)
         raw = []
         for ch in chunks:
@@ -92,7 +88,6 @@ def compute_shape_buckets(
             max_n = max(pairs[int(i)][1] for i in ch) + 1
             raw.append((max_n, max_e))
 
-    # Deduplicate and sort by edge capacity
     return sorted(set(raw), key=lambda pair: (pair[1], pair[0]))
 
 
@@ -105,7 +100,6 @@ def select_shape_bucket(
     for bn, be in buckets:
         if bn >= n_real + 1 and be >= e_real + 1:
             return bn, be
-    # Fallback: expand last bucket if an unseen larger test structure arrives
     return max(n_real + 1, buckets[-1][0]), max(e_real + 1, buckets[-1][1])
 
 
@@ -141,13 +135,7 @@ def hamiltonian_loss(
     mae_weight: float = 0.35,
     onsite_loss_weight: float = 0.0,
 ) -> tuple[Array, tuple[Array, Array]]:
-    """Masked Huber + L1 Hamiltonian block loss over valid (non-padded) nodes and edges.
-
-    When `onsite_loss_weight <= 0.0` (default), on-site and off-site entries are pooled flatly
-    by entry count. When `onsite_loss_weight > 0.0` (recommended for multi-species / twisted
-    materials such as MoTe2), on-site and off-site mean losses are balanced explicitly as
-    `(onsite_loss_weight * loss_on + loss_off) / (onsite_loss_weight + 1.0)`.
-    """
+    """Masked Huber + L1 Hamiltonian block loss over valid (non-padded) nodes and edges."""
     pred_on, pred_off = model(graph)
 
     n_mask = graph.node_mask[:, None, None].astype(jnp.real(pred_on).dtype)
@@ -180,7 +168,6 @@ def hamiltonian_loss(
     e_valid_entries = jnp.maximum(jnp.sum(e_mask_full), jnp.ones((), dtype=r_dt))
     tot_entries = n_valid_entries + e_valid_entries
 
-    # Smooth Huber + L1 drives fast initial descent AND sharp sub-meV fine convergence
     huber_on = optax.huber_loss(diff_on, delta=huber_delta) * n_mask_full
     huber_off = optax.huber_loss(diff_off, delta=huber_delta) * e_mask_full
 
@@ -204,6 +191,49 @@ def hamiltonian_loss(
         total_loss = (one - w_mae) * loss_huber + w_mae * mae_all
 
     return total_loss, (mae_on, mae_off)
+
+
+def batched_hamiltonian_loss(
+    model: GenerativeHModel,
+    batched_graph: PeriodicCrystalGraph,
+    batched_onsite: Array,
+    batched_offsite: Array,
+    sample_weights: Array,
+    huber_delta: float = 0.05,
+    mae_weight: float = 0.35,
+    onsite_loss_weight: float = 0.0,
+) -> tuple[Array, tuple[Array, Array]]:
+    """Vectorized `jax.vmap` mini-batch loss normalized over valid (non-dummy) batch items."""
+    losses, (maes_on, maes_off) = jax.vmap(
+        hamiltonian_loss, in_axes=(None, 0, 0, 0, None, None, None)
+    )(
+        model,
+        batched_graph,
+        batched_onsite,
+        batched_offsite,
+        huber_delta,
+        mae_weight,
+        onsite_loss_weight,
+    )
+    w = sample_weights.astype(losses.dtype)
+    denom = jnp.maximum(jnp.sum(w), jnp.ones((), dtype=losses.dtype))
+    return (
+        jnp.sum(losses * w) / denom,
+        (jnp.sum(maes_on * w) / denom, jnp.sum(maes_off * w) / denom),
+    )
+
+
+def _make_zero_masked_item(
+    template: tuple[PeriodicCrystalGraph, Array, Array],
+) -> tuple[PeriodicCrystalGraph, Array, Array]:
+    """Create a zero-masked dummy sample matching `template`'s static shapes for tail batches."""
+    g, y_on, y_off = template
+    g_zero = eqx.tree_at(
+        lambda x: (x.node_mask, x.edge_mask),
+        g,
+        (jnp.zeros_like(g.node_mask), jnp.zeros_like(g.edge_mask)),
+    )
+    return g_zero, jnp.zeros_like(y_on), jnp.zeros_like(y_off)
 
 
 def predict_sample(
@@ -318,9 +348,7 @@ def evaluate_species_pairs(
     pair_off_errs: dict[str, list[np.ndarray]] = {}
 
     for s in samples:
-        pred_on, pred_off = predict_sample(
-            model, s, jit_eval_fn=jit_eval_fn, buckets=buckets
-        )
+        pred_on, pred_off = predict_sample(model, s, jit_eval_fn=jit_eval_fn, buckets=buckets)
         zs = s.structure.atomic_numbers
         spin_fac = 2 if s.spinful else 1
         dim_by_z = {
@@ -375,25 +403,27 @@ def train_generative_h(
     val_samples: Sequence[AbacusSample],
     train_cfg: TrainConfig,
 ) -> tuple[GenerativeHModel, list[dict[str, float]]]:
-    """Train `GenerativeHModel` with multi-bucket static padding and AdamW (`cosine` or `plateau`)."""
+    """Train `GenerativeHModel` with bucketed `jax.vmap` mini-batching and AdamW."""
     if not train_samples:
         raise ValueError("train_samples cannot be empty.")
 
-    # 1. Initialize O(3)-invariant L=0 on-site scalar trace bias from training data
     if train_cfg.init_onsite_bias:
         mean_onsite = compute_species_mean_onsite(train_samples, model.config.species_table)
         model = model.with_onsite_trace_init(mean_onsite)
 
-    # 2. Compute static shape buckets across train + val (+1 dummy slot per bucket)
     all_pool = list(train_samples) + list(val_samples)
     buckets = compute_shape_buckets(all_pool, num_buckets=train_cfg.num_buckets)
     cutoff = model.config.cutoff
     m_dtype = model.node_species_emb.dtype
+    req_batch_size = max(1, int(train_cfg.batch_size))
 
-    padded_train = []
+    # Group training samples by their static shape bucket for zero-recompilation vmap batching
+    bucket_groups: dict[tuple[int, int], list[tuple[PeriodicCrystalGraph, Array, Array]]] = {}
     for s in train_samples:
-        bn, be = select_shape_bucket(buckets, s.h_onsite.shape[0], s.h_offsite.shape[0])
-        padded_train.append(s.padded_for_training(bn, be, cutoff, dtype=m_dtype))
+        b_key = select_shape_bucket(buckets, s.h_onsite.shape[0], s.h_offsite.shape[0])
+        bucket_groups.setdefault(b_key, []).append(
+            s.padded_for_training(b_key[0], b_key[1], cutoff, dtype=m_dtype)
+        )
 
     eval_pool = val_samples if val_samples else train_samples
     padded_val_graphs = []
@@ -402,15 +432,19 @@ def train_generative_h(
         pg, _, _ = s.padded_for_training(bn, be, cutoff, dtype=m_dtype)
         padded_val_graphs.append(pg)
 
+    steps_per_epoch = sum(
+        (len(items) + min(req_batch_size, len(items)) - 1) // min(req_batch_size, len(items))
+        for items in bucket_groups.values()
+    )
     print(
-        f"Static shape buckets ({len(buckets)}): "
-        + ", ".join(f"(N<={bn}, E<={be})" for bn, be in buckets)
+        f"Static shape buckets ({len(buckets)}, batch_size<={req_batch_size}, "
+        f"steps/epoch={steps_per_epoch}): "
+        + ", ".join(f"(N<={bn}, E<={be})" for bn, be in buckets),
+        flush=True,
     )
 
-    total_steps = max(train_cfg.epochs * len(padded_train), 10)
-    warmup_steps = min(
-        max(len(padded_train) * train_cfg.warmup_epochs, 5), max(total_steps // 5, 1)
-    )
+    total_steps = max(train_cfg.epochs * steps_per_epoch, 10)
+    warmup_steps = min(max(steps_per_epoch * train_cfg.warmup_epochs, 5), max(total_steps // 5, 1))
 
     use_plateau = train_cfg.scheduler == "plateau"
     if use_plateau:
@@ -440,20 +474,22 @@ def train_generative_h(
     opt_state = optimizer.init(eqx.filter(model, eqx.is_inexact_array))
 
     @eqx.filter_jit
-    def _train_step(
+    def _batched_train_step(
         m: GenerativeHModel,
         state: optax.OptState,
-        g: PeriodicCrystalGraph,
-        y_on: Array,
-        y_off: Array,
+        b_g: PeriodicCrystalGraph,
+        b_yon: Array,
+        b_yoff: Array,
+        b_weights: Array,
     ) -> tuple[GenerativeHModel, optax.OptState, Array, Array, Array]:
         (loss_val, (mae_on, mae_off)), grads = eqx.filter_value_and_grad(
-            hamiltonian_loss, has_aux=True
+            batched_hamiltonian_loss, has_aux=True
         )(
             m,
-            g,
-            y_on,
-            y_off,
+            b_g,
+            b_yon,
+            b_yoff,
+            b_weights,
             train_cfg.huber_delta,
             train_cfg.mae_loss_weight,
             train_cfg.onsite_loss_weight,
@@ -467,12 +503,16 @@ def train_generative_h(
         return m(g)
 
     def _set_plateau_lr(state: optax.OptState, lr_val: float) -> optax.OptState:
-        # optax.chain([clip, inject_hyperparams(adamw)]) stores InjectStatefulHyperparamsState at [1]
         state_list = list(state)
         hp = dict(state_list[1].hyperparams)
         hp["learning_rate"] = jnp.asarray(lr_val, dtype=jnp.float64)
         state_list[1] = state_list[1]._replace(hyperparams=hp)
         return tuple(state_list)
+
+    # Pre-build zero-masked dummy items per bucket so remainder batches never trigger recompiles
+    dummy_by_bucket = {
+        b_key: _make_zero_masked_item(items[0]) for b_key, items in bucket_groups.items()
+    }
 
     rng = np.random.default_rng(train_cfg.seed)
     best_model = model
@@ -494,17 +534,40 @@ def train_generative_h(
         elif use_plateau and epoch == train_cfg.warmup_epochs + 1:
             opt_state = _set_plateau_lr(opt_state, current_lr)
 
-        order = rng.permutation(len(padded_train))
-        ep_losses, ep_on, ep_off = [], [], []
-        for idx in order:
-            p_graph, y_on, y_off = padded_train[int(idx)]
-            model, opt_state, l_val, m_on, m_off = _train_step(
-                model, opt_state, p_graph, y_on, y_off
+        # Build shuffled mini-batches within each static bucket, then shuffle batch order
+        epoch_batches: list[tuple[PeriodicCrystalGraph, Array, Array, Array, float]] = []
+        for b_key, items in bucket_groups.items():
+            eff_b = min(req_batch_size, len(items))
+            perm = rng.permutation(len(items))
+            dummy_item = dummy_by_bucket[b_key]
+            for start in range(0, len(items), eff_b):
+                sel = perm[start : start + eff_b]
+                real_count = len(sel)
+                chunk = [items[int(i)] for i in sel]
+                weights = [1.0] * real_count
+                while len(chunk) < eff_b:
+                    chunk.append(dummy_item)
+                    weights.append(0.0)
+                b_g = jax.tree_util.tree_map(
+                    lambda *xs: jnp.stack(xs, axis=0), *(c[0] for c in chunk)
+                )
+                b_yon = jnp.stack([c[1] for c in chunk], axis=0)
+                b_yoff = jnp.stack([c[2] for c in chunk], axis=0)
+                b_w = jnp.asarray(weights, dtype=jnp.float32)
+                epoch_batches.append((b_g, b_yon, b_yoff, b_w, float(real_count)))
+
+        batch_order = rng.permutation(len(epoch_batches))
+        ep_loss_sum, ep_on_sum, ep_off_sum, ep_weight_sum = 0.0, 0.0, 0.0, 0.0
+        for b_idx in batch_order:
+            b_g, b_yon, b_yoff, b_w, n_real_in_batch = epoch_batches[int(b_idx)]
+            model, opt_state, l_val, m_on, m_off = _batched_train_step(
+                model, opt_state, b_g, b_yon, b_yoff, b_w
             )
             step_count += 1
-            ep_losses.append(float(l_val))
-            ep_on.append(float(m_on) * 1e3)
-            ep_off.append(float(m_off) * 1e3)
+            ep_loss_sum += float(l_val) * n_real_in_batch
+            ep_on_sum += float(m_on) * 1e3 * n_real_in_batch
+            ep_off_sum += float(m_off) * 1e3 * n_real_in_batch
+            ep_weight_sum += n_real_in_batch
 
         if epoch == 1 or epoch % train_cfg.log_every == 0 or epoch == train_cfg.epochs:
             val_metrics = evaluate_samples(
@@ -513,15 +576,16 @@ def train_generative_h(
                 jit_eval_fn=_eval_forward,
                 padded_graphs=padded_val_graphs,
             )
-            improved_best = val_metrics.overall_mae_mev < best_val_mae
-            if improved_best:
+            if val_metrics.overall_mae_mev < best_val_mae:
                 best_val_mae = val_metrics.overall_mae_mev
                 best_model = model
                 if ckpt_path is not None:
                     eqx.tree_serialise_leaves(ckpt_path, best_model)
 
             if use_plateau and epoch > train_cfg.warmup_epochs:
-                if val_metrics.overall_mae_mev < plateau_ref_mae * (1.0 - train_cfg.lr_min_rel_delta):
+                if val_metrics.overall_mae_mev < plateau_ref_mae * (
+                    1.0 - train_cfg.lr_min_rel_delta
+                ):
                     plateau_ref_mae = val_metrics.overall_mae_mev
                     bad_evals = 0
                 else:
@@ -534,7 +598,8 @@ def train_generative_h(
                             print(
                                 f"  [ReduceLROnPlateau] epoch={epoch}: "
                                 f"val_MAE={val_metrics.overall_mae_mev:.4f} meV (ref={plateau_ref_mae:.4f}) "
-                                f"-> lr {current_lr:.3e} -> {new_lr:.3e}"
+                                f"-> lr {current_lr:.3e} -> {new_lr:.3e}",
+                                flush=True,
                             )
                             current_lr = new_lr
                             opt_state = _set_plateau_lr(opt_state, current_lr)
@@ -547,12 +612,13 @@ def train_generative_h(
                 if schedule_fn is not None
                 else current_lr
             )
+            denom_w = max(ep_weight_sum, 1.0)
             rec = {
                 "epoch": float(epoch),
                 "lr": effective_lr,
-                "train_loss": float(np.mean(ep_losses)),
-                "train_onsite_mae_mev": float(np.mean(ep_on)),
-                "train_offsite_mae_mev": float(np.mean(ep_off)),
+                "train_loss": ep_loss_sum / denom_w,
+                "train_onsite_mae_mev": ep_on_sum / denom_w,
+                "train_offsite_mae_mev": ep_off_sum / denom_w,
                 "val_overall_mae_mev": val_metrics.overall_mae_mev,
                 "val_onsite_mae_mev": val_metrics.onsite_mae_mev,
                 "val_offsite_mae_mev": val_metrics.offsite_mae_mev,

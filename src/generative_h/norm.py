@@ -1,20 +1,19 @@
-"""EquiformerV3 Merged Equivariant LayerNorm (`arXiv:2604.09130`).
-
-Computes a single degree-balanced variance across all `(sigma, l, m)` components while
-centering only the true `O(3)` invariant scalar `(sigma=+1, l=0)`. Preserves relative
-magnitude ratios across angular degrees `l = 0..L_max` and maintains strict `O(3)` equivariance.
-"""
+"""EquiformerV3 Merged Equivariant LayerNorm (`arXiv:2604.09130`) without scatter-copy updates."""
 
 from __future__ import annotations
 
+import functools
+
 import equinox as eqx
+import jax
 import jax.numpy as jnp
 import numpy as np
 from jax import Array
 
-from generative_h.so2_ops import _degree_index_map
+from generative_h.so2_ops import _degree_index_map, _scalar_00_mask
 
 
+@functools.cache
 def _degree_balance_weights(lmax: int) -> np.ndarray:
     """Return `(1, 2, (lmax+1)**2)` degree-balanced weights summing to `1.0` over `(2, D)`."""
     d_sh = (lmax + 1) ** 2
@@ -54,26 +53,22 @@ class EquivariantMergeLayerNorm(eqx.Module):
 
     def __call__(self, x: Array) -> Array:
         """Normalize `(..., C, 2, (lmax+1)**2)` with shared degree-balanced RMS."""
+        d_sh = (self.lmax + 1) ** 2
+        mask_00 = jnp.asarray(_scalar_00_mask(d_sh), dtype=x.dtype)
         if self.centering:
-            s_0e = x[..., :, 0, 0]
-            mean_0e = jnp.mean(s_0e, axis=-1, keepdims=True)
-            x = x.at[..., :, 0, 0].set(s_0e - mean_0e)
+            mean_0e = jnp.mean(x[..., :, 0, 0], axis=-1, keepdims=True)  # (..., 1)
+            x = x - mean_0e[..., None, None] * mask_00
 
         bal = jnp.asarray(_degree_balance_weights(self.lmax), dtype=x.dtype)
-        # Shared variance averaged across channels C and degree-balanced over (sigma, l, m)
         sq_weighted = (x * x) * bal
         shared_var = jnp.mean(jnp.sum(sq_weighted, axis=(-2, -1)), axis=-1)
         inv_rms = jax.lax.rsqrt(shared_var + jnp.asarray(self.eps, dtype=x.dtype))[
             ..., None, None, None
         ]
 
-        x_norm = x * inv_rms
         l_map = _degree_index_map(self.lmax)
-        gamma = self.affine_weight[:, :, l_map]  # (C, 2, D)
-        y = x_norm * gamma
+        gamma = self.affine_weight[:, :, l_map]
+        y = (x * inv_rms) * gamma
         if self.affine_bias_0e is not None:
-            y = y.at[..., :, 0, 0].add(self.affine_bias_0e)
+            y = y + self.affine_bias_0e[:, None, None] * mask_00
         return y
-
-
-import jax  # noqa: E402

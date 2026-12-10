@@ -1,10 +1,5 @@
 """DeepH-2 Equivariant Local-Coordinate Transformer (`ELCTBlock`, `arXiv:2401.17015`)
-upgraded with EquiformerV3 (`arXiv:2604.09130`) innovations:
-  1. Pre-norm `EquivariantMergeLayerNorm` preserving cross-degree magnitude ratios.
-  2. Bond-aligned `O2Linear` + nonlinear `EquivariantSwiGLUCore` value message pathway
-     weighted by smooth polynomial cutoff multi-head attention (`O(|E|)` vertex aggregation).
-  3. Dedicated `O(|E|)` bond-frame `LocalBondFFN` edge update stream predicting off-site
-     Hamiltonian blocks without `O(|E| * <k>)` line-graph message passing overhead.
+with vectorized radial projections and J-aligned local O(2) frame operations.
 """
 
 from __future__ import annotations
@@ -78,7 +73,6 @@ class SO2MultiHeadVertexAttention(eqx.Module):
         extra_act_dim = (2 + 2 * (lmax + 1)) * c_model
         total_extra = extra_act_dim + num_heads * alpha_dim
 
-        # Concatenate (v_src, v_dst, e_ij) in bond frame -> 3 * c_model channels
         self.msg_in = O2Linear(
             lmax, 3 * c_model, 2 * c_model, extra_m0_out=total_extra, dtype=dtype, key=k1
         )
@@ -86,7 +80,9 @@ class SO2MultiHeadVertexAttention(eqx.Module):
         self.rad_to_extra = jax.tree_util.tree_map(
             lambda a: a.astype(dtype) if eqx.is_array(a) else a, self.rad_to_extra
         )
-        self.msg_act = EquivariantSwiGLUCore(lmax, c_model, mode=activation_mode, dtype=dtype)
+        self.msg_act = EquivariantSwiGLUCore(
+            lmax, c_model, mode=activation_mode, is_local_frame=True, dtype=dtype
+        )
         self.msg_val = O2Linear(lmax, c_model, c_model, dtype=dtype, key=k3)
 
         self.alpha_norm = eqx.nn.LayerNorm(alpha_dim, dtype=dtype)
@@ -119,26 +115,34 @@ class SO2MultiHeadVertexAttention(eqx.Module):
         n_edges = edge_src.shape[0]
         d_sh = (self.lmax + 1) ** 2
 
-        # Gather (v_i, v_j, e_ij) and rotate into bond frame (z' || r_ij)
-        x_cat_global = jnp.concatenate(
-            [v_norm[edge_src], v_norm[edge_dst], e_norm], axis=1
-        )  # (E, 3*C, 2, D)
+        x_cat_global = jnp.concatenate([v_norm[edge_src], v_norm[edge_dst], e_norm], axis=1)
         x_cat_local = rotate_to_local(bond_wigner_d, x_cat_global)
 
         x_two, extra_all = self.msg_in(x_cat_local)
         extra_act_dim = (2 + 2 * (self.lmax + 1)) * self.c_model
-        extra_act = extra_all[:, :extra_act_dim] + jax.vmap(self.rad_to_extra)(radial_emb)
-        alpha_raw = extra_all[:, extra_act_dim:] + jax.vmap(self.rad_to_alpha)(radial_emb)
+        extra_act = extra_all[:, :extra_act_dim] + (
+            radial_emb @ self.rad_to_extra.weight.T + self.rad_to_extra.bias
+        )
+        alpha_raw = extra_all[:, extra_act_dim:] + (
+            radial_emb @ self.rad_to_alpha.weight.T + self.rad_to_alpha.bias
+        )
 
-        # Nonlinear local-frame value message
         msg_hidden = self.msg_act(x_two, extra_act)
-        val_local = self.msg_val(msg_hidden)  # (E, C, 2, D)
+        val_local = self.msg_val(msg_hidden)
 
-        # EquiformerV3 smooth-cutoff multi-head attention logits
+        # Vectorized LayerNorm over last axis without nested vmap(vmap(eqx.nn.LayerNorm))
         alpha_heads = alpha_raw.reshape(n_edges, self.num_heads, self.alpha_dim)
-        alpha_normed = jax.vmap(jax.vmap(self.alpha_norm))(alpha_heads)
+        a_mean = jnp.mean(alpha_heads, axis=-1, keepdims=True)
+        a_var = jnp.var(alpha_heads, axis=-1, keepdims=True)
+        eps = jnp.asarray(self.alpha_norm.eps, dtype=v_norm.dtype)
+        alpha_normed = (alpha_heads - a_mean) * jax.lax.rsqrt(a_var + eps)
+        if self.alpha_norm.weight is not None:
+            alpha_normed = alpha_normed * self.alpha_norm.weight
+        if self.alpha_norm.bias is not None:
+            alpha_normed = alpha_normed + self.alpha_norm.bias
+
         alpha_act = smooth_leaky_relu(alpha_normed, negative_slope=0.2)
-        logits = jnp.einsum("eha,ha->eh", alpha_act, self.alpha_vec)  # (E, H)
+        logits = jnp.einsum("eha,ha->eh", alpha_act, self.alpha_vec)
 
         valid_env = self.envelope(edge_dist) * edge_mask.astype(v_norm.dtype)
         masked_logits = jnp.where(
@@ -151,9 +155,8 @@ class SO2MultiHeadVertexAttention(eqx.Module):
         denom = jax.ops.segment_sum(exp_weights, edge_src, num_segments=n_nodes) + jnp.asarray(
             1e-12, dtype=v_norm.dtype
         )
-        attn = exp_weights / denom[edge_src]  # (E, H)
+        attn = exp_weights / denom[edge_src]
 
-        # Weight multi-head value messages and counter-rotate back to global crystal frame
         val_heads = val_local.reshape(n_edges, self.num_heads, self.head_dim, 2, d_sh)
         weighted_local = (val_heads * attn[:, :, None, None, None]).reshape(
             n_edges, self.c_model, 2, d_sh
@@ -243,7 +246,6 @@ class ELCTBlock(eqx.Module):
         node_mask: Array,
         edge_mask: Array,
     ) -> tuple[Array, Array]:
-        # 1. Vertex multi-head bond-aligned SO(2) attention + residual
         dv = self.attn(
             self.v_norm1(v),
             self.e_norm1(e),
@@ -257,11 +259,9 @@ class ELCTBlock(eqx.Module):
         )
         v = v + dv
 
-        # 2. Vertex global equivariant FFN + residual
         v_mask_f = node_mask[:, None, None, None].astype(v.dtype)
         v = v + self.v_ffn(self.v_norm2(v)) * v_mask_f
 
-        # 3. O(|E|) local-frame O(2) edge update using updated vertices (v_i, v_j, e_ij)
         v_n3 = self.v_norm3(v)
         e_n2 = self.e_norm2(e)
         edge_cat_global = jnp.concatenate([v_n3[edge_src], v_n3[edge_dst], e_n2], axis=1)

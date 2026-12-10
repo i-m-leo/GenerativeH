@@ -307,11 +307,15 @@ def load_abacus_directory(
         if r_key in sr_dict:
             s_blk = sr_dict[r_key][r0:r1, c0:c1].toarray()
             if np.any(s_blk):
-                s_offsite[e, :di, :dj] = abacus_to_standard_block(s_blk, ls_i, ls_j, spinful=spinful)
+                s_offsite[e, :di, :dj] = abacus_to_standard_block(
+                    s_blk, ls_i, ls_j, spinful=spinful
+                )
         if r_key in hr_dict:
             h_blk = hr_dict[r_key][r0:r1, c0:c1].toarray() * RY_TO_EV
             if np.any(h_blk):
-                h_offsite[e, :di, :dj] = abacus_to_standard_block(h_blk, ls_i, ls_j, spinful=spinful)
+                h_offsite[e, :di, :dj] = abacus_to_standard_block(
+                    h_blk, ls_i, ls_j, spinful=spinful
+                )
 
     return AbacusSample(
         name=job_path.name,
@@ -423,9 +427,7 @@ def load_deeph_hdf5(
         structure=structure, cutoff=cutoff, species_table=resolved_species, dtype=dtype
     )
     spin_fac = 2 if spinful else 1
-    d_orb = max(
-        spin_fac * sum(2 * l + 1 for l in ls) for ls in elem_orbitals.values()
-    )
+    d_orb = max(spin_fac * sum(2 * l + 1 for l in ls) for ls in elem_orbitals.values())
     dtype = np.complex128 if spinful else np.float64
 
     n_atoms = structure.num_atoms

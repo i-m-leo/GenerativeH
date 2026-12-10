@@ -1,5 +1,5 @@
-"""Wigner-Eckart Clebsch-Gordan orbital matrix reconstruction heads with exact Hermiticity
-and full Spin-Orbit Coupling (`SU(2) x O(3) x {I, T}`) complex extension support.
+"""Wigner-Eckart Clebsch-Gordan orbital matrix reconstruction heads with single-GEMM synthesis,
+exact Hermiticity, heterogeneous multi-species basis support, and SOC complex extensions.
 """
 
 from __future__ import annotations
@@ -19,6 +19,8 @@ from generative_h.activation import PolynomialEnvelope
 from generative_h.norm import EquivariantMergeLayerNorm
 from generative_h.symmetry import SpinorSOCConverter
 
+Mapping_or_Array = Array | np.ndarray
+
 
 @functools.cache
 def _cached_cg(l1: int, l2: int, L: int) -> np.ndarray:
@@ -31,13 +33,7 @@ def _build_orbital_cg_tensors(
     shell_ls_col: Sequence[int] | None = None,
     n_orb_pad: int | None = None,
 ) -> tuple[int, dict[tuple[int, int], np.ndarray]]:
-    """Build orthonormal Clebsch-Gordan synthesis tensors per `(sigma_idx, L)` for `B_row (x) B_col`.
-
-    Supports both homogeneous (`shell_ls_col is None`) and heterogeneous multi-species pairs
-    (`shell_ls_row != shell_ls_col`, e.g., Mo `s3p2d2` x S `s2p2d1` in DeepH-E3/DeepH-2).
-    When `n_orb_pad` is provided, each exact `(n_row, n_col)` CG block is embedded in the
-    top-left `[:n_row, :n_col]` of `(2L + 1, n_orb_pad, n_orb_pad)` with zero fake couplings.
-    """
+    """Build orthonormal Clebsch-Gordan synthesis tensors per `(sigma_idx, L)` for `B_row (x) B_col`."""
     ls_col = shell_ls_row if shell_ls_col is None else shell_ls_col
     off_r = [0]
     for l in shell_ls_row:
@@ -63,9 +59,7 @@ def _build_orbital_cg_tensors(
                     )
                 sigma = (-1) ** (l1 + l2 + L)
                 sigma_idx = 0 if sigma == 1 else 1
-                cg_sub = np.asarray(
-                    e3nn.clebsch_gordan(l1, l2, L), dtype=np.float64
-                )  # (2l1+1, 2l2+1, 2L+1)
+                cg_sub = _cached_cg(l1, l2, L)
                 full = np.zeros((2 * L + 1, n_pad, n_pad), dtype=np.float64)
                 full[:, r0:r1, c0:c1] = np.transpose(cg_sub, (2, 0, 1))
                 buckets.setdefault((sigma_idx, L), []).append(full)
@@ -116,22 +110,54 @@ def _build_soc_ls1_cg_tensors(
     return {key: np.stack(mats, axis=0) for key, mats in buckets.items()}
 
 
-class OrbitalTensorProjection(eqx.Module):
-    """Equivariant linear projection from `(..., C, 2, (lmax+1)**2)` to `(..., n_orb, n_orb)`
-    (or `(..., 3, n_orb, n_orb)` for `l_s = 1e` SOC blocks) via precomputed CG tensors.
-    """
+@functools.cache
+def _cached_flat_cg_spec(
+    shell_ls_row: tuple[int, ...],
+    shell_ls_col: tuple[int, ...],
+    lmax: int,
+    n_orb_pad: int,
+    is_vector_spin: bool,
+) -> tuple[tuple[tuple[int, int], ...], tuple[int, ...], np.ndarray, np.ndarray | None]:
+    """Precompute and cache a single flattened `(K_tot, out_flat)` CG synthesis matrix.
 
+    Keeping static CG tables in this process-level cache rather than inside Equinox PyTree
+    leaves prevents `optax.adamw` decoupled weight decay from shrinking frozen CG matrices
+    and replaces 10+ per-degree rank-4 einsums with a SINGLE dense matrix multiplication.
+    """
+    if not is_vector_spin:
+        _, cg_dict = _build_orbital_cg_tensors(
+            shell_ls_row, lmax, shell_ls_col=shell_ls_col, n_orb_pad=n_orb_pad
+        )
+        out_flat = n_orb_pad * n_orb_pad
+    else:
+        cg_dict = _build_soc_ls1_cg_tensors(
+            shell_ls_row, lmax, shell_ls_col=shell_ls_col, n_orb_pad=n_orb_pad
+        )
+        out_flat = 3 * n_orb_pad * n_orb_pad
+
+    sorted_keys = tuple(sorted(cg_dict.keys()))
+    mults = tuple(int(cg_dict[k].shape[0]) for k in sorted_keys)
+    flat_blocks = [
+        cg_dict[k].reshape(cg_dict[k].shape[0] * cg_dict[k].shape[1], out_flat) for k in sorted_keys
+    ]
+    cg_flat = np.concatenate(flat_blocks, axis=0) if flat_blocks else np.zeros((0, out_flat))
+    cg_00 = cg_dict[(0, 0)][:, 0, :, :] if ((0, 0) in cg_dict and not is_vector_spin) else None
+    return sorted_keys, mults, cg_flat, cg_00
+
+
+class OrbitalTensorProjection(eqx.Module):
+    """Fused single-GEMM equivariant linear projection to orbital matrix blocks."""
+
+    shell_ls_row: tuple[int, ...] = eqx.field(static=True)
+    shell_ls_col: tuple[int, ...] = eqx.field(static=True)
     lmax: int = eqx.field(static=True)
     n_orb: int = eqx.field(static=True)
     is_vector_spin: bool = eqx.field(static=True)
     active_keys: tuple[tuple[int, int], ...] = eqx.field(static=True)
 
     norm: EquivariantMergeLayerNorm
-    weights: tuple[Array, ...]  # per active (sigma_idx, L): (num_types, C, M_{sigma, L})
-    bias_0e: Array | None  # (num_types, M_{0, 0}) only when (0, 0) in active_keys and allow_bias
-    cg_tensors: tuple[
-        Array, ...
-    ]  # static-like frozen basis tensors stored as non-trainable via stop_gradient
+    weights: tuple[Array, ...]
+    bias_0e: Array | None
 
     def __init__(
         self,
@@ -147,58 +173,53 @@ class OrbitalTensorProjection(eqx.Module):
         dtype: jnp.dtype = jnp.float64,
         key: Array,
     ) -> None:
+        ls_r = tuple(int(x) for x in shell_ls)
+        ls_c = ls_r if shell_ls_col is None else tuple(int(x) for x in shell_ls_col)
+        n_r = sum(2 * l + 1 for l in ls_r)
+        n_c = sum(2 * l + 1 for l in ls_c)
+        n_orb = max(n_r, n_c) if n_orb_pad is None else int(n_orb_pad)
+
+        self.shell_ls_row = ls_r
+        self.shell_ls_col = ls_c
         self.lmax = int(lmax)
+        self.n_orb = int(n_orb)
         self.is_vector_spin = bool(is_vector_spin)
         self.norm = EquivariantMergeLayerNorm(lmax, c_model, dtype=dtype)
 
-        if not is_vector_spin:
-            n_orb, cg_dict = _build_orbital_cg_tensors(
-                shell_ls, lmax, shell_ls_col=shell_ls_col, n_orb_pad=n_orb_pad
-            )
-        else:
-            ls_c = shell_ls if shell_ls_col is None else shell_ls_col
-            n_r = sum(2 * l + 1 for l in shell_ls)
-            n_c = sum(2 * l + 1 for l in ls_c)
-            n_orb = max(n_r, n_c) if n_orb_pad is None else int(n_orb_pad)
-            cg_dict = _build_soc_ls1_cg_tensors(
-                shell_ls, lmax, shell_ls_col=shell_ls_col, n_orb_pad=n_orb
-            )
-        self.n_orb = int(n_orb)
-
-        sorted_keys = tuple(sorted(cg_dict.keys()))
+        sorted_keys, mults, _, _ = _cached_flat_cg_spec(
+            ls_r, ls_c, self.lmax, self.n_orb, self.is_vector_spin
+        )
         self.active_keys = sorted_keys
 
         subkeys = jax.random.split(key, max(len(sorted_keys), 1))
         std = 1.0 / math.sqrt(c_model)
         w_list = []
-        cg_list = []
         bias_0e = None
-        for idx, k_pair in enumerate(sorted_keys):
-            cg_arr = cg_dict[k_pair]
-            mult = cg_arr.shape[0]
+        for idx, (k_pair, mult) in enumerate(zip(sorted_keys, mults, strict=True)):
             w = jax.random.normal(subkeys[idx], (num_pair_types, c_model, mult), dtype=dtype) * std
             w_list.append(w)
-            cg_list.append(jnp.asarray(cg_arr, dtype=dtype))
             if k_pair == (0, 0) and allow_scalar_bias:
                 bias_0e = jnp.zeros((num_pair_types, mult), dtype=dtype)
 
         self.weights = tuple(w_list)
         self.bias_0e = bias_0e
-        self.cg_tensors = tuple(cg_list)
+
+    @property
+    def cg_tensors(self) -> tuple[Array, ...]:
+        """Empty PyTree tuple (static CG matrices live in module cache, not trainable leaves)."""
+        return ()
 
     def with_initialized_scalar_bias(
         self, mean_onsite_blocks: Mapping_or_Array
     ) -> OrbitalTensorProjection:
-        """Return a copy with `bias_0e` initialized from exact O(3)-invariant L=0 traces.
-
-        `mean_onsite_blocks` has shape `(num_pair_types, n_orb, n_orb)`. Because the CG basis
-        is orthonormal (`sum_{i,j} CG[m,0,i,j] CG[m',0,i,j] = delta_{m,m'}`), the exact
-        O(3)-invariant scalar projection is `b_0e[t, m] = sum_{i,j} CG[m, 0, i, j] * H_mean[t, i, j]`.
-        """
+        """Return a copy with `bias_0e` initialized from exact O(3)-invariant L=0 traces."""
         if self.bias_0e is None or (0, 0) not in self.active_keys:
             return self
-        idx_00 = self.active_keys.index((0, 0))
-        cg_00 = jax.lax.stop_gradient(self.cg_tensors[idx_00])[:, 0, :, :]  # (M_00, n_orb, n_orb)
+        _, _, _, cg_00_np = _cached_flat_cg_spec(
+            self.shell_ls_row, self.shell_ls_col, self.lmax, self.n_orb, self.is_vector_spin
+        )
+        assert cg_00_np is not None
+        cg_00 = jnp.asarray(cg_00_np, dtype=self.bias_0e.dtype)
         h_mean = jnp.asarray(mean_onsite_blocks, dtype=self.bias_0e.dtype)
         new_bias = jnp.einsum("mij,tij->tm", cg_00, h_mean)
         return eqx.tree_at(lambda m: m.bias_0e, self, new_bias)
@@ -207,37 +228,39 @@ class OrbitalTensorProjection(eqx.Module):
         """Project `(B, C, 2, D)` features + `(B,)` integer type indices -> orbital blocks."""
         x_n = self.norm(x)
         b_size = x_n.shape[0]
-        if not self.is_vector_spin:
-            out = jnp.zeros((b_size, self.n_orb, self.n_orb), dtype=x.dtype)
-        else:
-            out = jnp.zeros((b_size, 3, self.n_orb, self.n_orb), dtype=x.dtype)
+        _, _, cg_flat_np, _ = _cached_flat_cg_spec(
+            self.shell_ls_row, self.shell_ls_col, self.lmax, self.n_orb, self.is_vector_spin
+        )
 
+        coeff_chunks: list[Array] = []
+        arange_b = jnp.arange(b_size, dtype=jnp.int32)
         for idx, (sigma_idx, L) in enumerate(self.active_keys):
             sl = slice(L * L, (L + 1) * (L + 1))
             feat_l = x_n[:, :, sigma_idx, sl]  # (B, C, 2L + 1)
-            w_t = self.weights[idx][pair_type_idx]  # (B, C, M)
-            coeffs = jnp.einsum("bcm,bck->bmk", w_t, feat_l)  # (B, M, 2L + 1)
-            if (sigma_idx, L) == (0, 0) and self.bias_0e is not None:
-                coeffs = coeffs + self.bias_0e[pair_type_idx][:, :, None]
-
-            cg = jax.lax.stop_gradient(self.cg_tensors[idx])
-            if not self.is_vector_spin:
-                out = out + jnp.einsum("bmk,mkij->bij", coeffs, cg)
+            w_arr = self.weights[idx]  # (T, C, M)
+            if w_arr.shape[0] == 1:
+                coeffs = jnp.einsum("bck,cm->bmk", feat_l, w_arr[0])
             else:
-                out = out + jnp.einsum("bmk,mksij->bsij", coeffs, cg)
-        return out
+                coeffs = jnp.einsum("bck,tcm->btmk", feat_l, w_arr)[arange_b, pair_type_idx]
+            if (sigma_idx, L) == (0, 0) and self.bias_0e is not None:
+                b0 = (
+                    self.bias_0e[0][None, :, None]
+                    if self.bias_0e.shape[0] == 1
+                    else self.bias_0e[pair_type_idx][:, :, None]
+                )
+                coeffs = coeffs + b0
+            coeff_chunks.append(coeffs.reshape(b_size, -1))
 
-
-Mapping_or_Array = Array | np.ndarray
+        coeffs_flat = jnp.concatenate(coeff_chunks, axis=-1)  # (B, K_tot)
+        cg_flat = jnp.asarray(cg_flat_np, dtype=x.dtype)
+        out_flat = coeffs_flat @ cg_flat
+        if not self.is_vector_spin:
+            return out_flat.reshape(b_size, self.n_orb, self.n_orb)
+        return out_flat.reshape(b_size, 3, self.n_orb, self.n_orb)
 
 
 class HeterogeneousOrbitalProjection(eqx.Module):
-    """DeepH-E3/DeepH-2-consistent per-species-pair Wigner-Eckart projection for heterogeneous bases.
-
-    Each pair type `t` (e.g. Mo-Mo 19x19, Mo-S 19x13, S-Mo 13x19, S-S 13x13) owns its exact
-    Clebsch-Gordan synthesis tensor `CG(ls_i, ls_j)` with zero fake padded orbital couplings,
-    embedding outputs cleanly into the top-left `[:d_i, :d_j]` of `(B, D_max, D_max)`.
-    """
+    """Per-species-pair Wigner-Eckart projection for heterogeneous multi-element bases."""
 
     n_orb: int = eqx.field(static=True)
     is_vector_spin: bool = eqx.field(static=True)
@@ -276,7 +299,7 @@ class HeterogeneousOrbitalProjection(eqx.Module):
 
     @property
     def cg_tensors(self) -> tuple[Array, ...]:
-        return tuple(t for proj in self.projections for t in proj.cg_tensors)
+        return ()
 
     def with_initialized_scalar_bias(
         self, mean_onsite_blocks: Mapping_or_Array
@@ -307,18 +330,7 @@ OrbitalProjModule = OrbitalTensorProjection | HeterogeneousOrbitalProjection
 
 
 class WignerEckartHamiltonianHead(eqx.Module):
-    """Wigner-Eckart output head reconstructing periodic on-site & off-site DFT Hamiltonians.
-
-    Guarantees:
-      1. Exact O(3) rotation + spatial inversion equivariance (`D(O) H D(O)^T`).
-      2. Smooth `C^2` cutoff decay to `0` at `d_ij = cutoff`.
-      3. Exact algebraic Hermiticity:
-           `H_{ii}(0) = H_{ii}(0)^dagger` and `H_{ij}(R) = H_{ji}(-R)^dagger`.
-      4. Supports both uniform and heterogeneous multi-species orbital bases (`species_shell_ls`).
-      5. Optional Spin-Orbit Coupling (`spinful_soc=True`) reconstructing complex
-         `2*N_orb x 2*N_orb` blocks with exact time-reversal invariance `T H T^{-1} = H`
-         (when `magnetic=False`) or full magnetic TR-odd components (`magnetic=True`).
-    """
+    """Wigner-Eckart output head reconstructing periodic on-site & off-site DFT Hamiltonians."""
 
     spinful_soc: bool = eqx.field(static=True)
     magnetic: bool = eqx.field(static=True)
@@ -327,7 +339,6 @@ class WignerEckartHamiltonianHead(eqx.Module):
     onsite_ls0_even: OrbitalProjModule
     offsite_ls0_even: OrbitalProjModule
 
-    # Reserved SOC / magnetic projections (instantiated only when spinful_soc=True)
     onsite_ls1_even: OrbitalProjModule | None
     offsite_ls1_even: OrbitalProjModule | None
     onsite_ls0_odd: OrbitalProjModule | None
@@ -443,7 +454,6 @@ class WignerEckartHamiltonianHead(eqx.Module):
             h_offsite = 0.5 * (h_off_raw + jnp.swapaxes(h_off_raw[conj_edge_index], -1, -2))
             return h_onsite, h_offsite
 
-        # Spinful SOC complex path (2*N_orb x 2*N_orb)
         assert self.onsite_ls1_even is not None and self.offsite_ls1_even is not None
         on_0e = self.onsite_ls0_even(v, species_idx)
         on_1e = self.onsite_ls1_even(v, species_idx)

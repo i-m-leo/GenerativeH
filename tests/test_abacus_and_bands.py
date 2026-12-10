@@ -19,6 +19,7 @@ from generative_h.physics.band import (
     solve_bloch_bands_jax,
 )
 from generative_h.symmetry import physical_wigner_d
+from generative_h.train import _make_zero_masked_item, batched_hamiltonian_loss, hamiltonian_loss
 
 jax.config.update("jax_enable_x64", True)
 
@@ -116,3 +117,38 @@ def test_float32_gpu_ready_dtype_preservation() -> None:
     h_on, h_off = model_f32(sample_f32.graph)
     assert h_on.dtype == jnp.float32
     assert h_off.dtype == jnp.float32
+
+
+def test_bucketed_vmap_batched_loss_matches_individual_mean() -> None:
+    """Verify vmap mini-batching with zero-masked tail padding matches exact unbatched mean."""
+    s_eq = load_sample_auto(DATASET_EQ_DIR, cutoff=4.5, dtype=jnp.float64)
+    s_tr = load_sample_auto(
+        DATASET_EQ_DIR.parent / "train_00_deformed", cutoff=4.5, dtype=jnp.float64
+    )
+    item0 = s_eq.padded_for_training(3, 60, 4.5, dtype=jnp.float64)
+    item1 = s_tr.padded_for_training(3, 60, 4.5, dtype=jnp.float64)
+    dummy = _make_zero_masked_item(item0)
+
+    cfg = GenerativeHConfig(
+        shell_ls=(0, 0, 1, 1, 2),
+        species_table=(6,),
+        lmax=4,
+        c_model=8,
+        num_layers=2,
+        num_heads=2,
+        ffn_hidden=12,
+        cutoff=4.5,
+    )
+    model = GenerativeHModel(cfg, dtype=jnp.float64, key=jax.random.PRNGKey(77))
+
+    l0, _ = hamiltonian_loss(model, *item0)
+    l1, _ = hamiltonian_loss(model, *item1)
+
+    chunk = [item0, item1, dummy, dummy]
+    b_g = jax.tree_util.tree_map(lambda *xs: jnp.stack(xs, axis=0), *(c[0] for c in chunk))
+    b_yon = jnp.stack([c[1] for c in chunk], axis=0)
+    b_yoff = jnp.stack([c[2] for c in chunk], axis=0)
+    b_w = jnp.array([1.0, 1.0, 0.0, 0.0], dtype=jnp.float64)
+
+    l_batch, _ = batched_hamiltonian_loss(model, b_g, b_yon, b_yoff, b_w)
+    np.testing.assert_allclose(float(l_batch), 0.5 * (float(l0) + float(l1)), atol=1e-13)

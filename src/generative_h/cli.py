@@ -23,9 +23,6 @@ from generative_h.train import (
     train_generative_h,
 )
 
-# Enable x64 capability in JAX and full IEEE matmul precision so training defaults to
-# strict float64 (protecting high-symmetry k-space band degeneracies such as Dirac cones),
-# while optional float32 avoids TF32 mantissa truncation on Ampere/Hopper GPUs.
 jax.config.update("jax_enable_x64", True)
 jax.config.update("jax_default_matmul_precision", "highest")
 
@@ -37,7 +34,9 @@ def _default_dataset_dir() -> Path:
     return Path("data/graphene_abacus_16")
 
 
-def _infer_global_species_table(dataset_dir: Path, sample_names: list[str]) -> tuple[int, ...] | None:
+def _infer_global_species_table(
+    dataset_dir: Path, sample_names: list[str]
+) -> tuple[int, ...] | None:
     """Scan DeepH `info.json` files (when present) to build a consistent global `species_table`."""
     species: set[int] = set()
     found_info = False
@@ -67,19 +66,26 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default="float64",
         help="Training tensor precision: 'float64' (default, protects exact k-space degeneracies) or 'float32'.",
     )
-    # Model architecture hyperparameters
     parser.add_argument("--activation-mode", choices=["strict", "s2"], default="strict")
     parser.add_argument("--c-model", type=int, default=32)
     parser.add_argument("--num-layers", type=int, default=3)
     parser.add_argument("--num-heads", type=int, default=4)
     parser.add_argument("--ffn-hidden", type=int, default=48)
-    parser.add_argument("--lmax", type=int, default=None, help="Override lmax (default: 2*max_l [+1 if SOC]).")
+    parser.add_argument(
+        "--lmax", type=int, default=None, help="Override lmax (default: 2*max_l [+1 if SOC])."
+    )
     parser.add_argument("--num-radial-basis", type=int, default=24)
     parser.add_argument("--radial-dim", type=int, default=48)
     parser.add_argument("--cutoff", type=float, default=8.7)
 
     # Optimization & scheduling hyperparameters
     parser.add_argument("--epochs", type=int, default=350)
+    parser.add_argument(
+        "--batch-size",
+        type=int,
+        default=4,
+        help="Mini-batch size for parallel jax.vmap execution within each static shape bucket.",
+    )
     parser.add_argument("--lr", type=float, default=2.8e-3)
     parser.add_argument("--min-lr", type=float, default=2.0e-5)
     parser.add_argument("--weight-decay", type=float, default=1e-5)
@@ -175,7 +181,6 @@ def main(argv: list[str] | None = None) -> dict:
         flush=True,
     )
 
-    # Infer species & orbital shells directly from the dataset (supports heterogeneous bases)
     first = train_samples[0]
     species_table = (
         global_species
@@ -210,25 +215,9 @@ def main(argv: list[str] | None = None) -> dict:
         model = eqx.tree_deserialise_leaves(args.init_checkpoint, model)
         print(f"Loaded pretrained weights from {args.init_checkpoint}", flush=True)
 
-    all_leaves = sum(
+    trainable_params = sum(
         x.size for x in jax.tree_util.tree_leaves(eqx.filter(model, eqx.is_inexact_array))
     )
-    frozen_cg = sum(
-        t.size
-        for proj in (
-            model.head.onsite_ls0_even,
-            model.head.offsite_ls0_even,
-            model.head.onsite_ls1_even,
-            model.head.offsite_ls1_even,
-            model.head.onsite_ls0_odd,
-            model.head.offsite_ls0_odd,
-            model.head.onsite_ls1_odd,
-            model.head.offsite_ls1_odd,
-        )
-        if proj is not None
-        for t in proj.cg_tensors
-    )
-    trainable_params = all_leaves - frozen_cg
     print(
         f"GenerativeHModel initialized (species={species_table}, shells={shell_ls}, "
         f"mode={args.activation_mode!r}, lmax={lmax}, c_model={args.c_model}, "
@@ -239,6 +228,7 @@ def main(argv: list[str] | None = None) -> dict:
     ckpt_path = args.output_dir / "best_model.eqx"
     train_cfg = TrainConfig(
         epochs=args.epochs,
+        batch_size=args.batch_size,
         learning_rate=args.lr,
         min_learning_rate=args.min_lr,
         weight_decay=args.weight_decay,
@@ -297,6 +287,7 @@ def main(argv: list[str] | None = None) -> dict:
     summary: dict = {
         "backend": jax.default_backend(),
         "dtype": args.dtype,
+        "batch_size": args.batch_size,
         "species_table": list(species_table),
         "shell_ls": list(shell_ls),
         "species_shell_ls": [list(s) for s in species_shell_ls],
@@ -341,7 +332,6 @@ def main(argv: list[str] | None = None) -> dict:
             }
         )
 
-    # Built-in Graphene band plot (for canonical 2-atom Carbon graphene benchmark)
     is_graphene_benchmark = (
         not args.skip_band_plot
         and bool(test_samples)
