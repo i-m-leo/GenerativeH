@@ -1,12 +1,12 @@
-"""O(2)/SO(2) bond-aligned local coordinate transformations and equivariant linear layers.
+"""O(2) x Z_2^T bond-aligned local coordinate transformations and equivariant linear layers.
 
-Implements parity-complete local O(2) frame transformations (Xu & Xie, `arXiv:2608.16592v2`;
-DeepH-2, `arXiv:2401.17015`; EquiformerV3, `arXiv:2604.09130`). By absorbing the orthogonal
-`J = [[0, -1], [1, 0]]` change of basis on unnatural-parity (`sigma = p*(-1)^l = -1, m > 0`)
-components directly into the precomputed local-frame Wigner-D matrices `D_o2` of shape
-`(E, 2, D, D)`, both `sigma = +1` and `sigma = -1` share the identical 2D O(2) representation
-`(m, 0)` for every `m > 0`. Consequently, each `m > 0` order requires only a SINGLE fused real
-matrix multiplication (GEMM) and a single static index gather with zero scatter-update copies.
+Unifies parity-complete and time-reversal-complete local O(2) representations (`arXiv:2608.16592v2`
+EquivariantX/mTACE; DeepH-2 `arXiv:2401.17015`; EquiformerV3 `arXiv:2604.09130`; xDeepH):
+  - `n_sectors = 2` (time-even non-magnetic systems):
+      sectors `0: (t=+1, q=+1)` and `1: (t=+1, q=-1)`.
+  - `n_sectors = 4` (magnetic systems with SOC, `O(3) x Z_2^T`):
+      sectors `0: (+1, +1) [0ee]`, `1: (+1, -1) [0oe]`, `2: (-1, +1) [0eo]`, `3: (-1, -1) [0oo]`,
+      where `q = p * (-1)^l` is the local reflection character and `t in {+1, -1}` is time parity.
 """
 
 from __future__ import annotations
@@ -33,29 +33,23 @@ def _degree_index_map(lmax: int) -> np.ndarray:
 
 
 @functools.cache
-def _scalar_00_mask(d_sh: int) -> np.ndarray:
-    """Static `(1, 2, d_sh)` mask selecting `(sigma=+1, l=0, m=0)` without `.at[].set()`."""
-    mask = np.zeros((1, 2, d_sh), dtype=np.float64)
+def _scalar_00_mask(d_sh: int, n_sectors: int = 2) -> np.ndarray:
+    """Static `(1, n_sectors, d_sh)` mask selecting true `0ee` scalar `(sector=0, l=0, m=0)`."""
+    mask = np.zeros((1, n_sectors, d_sh), dtype=np.float64)
     mask[0, 0, 0] = 1.0
     return mask
 
 
 @functools.cache
 def _build_j_basis_matrix(lmax: int) -> np.ndarray:
-    """Orthogonal `(D, D)` basis change `B_J` applying `J = [[0, -1], [1, 0]]` to `(+m, -m)`.
-
-    Satisfies `B_J @ (-F) @ B_J.T = F` for `F = diag(1, -1)` and `B_J @ R_m(theta) @ B_J.T = R_m(theta)`,
-    aligning reflection-odd (`sigma = -1`) `m > 0` channels with natural-parity (`sigma = +1`)
-    channels inside the local O(2) frame (`arXiv:2608.16592v2`, Eq. 7 & Appendix F).
-    """
+    """Orthogonal `(D, D)` basis change `B_J` applying `J = [[0, -1], [1, 0]]` to `(+m, -m)`."""
     d_sh = (lmax + 1) ** 2
     b_j = np.zeros((d_sh, d_sh), dtype=np.float64)
     for l in range(lmax + 1):
-        b_j[l * l + l, l * l + l] = 1.0  # m = 0 unchanged
+        b_j[l * l + l, l * l + l] = 1.0
         for m in range(1, l + 1):
             idx_pos = l * l + l + m
             idx_neg = l * l + l - m
-            # (h'_+m, h'_-m) = (-h_-m, +h_+m)
             b_j[idx_pos, idx_neg] = -1.0
             b_j[idx_neg, idx_pos] = 1.0
     return b_j
@@ -65,7 +59,7 @@ def _build_j_basis_matrix(lmax: int) -> np.ndarray:
 def _o2_packing_tables(
     lmax: int,
 ) -> tuple[np.ndarray, np.ndarray, tuple[np.ndarray, ...], np.ndarray]:
-    """Precompute flat `(2 * D)` gather indices for `m=0` / `m>0` and single-gather inverse permutation."""
+    """Precompute flat `(2 * D)` gather indices for a 2-sector (`q=+1, q=-1`) fixed-`t` block."""
     d_sh = (lmax + 1) ** 2
     m0_pos_sd = np.array([0 * d_sh + (l * l + l) for l in range(lmax + 1)], dtype=np.int32)
     m0_neg_sd = np.array([1 * d_sh + (l * l + l) for l in range(lmax + 1)], dtype=np.int32)
@@ -81,7 +75,7 @@ def _o2_packing_tables(
             [s * d_sh + (l * l + l - m) for s in (0, 1) for l in range(m, lmax + 1)],
             dtype=np.int32,
         )
-        pair_sd = np.stack([pos_sd, neg_sd], axis=0)  # (2_pm, 2 * n_l)
+        pair_sd = np.stack([pos_sd, neg_sd], axis=0)
         pair_sd_list.append(pair_sd)
         packed_chunks.append(pair_sd.reshape(-1))
 
@@ -108,42 +102,83 @@ def build_local_bond_frames(edge_vec: Array) -> Array:
     return jnp.stack([x_p, y_p, z_p], axis=-2)
 
 
-def compute_bond_wigner_d(edge_vec: Array, lmax: int) -> Array:
-    """Compute `(E, 2, D, D)` J-absorbed physical Wigner-D matrices into local O(2) bond frames.
+def compute_bond_wigner_d(edge_vec: Array, lmax: int, n_sectors: int = 2) -> Array:
+    """Compute `(E, n_sectors, D, D)` J-absorbed physical Wigner-D matrices into local O(2) frames.
 
-    Sector `0` (`sigma = +1`) uses `D_pos = D(R_loc)`; sector `1` (`sigma = -1`) uses
-    `D_neg = B_J @ D(R_loc)` so both sectors share identical reflection action `F = diag(1, -1)`
-    for all `m > 0` inside the local frame.
+    Because the reference bond direction `r_ij ~ 1oe` is time-reversal even (`t = +1`), frame
+    rotations depend only on reflection character `q = (-1)^(s % 2)` (`arXiv:2608.16592v2` Eq. 15).
     """
     r_loc = build_local_bond_frames(edge_vec)
     d_pos = jax.vmap(lambda r: physical_wigner_d_per_degree(lmax, r))(r_loc)
     b_j = jnp.asarray(_build_j_basis_matrix(lmax), dtype=edge_vec.dtype)
     d_neg = jnp.einsum("ij,ejk->eik", b_j, d_pos)
-    return jnp.stack([d_pos, d_neg], axis=1)
+    if n_sectors == 2:
+        return jnp.stack([d_pos, d_neg], axis=1)
+    if n_sectors == 4:
+        return jnp.stack([d_pos, d_neg, d_pos, d_neg], axis=1)
+    raise ValueError(f"Unsupported n_sectors={n_sectors}; expected 2 or 4.")
 
 
 def rotate_to_local(wigner_d: Array, x_global: Array) -> Array:
-    """Transform `(E, ..., C, 2, D)` global O(3) features into each edge's J-aligned local O(2) frame."""
+    """Transform `(E, ..., C, n_sectors, D)` global features into J-aligned local O(2) frames."""
     if wigner_d.ndim == 4:
         return jnp.einsum("esij,e...csj->e...csi", wigner_d, x_global)
     return jnp.einsum("eij,e...csj->e...csi", wigner_d, x_global)
 
 
 def rotate_to_global(wigner_d: Array, x_local: Array) -> Array:
-    """Inverse-transform `(E, ..., C, 2, D)` local O(2) features back to the global O(3) frame."""
+    """Inverse-transform `(E, ..., C, n_sectors, D)` local O(2) features to the global frame."""
     if wigner_d.ndim == 4:
         return jnp.einsum("esji,e...csj->e...csi", wigner_d, x_local)
     return jnp.einsum("eji,e...csj->e...csi", wigner_d, x_local)
 
 
-class O2Linear(eqx.Module):
-    """Fused single-GEMM parity-complete local O(2) linear layer (`EquiformerV3` + `EquivariantX`).
+def _apply_two_sector_o2(
+    x_2sec: Array,
+    lmax: int,
+    c_in: int,
+    c_out: int,
+    w_m0_pos: Array,
+    b_m0_pos: Array | None,
+    w_m0_neg: Array,
+    w_m: tuple[Array, ...],
+) -> tuple[Array, Array]:
+    """Single-GEMM per-order O(2) linear map on a 2-sector `(..., C_in, 2, D)` fixed-`t` block."""
+    batch_shape = x_2sec.shape[:-3]
+    d_sh = (lmax + 1) ** 2
+    m0_pos_sd, m0_neg_sd, pair_sd_tuple, inv_perm = _o2_packing_tables(lmax)
 
-    Operates in the J-aligned local O(2) frame on `(..., C_in, 2, (lmax+1)**2)` tensors:
-      - `m = 0, sigma = +1` (`0e`): dense GEMM with optional bias and `extra_m0_out` scalars.
-      - `m = 0, sigma = -1` (`0o`): bias-free dense GEMM.
-      - `m = 1..lmax` (`mm`): a SINGLE real GEMM per `m` mixing `[sigma=+1, sigma=-1]` across
-        `l = m..lmax`, reconstructed via a single contiguous gather with zero `.at[].set()` copies.
+    x_flat = x_2sec.reshape(*batch_shape, c_in, 2 * d_sh)
+
+    x_m0_p = x_flat[..., m0_pos_sd].reshape(*batch_shape, -1)
+    out_m0_p = x_m0_p @ w_m0_pos
+    if b_m0_pos is not None:
+        out_m0_p = out_m0_p + b_m0_pos
+
+    main_m0_dim = (lmax + 1) * c_out
+    y_m0_p = out_m0_p[..., :main_m0_dim].reshape(*batch_shape, c_out, lmax + 1)
+
+    x_m0_n = x_flat[..., m0_neg_sd].reshape(*batch_shape, -1)
+    y_m0_n = (x_m0_n @ w_m0_neg).reshape(*batch_shape, c_out, lmax + 1)
+
+    ym_chunks = [y_m0_p, y_m0_n]
+    for idx_m, pair_sd in enumerate(pair_sd_tuple):
+        two_nl = pair_sd.shape[1]
+        xm = jnp.swapaxes(x_flat[..., pair_sd], -3, -2).reshape(*batch_shape, 2, c_in * two_nl)
+        ym = (xm @ w_m[idx_m]).reshape(*batch_shape, 2, c_out, two_nl)
+        ym_chunks.append(jnp.swapaxes(ym, -3, -2).reshape(*batch_shape, c_out, 2 * two_nl))
+
+    y_packed = jnp.concatenate(ym_chunks, axis=-1)
+    y_out = y_packed[..., inv_perm].reshape(*batch_shape, c_out, 2, d_sh)
+    return y_out, out_m0_p[..., main_m0_dim:]
+
+
+class O2Linear(eqx.Module):
+    """Fused single-GEMM `O(2) x Z_2^T`-equivariant local linear layer (`n_sectors in {2, 4}`).
+
+    Linear operations preserve time-reversal parity `t` (`arXiv:2608.16592v2` Sec. 4.5):
+    `t = +1` (`sectors 0..1`) admits bias and `extra_m0_out` on `0ee`, while `t = -1`
+    (`sectors 2..3`, instantiated only when `n_sectors == 4`) is strictly bias-free.
     """
 
     lmax: int = eqx.field(static=True)
@@ -151,11 +186,17 @@ class O2Linear(eqx.Module):
     c_out: int = eqx.field(static=True)
     extra_m0_out: int = eqx.field(static=True)
     use_bias: bool = eqx.field(static=True)
+    n_sectors: int = eqx.field(static=True)
 
     w_m0_pos: Array
     b_m0_pos: Array | None
     w_m0_neg: Array
     w_m: tuple[Array, ...]
+
+    # Time-odd (t = -1) linear weights (allocated only when n_sectors == 4)
+    w_m0_pos_to: Array | None
+    w_m0_neg_to: Array | None
+    w_m_to: tuple[Array, ...]
 
     def __init__(
         self,
@@ -165,20 +206,25 @@ class O2Linear(eqx.Module):
         *,
         extra_m0_out: int = 0,
         use_bias: bool = True,
+        n_sectors: int = 2,
         dtype: jnp.dtype = jnp.float64,
         key: Array,
     ) -> None:
+        if n_sectors not in (2, 4):
+            raise ValueError(f"n_sectors must be 2 or 4, got {n_sectors}")
         self.lmax = int(lmax)
         self.c_in = int(c_in)
         self.c_out = int(c_out)
         self.extra_m0_out = int(extra_m0_out)
         self.use_bias = bool(use_bias)
+        self.n_sectors = int(n_sectors)
 
         n_m0_in = (lmax + 1) * c_in
         n_m0_out_pos = (lmax + 1) * c_out + extra_m0_out
         n_m0_out_neg = (lmax + 1) * c_out
 
-        keys = jax.random.split(key, 2 + lmax)
+        k_te, k_to = jax.random.split(key)
+        keys = jax.random.split(k_te, 2 + lmax)
         std_m0 = 1.0 / math.sqrt(n_m0_in)
         self.w_m0_pos = jax.random.normal(keys[0], (n_m0_in, n_m0_out_pos), dtype=dtype) * std_m0
         self.b_m0_pos = jnp.zeros((n_m0_out_pos,), dtype=dtype) if use_bias else None
@@ -193,58 +239,76 @@ class O2Linear(eqx.Module):
             wm_list.append(jax.random.normal(keys[1 + m], (fan_in, fan_out), dtype=dtype) * std_m)
         self.w_m = tuple(wm_list)
 
-    def __call__(self, x_local: Array) -> Array | tuple[Array, Array]:
-        """Apply fused O(2)-equivariant linear projection on `(..., C_in, 2, (lmax+1)**2)`."""
-        batch_shape = x_local.shape[:-3]
-        d_sh = (self.lmax + 1) ** 2
-        m0_pos_sd, m0_neg_sd, pair_sd_tuple, inv_perm = _o2_packing_tables(self.lmax)
-
-        x_flat = x_local.reshape(*batch_shape, self.c_in, 2 * d_sh)
-
-        # m = 0 (0e and 0o)
-        x_m0_p = x_flat[..., m0_pos_sd].reshape(*batch_shape, -1)
-        out_m0_p = x_m0_p @ self.w_m0_pos
-        if self.b_m0_pos is not None:
-            out_m0_p = out_m0_p + self.b_m0_pos
-
-        main_m0_dim = (self.lmax + 1) * self.c_out
-        y_m0_p = out_m0_p[..., :main_m0_dim].reshape(*batch_shape, self.c_out, self.lmax + 1)
-
-        x_m0_n = x_flat[..., m0_neg_sd].reshape(*batch_shape, -1)
-        y_m0_n = (x_m0_n @ self.w_m0_neg).reshape(*batch_shape, self.c_out, self.lmax + 1)
-
-        # m = 1..lmax: single fused real GEMM per m across both parities and (+m, -m)
-        ym_chunks = [y_m0_p, y_m0_n]
-        for idx_m, pair_sd in enumerate(pair_sd_tuple):
-            two_nl = pair_sd.shape[1]
-            # Gather (*batch, c_in, 2_pm, 2*n_l) -> swap to (*batch, 2_pm, c_in * 2*n_l)
-            xm = jnp.swapaxes(x_flat[..., pair_sd], -3, -2).reshape(
-                *batch_shape, 2, self.c_in * two_nl
+        if n_sectors == 4:
+            keys_to = jax.random.split(k_to, 2 + lmax)
+            self.w_m0_pos_to = (
+                jax.random.normal(keys_to[0], (n_m0_in, n_m0_out_neg), dtype=dtype) * std_m0
             )
-            ym = (xm @ self.w_m[idx_m]).reshape(*batch_shape, 2, self.c_out, two_nl)
-            ym_chunks.append(jnp.swapaxes(ym, -3, -2).reshape(*batch_shape, self.c_out, 2 * two_nl))
+            self.w_m0_neg_to = (
+                jax.random.normal(keys_to[1], (n_m0_in, n_m0_out_neg), dtype=dtype) * std_m0
+            )
+            wm_to_list = []
+            for m in range(1, lmax + 1):
+                n_l = lmax - m + 1
+                fan_in = 2 * n_l * c_in
+                fan_out = 2 * n_l * c_out
+                std_m = 1.0 / math.sqrt(fan_in)
+                wm_to_list.append(
+                    jax.random.normal(keys_to[1 + m], (fan_in, fan_out), dtype=dtype) * std_m
+                )
+            self.w_m_to = tuple(wm_to_list)
+        else:
+            self.w_m0_pos_to = None
+            self.w_m0_neg_to = None
+            self.w_m_to = ()
 
-        y_packed = jnp.concatenate(ym_chunks, axis=-1)
-        y_out = y_packed[..., inv_perm].reshape(*batch_shape, self.c_out, 2, d_sh)
+    def __call__(self, x_local: Array) -> Array | tuple[Array, Array]:
+        """Apply `O(2) x Z_2^T`-equivariant linear projection on `(..., C_in, n_sectors, D)`."""
+        y_te, extra = _apply_two_sector_o2(
+            x_local[..., :2, :],
+            self.lmax,
+            self.c_in,
+            self.c_out,
+            self.w_m0_pos,
+            self.b_m0_pos,
+            self.w_m0_neg,
+            self.w_m,
+        )
+        if self.n_sectors == 4:
+            assert self.w_m0_pos_to is not None and self.w_m0_neg_to is not None
+            y_to, _ = _apply_two_sector_o2(
+                x_local[..., 2:4, :],
+                self.lmax,
+                self.c_in,
+                self.c_out,
+                self.w_m0_pos_to,
+                None,
+                self.w_m0_neg_to,
+                self.w_m_to,
+            )
+            y_out = jnp.concatenate([y_te, y_to], axis=-2)
+        else:
+            y_out = y_te
 
         if self.extra_m0_out > 0:
-            return y_out, out_m0_p[..., main_m0_dim:]
+            return y_out, extra
         return y_out
 
 
 class EquivariantChannelLinear(eqx.Module):
-    """Global-frame O(3)-equivariant channel-mixing linear layer per `(sigma, l)` block."""
+    """Global-frame `O(3) x Z_2^T`-equivariant channel-mixing linear layer per `(sector, l)`."""
 
     lmax: int = eqx.field(static=True)
     c_in: int = eqx.field(static=True)
     c_out: int = eqx.field(static=True)
     extra_scalar_out: int = eqx.field(static=True)
     use_bias: bool = eqx.field(static=True)
+    n_sectors: int = eqx.field(static=True)
 
-    weight: Array  # (2, lmax + 1, c_in, c_out)
-    bias_0e: Array | None  # (c_out,)
-    w_extra: Array | None  # (c_in, extra_scalar_out)
-    b_extra: Array | None  # (extra_scalar_out,)
+    weight: Array  # (n_sectors, lmax + 1, c_in, c_out)
+    bias_0e: Array | None
+    w_extra: Array | None
+    b_extra: Array | None
 
     def __init__(
         self,
@@ -254,6 +318,7 @@ class EquivariantChannelLinear(eqx.Module):
         *,
         extra_scalar_out: int = 0,
         use_bias: bool = True,
+        n_sectors: int = 2,
         dtype: jnp.dtype = jnp.float64,
         key: Array,
     ) -> None:
@@ -262,10 +327,11 @@ class EquivariantChannelLinear(eqx.Module):
         self.c_out = int(c_out)
         self.extra_scalar_out = int(extra_scalar_out)
         self.use_bias = bool(use_bias)
+        self.n_sectors = int(n_sectors)
 
         k1, k2 = jax.random.split(key)
         std = 1.0 / math.sqrt(c_in)
-        self.weight = jax.random.normal(k1, (2, lmax + 1, c_in, c_out), dtype=dtype) * std
+        self.weight = jax.random.normal(k1, (n_sectors, lmax + 1, c_in, c_out), dtype=dtype) * std
         self.bias_0e = jnp.zeros((c_out,), dtype=dtype) if use_bias else None
 
         if extra_scalar_out > 0:
@@ -276,13 +342,12 @@ class EquivariantChannelLinear(eqx.Module):
             self.b_extra = None
 
     def __call__(self, x: Array) -> Array | tuple[Array, Array]:
-        """Apply channel-wise O(3)-equivariant projection on `(..., C_in, 2, (lmax+1)**2)`."""
         d_sh = (self.lmax + 1) ** 2
         l_map = _degree_index_map(self.lmax)
-        w_expanded = self.weight[:, l_map, :, :]  # (2, D, C_in, C_out)
+        w_expanded = self.weight[:, l_map, :, :]
         y = jnp.einsum("...csd,sdco->...osd", x, w_expanded)
         if self.bias_0e is not None:
-            mask_00 = jnp.asarray(_scalar_00_mask(d_sh), dtype=x.dtype)
+            mask_00 = jnp.asarray(_scalar_00_mask(d_sh, self.n_sectors), dtype=x.dtype)
             y = y + self.bias_0e[:, None, None] * mask_00
 
         if self.extra_scalar_out > 0 and self.w_extra is not None:

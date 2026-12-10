@@ -11,11 +11,26 @@
 >
 > 本项目并非严肃的科研项目，而是一个兴趣驱动的实验性项目，旨在进行技术探索并促进开源计算软件的发展，非常欢迎大家参与贡献与讨论。尽管如此，开发组仍在持续进行严格测试以保障软件可靠性，相关 benchmark 也在逐步推进中。
 
-**GenerativeH**（*Generative Construction of First-Principles Hamiltonians*）是一个面向**三维周期性晶体体系**的现代化开源机器学习密度泛函理论（DFT）哈密顿量框架。项目融合了 [**EquiformerV3**](https://github.com/atomicarchitects/equiformer_v3)（`arXiv:2604.09130`）的局部坐标 $SO(2)$ 降维算子、跨阶次合并归一化（Merged LayerNorm）、平滑多项式截断注意力及球面网格激活技术，与 [**DeepH-2**](https://arxiv.org/abs/2401.17015) 的节点-边双流局部坐标等变 Transformer（ELCT）及 [**DeepH-E3**](https://github.com/Xiaoxun-Gong/DeepH-E3) 的 Wigner-Eckart 轨道张量重构架构。
+**GenerativeH**（*Generative Construction of First-Principles Hamiltonians*）是一个面向**三维周期性非磁、磁性与强自旋轨道耦合（SOC）晶体体系**的现代化开源机器学习密度泛函理论（DFT）哈密顿量框架。项目有机融合了五大前沿架构的核心精华：
+
+1. **局部 $O(2) \times \mathbb{Z}_2^{\mathcal{T}}$ 满宇称标架理论（EquivariantX / mTACE，`arXiv:2608.16592v2`）**：通过将正交反射基变换 $J = \begin{pmatrix}0 & -1 \\ 1 & 0\end{pmatrix}$ 吸收进局部 Wigner-$D$ 旋转矩阵，使局部 $O(2)$ 线性层对每个 $m > 0$ 彻底退化为**单次稠密实矩阵乘法（Single Real GEMM）**；结合切比雪夫磁矩径向基与正则实心球谐函数 $\mathcal{R}^{(\ell)}(\mathbf{m}_i)$，彻底消除 $\mathbf{m}_i = \mathbf{0}$ 处的梯度奇点。
+2. **EquiformerV3（`arXiv:2604.09130`）**：跨阶次合并等变归一化（`EquivariantMergeLayerNorm`）、平滑多项式截断包络与 `strict` / `SwiGLU-S²` 双非线性激活。
+3. **DeepH-2（`arXiv:2401.17015`）**：节点-边双流局部坐标等变 Transformer（`ELCTBlock`），并通过 `jax.lax.scan` 纵向折叠多层编译图，配合多桶 `jax.vmap` 并行微批训练大幅缩短 XLA 编译与训练耗时。
+4. **DeepH-E3（*Nat. Commun.* 2023）**：自旋 $\frac{1}{2} \otimes \frac{1}{2}^* = 0e \oplus 1e$ 旋量 Wigner-Eckart 轨道张量重构与缓存化单次 GEMM Clebsch-Gordan 合成。
+5. **xDeepH（*Nat. Comput. Sci.* 2023）**：严格区分有 SOC 锁合对称群 $G_{\text{SOC}} = O(3)_{\text{space+spin}} \times \mathbb{Z}_2^{\mathcal{T}}$ 与无 SOC 自旋空间解耦群 $G_{\text{non-SOC}} = O(3)_{\text{space}} \times SO(3)_{\text{spin}} \times \mathbb{Z}_2^{\mathcal{T}}$（含配体近邻 Weiss 转移交换场与非共线自旋手性项）。
 
 ## 模型架构
 
 ![GenerativeH Architecture](fig/generative_h_architecture.png)
+
+## 四象限物理对称性支持矩阵
+
+| 物理体系模式 | 配置参数 | 严格对称群 | 主干扇区数 | 输出块类型与核心特性 |
+| :--- | :--- | :--- | :--- | :--- |
+| **无自旋非磁体系** (`nspin=1`) | `spinful_soc=False, magnetic=False` | $O(3)_{\text{space}} \times \mathbb{Z}_2^{\mathcal{T}}$ | 2 (`0ee, 0oe`) | 实对称 $(d_i, d_j)$ 块，严格空间旋转+反演等变 |
+| **非磁强 SOC 体系** (`nspin=4`) | `spinful_soc=True, magnetic=False` | $O(3)_{\text{space+spin}} \times \mathbb{Z}_2^{\mathcal{T}}$ | 2 (`t = +1`) | 复厄米 $(2d_i, 2d_j)$ 块，代数保证 $\mathcal{T}H\mathcal{T}^{-1}=H$（Kramers 简并） |
+| **无 SOC 共线/非共线磁性** (`nspin=2/4`) | `spinful_soc=False, magnetic=True` | $O(3)_{\text{space}} \times SO(3)_{\text{spin}} \times \mathbb{Z}_2^{\mathcal{T}}$ | 2 (`0ee` 交换不变量) | 独立自旋旋转 $SO(3)_{\text{spin}}$ 等变；共线 $m_z$ 自动退化为实块对角 $\text{diag}(H^\uparrow, H^\downarrow)$ |
+| **强 SOC 共线/非共线磁性** (`nspin=4`) | `spinful_soc=True, magnetic=True` | $O(3)_{\text{space+spin}} \times \mathbb{Z}_2^{\mathcal{T}}$ | 4 (`0ee, 0oe, 0eo, 0oo`) | 完整描述磁晶各向异性、反常霍尔与 Dzyaloshinskii-Moriya 耦合，$\mathbf{m}\to\mathbf{0}$ 光滑退化至 Kramers 极限 |
 
 ## 仓库目录结构
 
@@ -27,26 +42,27 @@ GenerativeH/
 │   └── generative_h_architecture.png      # GenerativeH 网络架构总览图
 ├── data/graphene_abacus_16/               # 真实 ABACUS v3.10.1 周期性单层石墨烯 16 构型基准数据集 (2s2p1d)
 ├── docs/
-│   ├── architecture.md                    # 数学原理、局部坐标 O(2) 推导、SOC 接口与语言框架选型对比
-│   └── abacus_and_dft_ecosystem.md        # ABACUS 实球谐约定、Bloch 能带求解与开源原子基 DFT 软件横向评估
+│   ├── architecture.md                    # 局部 O(2)xZ2T J-基融合推导、四象限磁性/SOC架构与框架评估
+│   └── abacus_and_dft_ecosystem.md        # ABACUS (nspin=1,2,4) / OpenMX 实球谐约定与 Bloch 能带求解
 ├── notebooks/
 │   └── GenerativeH_Colab_GPU_Train.ipynb  # Google Colab 一键 GPU 训练与石墨烯狄拉克锥能带绘图 Notebook
 ├── examples/
 │   └── train_graphene_abacus.py           # 端到端命令行训练与能带验证脚本
 ├── src/generative_h/
-│   ├── symmetry.py                        # 物理实球谐对齐、多项式 Wigner-D、ABACUS 基组变换与 SOC 旋量算子
-│   ├── graph.py                           # 周期晶体多重图、共轭晶格边 (-R, j, i) 配对与 JAX 静态桶填充
-│   ├── so2_ops.py                         # 键对齐局部标架、满 O(3) 宇称 O2Linear 与全局通道混合层
-│   ├── norm.py                            # EquiformerV3 跨阶次合并等变归一化 EquivariantMergeLayerNorm
-│   ├── activation.py                      # 平滑多项式截断包络、Bessel 径向基与 strict / SwiGLU-S² 双激活
+│   ├── symmetry.py                        # 物理实球谐对齐、多项式 Wigner-D、ABACUS/OpenMX 变换与旋量算子
+│   ├── graph.py                           # 周期晶体多重图（含原子磁矩）、共轭边配对与 JAX 静态桶填充
+│   ├── magnetic.py                        # 切比雪夫磁矩径向基、正则实心球谐与无 SOC 自旋交换不变量注入器
+│   ├── so2_ops.py                         # J-基吸收局部标架、单次 GEMM O(2)xZ2T 线性层与全局通道混合层
+│   ├── norm.py                            # 2/4 扇区跨阶次合并等变归一化 EquivariantMergeLayerNorm
+│   ├── activation.py                      # 满阶局部 m=0 奇偶门控、XOR 双线性宇称积与 strict / SwiGLU-S² 激活
 │   ├── elct.py                            # DeepH-2 节点多头平滑截断注意力 + O(|E|) 局部坐标边更新模块
-│   ├── heads.py                           # Wigner-Eckart CG 轨道张量重构、精确厄米化与复数 SOC 输出头
-│   ├── model.py                           # GenerativeHModel 顶层 Equinox 模型与 GenerativeHConfig
-│   ├── train.py                           # 单次 JIT 编译 Optax AdamW 训练引擎与 L=0 迹解析初始化
-│   ├── cli.py                             # 命令行训练、评估与能带可视化入口
-│   ├── io/abacus.py                       # ABACUS CSR/log 原生解析器与 DeepH HDF5 双向读写
+│   ├── heads.py                           # 单次 GEMM 缓存 CG 合成、异质多元素打包与四象限磁性/SOC输出头
+│   ├── model.py                           # jax.lax.scan 纵向折叠 GenerativeHModel 顶层模型
+│   ├── train.py                           # 分桶 jax.vmap 并行微批 Optax 训练引擎与自旋迹解析初始化
+│   ├── cli.py                             # 支持 nspin=1/2/4 自动识别与迁移学习的命令行训练入口
+│   ├── io/abacus.py                       # ABACUS (nspin=1,2,4) CSR/log 原生解析器与 DeepH HDF5 双向读写
 │   └── physics/band.py                    # 周期 Bloch 傅里叶变换、可微 Cholesky 广义本征求解与双面板出图
-└── tests/                                 # 10 项核心物理对称性与工程契约单元测试套件
+└── tests/                                 # 16 项机器精度旋转/反演/时间反演/磁性/异质多元素单元测试套件
 ```
 
 ## 快速开始
@@ -80,32 +96,35 @@ pytest
 
 <https://colab.research.google.com/github/i-m-leo/GenerativeH/blob/main/notebooks/GenerativeH_Colab_GPU_Train.ipynb>
 
-或者直接在 [Google Colab](https://colab.research.google.com/) 中上传 `notebooks/GenerativeH_Colab_GPU_Train.ipynb`，将运行时切换为 **GPU** 后按顺序执行单元格，完成首次 XLA 编译后即可快速完成周期性石墨烯（`2s2p1d` 13 轨道/原子）训练与 $\Gamma - M - K - \Gamma$ 狄拉克锥能带验证。
-
-### 4. 命令行端到端训练与能带出图
+### 4. 命令行端到端训练（非磁、磁性与 SOC 体系）
 
 ```bash
-# 默认使用 float64 双精度训练（严密保护高对称 k 点能带简并，如石墨烯 K 点狄拉克锥）
+# 1) 非磁周期体系（默认 batch-size=4 并行微批 + float64 严密保护高对称 k 点简并）
 generative-h-train \
   --dataset-dir data/graphene_abacus_16 \
   --dtype float64 \
+  --batch-size 4 \
   --activation-mode strict \
-  --epochs 400 \
+  --epochs 350 \
   --output-dir outputs/graphene_strict
 
-# 切换为 EquiformerV3 球面网格激活模式 SwiGLU-S² 进行对比实验
+# 2) 磁性或强 SOC 体系（--spinful-soc auto 与 --magnetic auto 自动识别 nspin=1, 2, 4）
 generative-h-train \
-  --dataset-dir data/graphene_abacus_16 \
-  --dtype float64 \
-  --activation-mode s2 \
-  --epochs 400 \
-  --output-dir outputs/graphene_s2
+  --dataset-dir data/magnetic_soc_dataset \
+  --spinful-soc auto \
+  --magnetic auto \
+  --lmax-mag 2 \
+  --batch-size 4 \
+  --scheduler plateau \
+  --onsite-loss-weight 1.0 \
+  --output-dir outputs/mag_soc_run
 ```
 
 ## 致谢与核心参考文献
 
+- **Local $O(2)$ Frames (EquivariantX & mTACE)**: Z. Xu and W. Xie, *Through the Looking-Glass: Efficient Parity-Complete Learning via Local $O(2)$ Frames*, arXiv:2608.16592v2 (2026).
 - **EquiformerV3**: Y.-L. Liao et al., *EquiformerV3: Scaling Up Equivariant Networks for Atomic Systems*, [arXiv:2604.09130](https://arxiv.org/abs/2604.09130) ([GitHub](https://github.com/atomicarchitects/equiformer_v3)).
-- **DeepH-2**: Y. Wang, H. Li, Z. Tang, H. Tao, Y. Wang, Z. Yuan, Z. Chen, W. Duan, and Y. Xu, *DeepH-2: Enhancing deep-learning electronic structure via an equivariant local-coordinate transformer* (*Universal Hamiltonian learning with rotational and basis equivariance*), [arXiv:2401.17015](https://arxiv.org/abs/2401.17015) (2024).
+- **DeepH-2**: Y. Wang, H. Li, Z. Tang, H. Tao, Y. Wang, Z. Yuan, Z. Chen, W. Duan, and Y. Xu, *DeepH-2: Enhancing deep-learning electronic structure via an equivariant local-coordinate transformer*, [arXiv:2401.17015](https://arxiv.org/abs/2401.17015) (2024).
 - **DeepH-E3**: X. Gong, H. Li, N. Zou, R. Xu, W. Duan, and Y. Xu, *General framework for E(3)-equivariant neural network representation of density functional theory Hamiltonian*, *Nat. Commun.* **14**, 2848 (2023), [DOI: 10.1038/s41467-023-38468-8](https://doi.org/10.1038/s41467-023-38468-8) ([GitHub](https://github.com/Xiaoxun-Gong/DeepH-E3)).
 - **xDeepH**: H. Li, Z. Tang, X. Gong, N. Zou, W. Duan, and Y. Xu, *Deep-learning electronic-structure calculation of magnetic superstructures*, *Nat. Comput. Sci.* **3**, 321–327 (2023), [DOI: 10.1038/s43588-023-00424-3](https://doi.org/10.1038/s43588-023-00424-3) ([GitHub](https://github.com/mzjb/xDeepH)).
 - **ABACUS**:

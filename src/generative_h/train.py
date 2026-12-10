@@ -106,18 +106,40 @@ def select_shape_bucket(
 def compute_species_mean_onsite(
     samples: Sequence[AbacusSample],
     species_table: Sequence[int] = (6,),
+    *,
+    species_spatial_dims: Sequence[int] | None = None,
 ) -> np.ndarray:
-    """Compute training-set average on-site Hamiltonian blocks per species for L=0 trace init."""
-    d_orb = samples[0].h_onsite.shape[-1]
+    """Compute training-set average `0ee` spatial on-site Hamiltonian blocks per species.
+
+    Supports both spinless `(d_i, d_i)` real blocks and spinful (`nspin=2` or `nspin=4`)
+    `(2*d_i, 2*d_i)` complex blocks by extracting the `l_s = 0` spin-trace mean
+    `0.5 * Re(H_uu + H_dd)` of shape `(num_species, d_max_spatial, d_max_spatial)`.
+    """
     num_sp = len(species_table)
-    sums = np.zeros((num_sp, d_orb, d_orb), dtype=np.float64)
-    counts = np.zeros((num_sp,), dtype=np.int64)
     z_to_idx = {int(z): i for i, z in enumerate(species_table)}
+
+    if species_spatial_dims is None:
+        first = samples[0]
+        sp_dims = tuple(
+            sum(2 * l + 1 for l in first.element_orbitals[int(z)]) for z in species_table
+        )
+    else:
+        sp_dims = tuple(int(d) for d in species_spatial_dims)
+
+    d_max = max(sp_dims)
+    sums = np.zeros((num_sp, d_max, d_max), dtype=np.float64)
+    counts = np.zeros((num_sp,), dtype=np.int64)
 
     for s in samples:
         for ia, z in enumerate(s.structure.atomic_numbers):
             sp = z_to_idx[int(z)]
-            sums[sp] += np.real(s.h_onsite[ia])
+            d_sp = sp_dims[sp]
+            if s.spinful:
+                blk = s.h_onsite[ia, : 2 * d_sp, : 2 * d_sp]
+                c0_real = 0.5 * np.real(blk[:d_sp, :d_sp] + blk[d_sp : 2 * d_sp, d_sp : 2 * d_sp])
+            else:
+                c0_real = np.real(s.h_onsite[ia, :d_sp, :d_sp])
+            sums[sp, :d_sp, :d_sp] += c0_real
             counts[sp] += 1
 
     for sp in range(num_sp):
@@ -229,9 +251,13 @@ def _make_zero_masked_item(
     """Create a zero-masked dummy sample matching `template`'s static shapes for tail batches."""
     g, y_on, y_off = template
     g_zero = eqx.tree_at(
-        lambda x: (x.node_mask, x.edge_mask),
+        lambda x: (x.node_mask, x.edge_mask, x.magnetic_moments),
         g,
-        (jnp.zeros_like(g.node_mask), jnp.zeros_like(g.edge_mask)),
+        (
+            jnp.zeros_like(g.node_mask),
+            jnp.zeros_like(g.edge_mask),
+            jnp.zeros_like(g.magnetic_moments),
+        ),
     )
     return g_zero, jnp.zeros_like(y_on), jnp.zeros_like(y_off)
 
@@ -408,7 +434,11 @@ def train_generative_h(
         raise ValueError("train_samples cannot be empty.")
 
     if train_cfg.init_onsite_bias:
-        mean_onsite = compute_species_mean_onsite(train_samples, model.config.species_table)
+        mean_onsite = compute_species_mean_onsite(
+            train_samples,
+            model.config.species_table,
+            species_spatial_dims=model.config.species_spatial_dims,
+        )
         model = model.with_onsite_trace_init(mean_onsite)
 
     all_pool = list(train_samples) + list(val_samples)
@@ -417,7 +447,6 @@ def train_generative_h(
     m_dtype = model.node_species_emb.dtype
     req_batch_size = max(1, int(train_cfg.batch_size))
 
-    # Group training samples by their static shape bucket for zero-recompilation vmap batching
     bucket_groups: dict[tuple[int, int], list[tuple[PeriodicCrystalGraph, Array, Array]]] = {}
     for s in train_samples:
         b_key = select_shape_bucket(buckets, s.h_onsite.shape[0], s.h_offsite.shape[0])
@@ -509,7 +538,6 @@ def train_generative_h(
         state_list[1] = state_list[1]._replace(hyperparams=hp)
         return tuple(state_list)
 
-    # Pre-build zero-masked dummy items per bucket so remainder batches never trigger recompiles
     dummy_by_bucket = {
         b_key: _make_zero_masked_item(items[0]) for b_key, items in bucket_groups.items()
     }
@@ -534,7 +562,6 @@ def train_generative_h(
         elif use_plateau and epoch == train_cfg.warmup_epochs + 1:
             opt_state = _set_plateau_lr(opt_state, current_lr)
 
-        # Build shuffled mini-batches within each static bucket, then shuffle batch order
         epoch_batches: list[tuple[PeriodicCrystalGraph, Array, Array, Array, float]] = []
         for b_key, items in bucket_groups.items():
             eff_b = min(req_batch_size, len(items))

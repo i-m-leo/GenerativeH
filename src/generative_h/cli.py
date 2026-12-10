@@ -11,7 +11,7 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-from generative_h.io.abacus import load_sample_auto
+from generative_h.io.abacus import AbacusSample, load_sample_auto
 from generative_h.model import GenerativeHConfig, GenerativeHModel
 from generative_h.physics.band import compute_band_structure, plot_band_comparison
 from generative_h.train import (
@@ -50,9 +50,45 @@ def _infer_global_species_table(
     return tuple(sorted(species)) if (found_info and species) else None
 
 
+def _infer_spin_and_magnetic_flags(
+    samples: list[AbacusSample],
+    soc_arg: str,
+    mag_arg: str,
+) -> tuple[bool, bool]:
+    """Resolve `(spinful_soc, magnetic)` across `nspin=1, 2, 4` datasets or explicit CLI flags."""
+    has_mag = any(
+        s.structure.magnetic_moments is not None
+        and np.any(np.abs(s.structure.magnetic_moments) > 1e-8)
+        for s in samples
+    )
+    has_imag = any(
+        np.any(np.abs(np.imag(s.h_onsite)) > 1e-10) or np.any(np.abs(np.imag(s.h_offsite)) > 1e-10)
+        for s in samples
+    )
+    is_spinful_data = samples[0].spinful
+
+    if mag_arg == "auto":
+        magnetic = has_mag
+    else:
+        magnetic = mag_arg == "true"
+
+    if soc_arg == "auto":
+        # Collinear nspin=2 datasets have spinful=True, magnetic=True, and purely real blocks
+        if not is_spinful_data:
+            spinful_soc = False
+        elif magnetic and not has_imag:
+            spinful_soc = False
+        else:
+            spinful_soc = True
+    else:
+        spinful_soc = soc_arg == "true"
+
+    return spinful_soc, magnetic
+
+
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Train GenerativeH (SO(2)/O(2) Equivariant Hamiltonian Transformer) and evaluate."
+        description="Train GenerativeH (O(2) x Z_2^T Equivariant Hamiltonian Transformer) and evaluate."
     )
     parser.add_argument(
         "--dataset-dir",
@@ -77,6 +113,23 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--num-radial-basis", type=int, default=24)
     parser.add_argument("--radial-dim", type=int, default=48)
     parser.add_argument("--cutoff", type=float, default=8.7)
+
+    # Spin-Orbit Coupling & Magnetism flags
+    parser.add_argument(
+        "--spinful-soc",
+        choices=["auto", "true", "false"],
+        default="auto",
+        help="Enable locked O(3)_{space+spin} spin-orbit coupling ('auto' detects nspin=4 vs nspin=1/2).",
+    )
+    parser.add_argument(
+        "--magnetic",
+        choices=["auto", "true", "false"],
+        default="auto",
+        help="Enable time-reversal-graded magnetic moment conditioning ('auto' detects non-zero moments).",
+    )
+    parser.add_argument("--lmax-mag", type=int, default=2)
+    parser.add_argument("--num-mag-radial", type=int, default=8)
+    parser.add_argument("--mag-cutoff", type=float, default=5.0)
 
     # Optimization & scheduling hyperparameters
     parser.add_argument("--epochs", type=int, default=350)
@@ -190,8 +243,12 @@ def main(argv: list[str] | None = None) -> dict:
     species_shell_ls = tuple(first.element_orbitals[z] for z in species_table)
     shell_ls = species_shell_ls[0]
     is_hetero = len(set(species_shell_ls)) > 1
+    spinful_soc, magnetic = _infer_spin_and_magnetic_flags(
+        train_samples, args.spinful_soc, args.magnetic
+    )
+
     max_l_orb = max(l for shells in species_shell_ls for l in shells)
-    min_lmax = 2 * max_l_orb + (1 if first.spinful else 0)
+    min_lmax = 2 * max_l_orb + (1 if spinful_soc else 0)
     lmax = min_lmax if args.lmax is None else int(args.lmax)
 
     model_cfg = GenerativeHConfig(
@@ -207,7 +264,11 @@ def main(argv: list[str] | None = None) -> dict:
         radial_dim=args.radial_dim,
         cutoff=args.cutoff,
         activation_mode=args.activation_mode,
-        spinful_soc=first.spinful,
+        spinful_soc=spinful_soc,
+        magnetic=magnetic,
+        lmax_mag=args.lmax_mag,
+        num_mag_radial=args.num_mag_radial,
+        mag_cutoff=args.mag_cutoff,
     )
     model = GenerativeHModel(model_cfg, dtype=dtype, key=jax.random.PRNGKey(2026 + args.seed))
 
@@ -220,6 +281,7 @@ def main(argv: list[str] | None = None) -> dict:
     )
     print(
         f"GenerativeHModel initialized (species={species_table}, shells={shell_ls}, "
+        f"soc={spinful_soc}, magnetic={magnetic}, sectors={model_cfg.n_sectors}, "
         f"mode={args.activation_mode!r}, lmax={lmax}, c_model={args.c_model}, "
         f"layers={args.num_layers}, trainable_params={trainable_params:,}).",
         flush=True,
@@ -291,6 +353,9 @@ def main(argv: list[str] | None = None) -> dict:
         "species_table": list(species_table),
         "shell_ls": list(shell_ls),
         "species_shell_ls": [list(s) for s in species_shell_ls],
+        "spinful_soc": spinful_soc,
+        "magnetic": magnetic,
+        "n_sectors": model_cfg.n_sectors,
         "activation_mode": args.activation_mode,
         "c_model": args.c_model,
         "num_layers": args.num_layers,
@@ -337,6 +402,7 @@ def main(argv: list[str] | None = None) -> dict:
         and bool(test_samples)
         and species_table == (6,)
         and test_samples[0].structure.num_atoms == 2
+        and not first.spinful
     )
     if is_graphene_benchmark:
         eq_sample = test_samples[0]

@@ -1,5 +1,19 @@
 """Wigner-Eckart Clebsch-Gordan orbital matrix reconstruction heads with single-GEMM synthesis,
-exact Hermiticity, heterogeneous multi-species basis support, and SOC complex extensions.
+exact Hermiticity, heterogeneous multi-species basis support, and unified 4-regime spin/magnetic physics:
+
+  1. Spinless non-magnetic (`spinful_soc=False, magnetic=False`):
+       Real `(d_i, d_j)` blocks invariant under `O(3)_space x Z_2^T`.
+  2. Non-magnetic with SOC (`spinful_soc=True, magnetic=False`, DeepH-E3):
+       Complex `(2*d_i, 2*d_j)` blocks equivariant under `O(3)_{space+spin}` and strictly `T`-even
+       (`T H T^{-1} = H`, guaranteeing exact Kramers degeneracy).
+  3. Magnetic with SOC (`spinful_soc=True, magnetic=True`, xDeepH + mTACE `G_SOC`):
+       Complex `(2*d_i, 2*d_j)` blocks equivariant under `O(3)_{space+spin} x Z_2^T`, combining
+       `t = +1` (`sectors 0:2`) and bias-free `t = -1` (`sectors 2:4`) spinor projections.
+  4. Magnetic without SOC (`spinful_soc=False, magnetic=True`, xDeepH Sec. 4.3 + mTACE `G_non-SOC`):
+       Decoupled `O(3)_space x SO(3)_spin x Z_2^T` exchange head combining `0ee` charge blocks,
+       local + neighbor Weiss-field on-site exchange, spin-polarized hopping (`m_src, m_dst`), and
+       noncollinear spin-chirality hopping (`m_src x m_dst`, reducing strictly to real block-diagonal
+       `diag(H_up, H_dn)` for collinear `z`-moments).
 """
 
 from __future__ import annotations
@@ -16,6 +30,7 @@ import numpy as np
 from jax import Array
 
 from generative_h.activation import PolynomialEnvelope
+from generative_h.magnetic import cartesian_moment_to_pauli_order
 from generative_h.norm import EquivariantMergeLayerNorm
 from generative_h.symmetry import SpinorSOCConverter
 
@@ -118,12 +133,7 @@ def _cached_flat_cg_spec(
     n_orb_pad: int,
     is_vector_spin: bool,
 ) -> tuple[tuple[tuple[int, int], ...], tuple[int, ...], np.ndarray, np.ndarray | None]:
-    """Precompute and cache a single flattened `(K_tot, out_flat)` CG synthesis matrix.
-
-    Keeping static CG tables in this process-level cache rather than inside Equinox PyTree
-    leaves prevents `optax.adamw` decoupled weight decay from shrinking frozen CG matrices
-    and replaces 10+ per-degree rank-4 einsums with a SINGLE dense matrix multiplication.
-    """
+    """Precompute and cache a single flattened `(K_tot, out_flat)` CG synthesis matrix."""
     if not is_vector_spin:
         _, cg_dict = _build_orbital_cg_tensors(
             shell_ls_row, lmax, shell_ls_col=shell_ls_col, n_orb_pad=n_orb_pad
@@ -153,6 +163,7 @@ class OrbitalTensorProjection(eqx.Module):
     lmax: int = eqx.field(static=True)
     n_orb: int = eqx.field(static=True)
     is_vector_spin: bool = eqx.field(static=True)
+    time_odd: bool = eqx.field(static=True)
     active_keys: tuple[tuple[int, int], ...] = eqx.field(static=True)
 
     norm: EquivariantMergeLayerNorm
@@ -170,6 +181,7 @@ class OrbitalTensorProjection(eqx.Module):
         n_orb_pad: int | None = None,
         is_vector_spin: bool = False,
         allow_scalar_bias: bool = True,
+        time_odd: bool = False,
         dtype: jnp.dtype = jnp.float64,
         key: Array,
     ) -> None:
@@ -184,7 +196,11 @@ class OrbitalTensorProjection(eqx.Module):
         self.lmax = int(lmax)
         self.n_orb = int(n_orb)
         self.is_vector_spin = bool(is_vector_spin)
-        self.norm = EquivariantMergeLayerNorm(lmax, c_model, dtype=dtype)
+        self.time_odd = bool(time_odd)
+        # Disable centering/affine bias on time-odd streams so proj(-x) == -proj(x) identically!
+        self.norm = EquivariantMergeLayerNorm(
+            lmax, c_model, n_sectors=2, centering=not time_odd, dtype=dtype
+        )
 
         sorted_keys, mults, _, _ = _cached_flat_cg_spec(
             ls_r, ls_c, self.lmax, self.n_orb, self.is_vector_spin
@@ -195,10 +211,11 @@ class OrbitalTensorProjection(eqx.Module):
         std = 1.0 / math.sqrt(c_model)
         w_list = []
         bias_0e = None
+        use_bias = allow_scalar_bias and (not time_odd)
         for idx, (k_pair, mult) in enumerate(zip(sorted_keys, mults, strict=True)):
             w = jax.random.normal(subkeys[idx], (num_pair_types, c_model, mult), dtype=dtype) * std
             w_list.append(w)
-            if k_pair == (0, 0) and allow_scalar_bias:
+            if k_pair == (0, 0) and use_bias:
                 bias_0e = jnp.zeros((num_pair_types, mult), dtype=dtype)
 
         self.weights = tuple(w_list)
@@ -236,8 +253,8 @@ class OrbitalTensorProjection(eqx.Module):
         arange_b = jnp.arange(b_size, dtype=jnp.int32)
         for idx, (sigma_idx, L) in enumerate(self.active_keys):
             sl = slice(L * L, (L + 1) * (L + 1))
-            feat_l = x_n[:, :, sigma_idx, sl]  # (B, C, 2L + 1)
-            w_arr = self.weights[idx]  # (T, C, M)
+            feat_l = x_n[:, :, sigma_idx, sl]
+            w_arr = self.weights[idx]
             if w_arr.shape[0] == 1:
                 coeffs = jnp.einsum("bck,cm->bmk", feat_l, w_arr[0])
             else:
@@ -251,7 +268,7 @@ class OrbitalTensorProjection(eqx.Module):
                 coeffs = coeffs + b0
             coeff_chunks.append(coeffs.reshape(b_size, -1))
 
-        coeffs_flat = jnp.concatenate(coeff_chunks, axis=-1)  # (B, K_tot)
+        coeffs_flat = jnp.concatenate(coeff_chunks, axis=-1)
         cg_flat = jnp.asarray(cg_flat_np, dtype=x.dtype)
         out_flat = coeffs_flat @ cg_flat
         if not self.is_vector_spin:
@@ -275,6 +292,7 @@ class HeterogeneousOrbitalProjection(eqx.Module):
         *,
         is_vector_spin: bool = False,
         allow_scalar_bias: bool = True,
+        time_odd: bool = False,
         dtype: jnp.dtype = jnp.float64,
         key: Array,
     ) -> None:
@@ -291,6 +309,7 @@ class HeterogeneousOrbitalProjection(eqx.Module):
                 n_orb_pad=n_orb_pad,
                 is_vector_spin=is_vector_spin,
                 allow_scalar_bias=allow_scalar_bias,
+                time_odd=time_odd,
                 dtype=dtype,
                 key=keys[t],
             )
@@ -329,22 +348,64 @@ class HeterogeneousOrbitalProjection(eqx.Module):
 OrbitalProjModule = OrbitalTensorProjection | HeterogeneousOrbitalProjection
 
 
+def _compose_packed_spin_block(
+    c0_even: Array,
+    c1_even: Array | None,
+    c0_odd: Array | None,
+    c1_odd: Array | None,
+    type_idx: Array,
+    pair_spatial_dims: tuple[tuple[int, int], ...],
+    d_max: int,
+    is_hetero: bool,
+) -> Array:
+    """Compose `2 x 2` spin blocks packed into active `[:2*d_i, :2*d_j]` subblocks."""
+    if not is_hetero:
+        return SpinorSOCConverter.compose_spin_block(c0_even, c1_even, c0_odd, c1_odd)
+
+    c_dtype = jnp.result_type(c0_even.dtype, jnp.complex64)
+    b_size = c0_even.shape[0]
+    out = jnp.zeros((b_size, 2 * d_max, 2 * d_max), dtype=c_dtype)
+    for p_id, (dr, dc) in enumerate(pair_spatial_dims):
+        sub_0e = c0_even[:, :dr, :dc]
+        sub_1e = c1_even[:, :, :dr, :dc] if c1_even is not None else None
+        sub_0o = c0_odd[:, :dr, :dc] if c0_odd is not None else None
+        sub_1o = c1_odd[:, :, :dr, :dc] if c1_odd is not None else None
+        blk = SpinorSOCConverter.compose_spin_block(sub_0e, sub_1e, sub_0o, sub_1o)
+        padded = jnp.pad(blk, ((0, 0), (0, 2 * (d_max - dr)), (0, 2 * (d_max - dc))))
+        mask = (type_idx == p_id).astype(c_dtype)[:, None, None]
+        out = out + padded * mask
+    return out
+
+
 class WignerEckartHamiltonianHead(eqx.Module):
     """Wigner-Eckart output head reconstructing periodic on-site & off-site DFT Hamiltonians."""
 
     spinful_soc: bool = eqx.field(static=True)
     magnetic: bool = eqx.field(static=True)
     num_species: int = eqx.field(static=True)
+    is_hetero: bool = eqx.field(static=True)
+    d_max_spatial: int = eqx.field(static=True)
+    onsite_spatial_dims: tuple[tuple[int, int], ...] = eqx.field(static=True)
+    offsite_spatial_dims: tuple[tuple[int, int], ...] = eqx.field(static=True)
 
     onsite_ls0_even: OrbitalProjModule
     offsite_ls0_even: OrbitalProjModule
 
+    # Locked SOC projections (Regimes 2 & 3: spinful_soc=True)
     onsite_ls1_even: OrbitalProjModule | None
     offsite_ls1_even: OrbitalProjModule | None
     onsite_ls0_odd: OrbitalProjModule | None
     offsite_ls0_odd: OrbitalProjModule | None
     onsite_ls1_odd: OrbitalProjModule | None
     offsite_ls1_odd: OrbitalProjModule | None
+
+    # Decoupled O(3)_space x SO(3)_spin exchange projections (Regime 4: spinful_soc=False, magnetic=True)
+    onsite_ex_self: OrbitalProjModule | None
+    onsite_ex_weiss: OrbitalProjModule | None
+    weiss_edge_weights: Array | None
+    offsite_ex_src: OrbitalProjModule | None
+    offsite_ex_dst: OrbitalProjModule | None
+    offsite_ex_cross: OrbitalProjModule | None
 
     envelope: PolynomialEnvelope
 
@@ -372,15 +433,23 @@ class WignerEckartHamiltonianHead(eqx.Module):
             if species_shell_ls is not None
             else (tuple(shell_ls),) * num_species
         )
-        is_hetero = len(set(resolved_shells)) > 1
-        d_max = max(sum(2 * l + 1 for l in s) for s in resolved_shells)
+        sp_dims = tuple(sum(2 * l + 1 for l in s) for s in resolved_shells)
+        self.is_hetero = len(set(resolved_shells)) > 1
+        self.d_max_spatial = max(sp_dims)
+        self.onsite_spatial_dims = tuple((d, d) for d in sp_dims)
+        self.offsite_spatial_dims = tuple((di, dj) for di in sp_dims for dj in sp_dims)
+
         onsite_pairs = [(s, s) for s in resolved_shells]
         offsite_pairs = [(si, sj) for si in resolved_shells for sj in resolved_shells]
 
         def _make_proj(
-            is_onsite: bool, is_vec: bool, allow_bias: bool, subkey: Array
+            is_onsite: bool,
+            is_vec: bool,
+            allow_bias: bool,
+            time_odd: bool,
+            subkey: Array,
         ) -> OrbitalProjModule:
-            if not is_hetero:
+            if not self.is_hetero:
                 return OrbitalTensorProjection(
                     resolved_shells[0],
                     lmax,
@@ -388,6 +457,7 @@ class WignerEckartHamiltonianHead(eqx.Module):
                     num_species if is_onsite else num_pairs,
                     is_vector_spin=is_vec,
                     allow_scalar_bias=allow_bias,
+                    time_odd=time_odd,
                     dtype=dtype,
                     key=subkey,
                 )
@@ -395,30 +465,53 @@ class WignerEckartHamiltonianHead(eqx.Module):
                 onsite_pairs if is_onsite else offsite_pairs,
                 lmax,
                 c_model,
-                n_orb_pad=d_max,
+                n_orb_pad=self.d_max_spatial,
                 is_vector_spin=is_vec,
                 allow_scalar_bias=allow_bias,
+                time_odd=time_odd,
                 dtype=dtype,
                 key=subkey,
             )
 
-        keys = jax.random.split(key, 8)
-        self.onsite_ls0_even = _make_proj(True, False, True, keys[0])
-        self.offsite_ls0_even = _make_proj(False, False, False, keys[1])
+        keys = jax.random.split(key, 14)
+        self.onsite_ls0_even = _make_proj(True, False, True, False, keys[0])
+        self.offsite_ls0_even = _make_proj(False, False, False, False, keys[1])
 
         if spinful_soc:
-            self.onsite_ls1_even = _make_proj(True, True, False, keys[2])
-            self.offsite_ls1_even = _make_proj(False, True, False, keys[3])
+            self.onsite_ls1_even = _make_proj(True, True, False, False, keys[2])
+            self.offsite_ls1_even = _make_proj(False, True, False, False, keys[3])
             if magnetic:
-                self.onsite_ls0_odd = _make_proj(True, False, False, keys[4])
-                self.offsite_ls0_odd = _make_proj(False, False, False, keys[5])
-                self.onsite_ls1_odd = _make_proj(True, True, False, keys[6])
-                self.offsite_ls1_odd = _make_proj(False, True, False, keys[7])
+                self.onsite_ls0_odd = _make_proj(True, False, False, True, keys[4])
+                self.offsite_ls0_odd = _make_proj(False, False, False, True, keys[5])
+                self.onsite_ls1_odd = _make_proj(True, True, False, True, keys[6])
+                self.offsite_ls1_odd = _make_proj(False, True, False, True, keys[7])
             else:
                 self.onsite_ls0_odd = None
                 self.offsite_ls0_odd = None
                 self.onsite_ls1_odd = None
                 self.offsite_ls1_odd = None
+            self.onsite_ex_self = None
+            self.onsite_ex_weiss = None
+            self.weiss_edge_weights = None
+            self.offsite_ex_src = None
+            self.offsite_ex_dst = None
+            self.offsite_ex_cross = None
+        elif magnetic:
+            self.onsite_ls1_even = None
+            self.offsite_ls1_even = None
+            self.onsite_ls0_odd = None
+            self.offsite_ls0_odd = None
+            self.onsite_ls1_odd = None
+            self.offsite_ls1_odd = None
+
+            self.onsite_ex_self = _make_proj(True, False, False, False, keys[8])
+            self.onsite_ex_weiss = _make_proj(True, False, False, False, keys[9])
+            self.weiss_edge_weights = jax.random.normal(
+                keys[10], (c_model,), dtype=dtype
+            ) / math.sqrt(c_model)
+            self.offsite_ex_src = _make_proj(False, False, False, False, keys[11])
+            self.offsite_ex_dst = _make_proj(False, False, False, False, keys[12])
+            self.offsite_ex_cross = _make_proj(False, False, False, False, keys[13])
         else:
             self.onsite_ls1_even = None
             self.offsite_ls1_even = None
@@ -426,6 +519,12 @@ class WignerEckartHamiltonianHead(eqx.Module):
             self.offsite_ls0_odd = None
             self.onsite_ls1_odd = None
             self.offsite_ls1_odd = None
+            self.onsite_ex_self = None
+            self.onsite_ex_weiss = None
+            self.weiss_edge_weights = None
+            self.offsite_ex_src = None
+            self.offsite_ex_dst = None
+            self.offsite_ex_cross = None
 
         self.envelope = PolynomialEnvelope(cutoff=cutoff, exponent=5)
 
@@ -440,33 +539,158 @@ class WignerEckartHamiltonianHead(eqx.Module):
         conj_edge_index: Array,
         node_mask: Array,
         edge_mask: Array,
+        magnetic_moments: Array | None = None,
     ) -> tuple[Array, Array]:
-        """Reconstruct Hermitian `(H_onsite, H_offsite)` blocks."""
+        """Reconstruct Hermitian `(H_onsite, H_offsite)` blocks across all 4 spin/magnetic regimes."""
         pair_idx = species_idx[edge_src] * self.num_species + species_idx[edge_dst]
-        env = (self.envelope(edge_dist) * edge_mask.astype(v.dtype))[:, None, None]
-        n_mask = node_mask[:, None, None]
+        env_1d = self.envelope(edge_dist) * edge_mask.astype(v.dtype)
+        env = env_1d[:, None, None]
+        n_mask_f = node_mask.astype(v.dtype)
+        n_mask = n_mask_f[:, None, None]
 
-        if not self.spinful_soc:
-            h_on_raw = self.onsite_ls0_even(v, species_idx) * n_mask.astype(v.dtype)
-            h_off_raw = self.offsite_ls0_even(e, pair_idx) * env
+        v_te = v[:, :, :2, :]
+        e_te = e[:, :, :2, :]
+
+        # Regime 1: Spinless non-magnetic
+        if not self.spinful_soc and not self.magnetic:
+            h_on_raw = self.onsite_ls0_even(v_te, species_idx) * n_mask
+            h_off_raw = self.offsite_ls0_even(e_te, pair_idx) * env
 
             h_onsite = 0.5 * (h_on_raw + jnp.swapaxes(h_on_raw, -1, -2))
             h_offsite = 0.5 * (h_off_raw + jnp.swapaxes(h_off_raw[conj_edge_index], -1, -2))
             return h_onsite, h_offsite
 
+        # Regime 4: Decoupled O(3)_space x SO(3)_spin x Z_2^T non-SOC magnetic exchange head
+        if not self.spinful_soc and self.magnetic:
+            assert (
+                self.onsite_ex_self is not None
+                and self.onsite_ex_weiss is not None
+                and self.weiss_edge_weights is not None
+                and self.offsite_ex_src is not None
+                and self.offsite_ex_dst is not None
+                and self.offsite_ex_cross is not None
+            )
+            mag = (
+                jnp.zeros((v.shape[0], 3), dtype=v.dtype)
+                if magnetic_moments is None
+                else magnetic_moments.astype(v.dtype) * n_mask_f[:, None]
+            )
+            m_pauli = cartesian_moment_to_pauli_order(mag)  # (N, 3) in (y, z, x) order
+
+            # Neighbor-transferred Weiss field (allows proximity exchange on ligand atoms with m_i = 0)
+            w_edge = (e_te[:, :, 0, 0] @ self.weiss_edge_weights) * env_1d  # (E,) 0ee scalar
+            m_weiss = (
+                jax.ops.segment_sum(
+                    w_edge[:, None] * m_pauli[edge_dst], edge_src, num_segments=v.shape[0]
+                )
+                * n_mask_f[:, None]
+            )
+
+            on_0e = self.onsite_ls0_even(v_te, species_idx)
+            j_on_self = self.onsite_ex_self(v_te, species_idx)
+            j_on_weiss = self.onsite_ex_weiss(v_te, species_idx)
+            on_1o = (
+                j_on_self[:, None, :, :] * m_pauli[:, :, None, None]
+                + j_on_weiss[:, None, :, :] * m_weiss[:, :, None, None]
+            )
+
+            off_0e = self.offsite_ls0_even(e_te, pair_idx)
+            j_off_src = self.offsite_ex_src(e_te, pair_idx)
+            j_off_dst = self.offsite_ex_dst(e_te, pair_idx)
+            off_1o = (
+                j_off_src[:, None, :, :] * m_pauli[edge_src][:, :, None, None]
+                + j_off_dst[:, None, :, :] * m_pauli[edge_dst][:, :, None, None]
+            )
+
+            # T-even noncollinear spin-chirality hopping (vanishes identically for collinear moments!)
+            m_cross_pauli = cartesian_moment_to_pauli_order(jnp.cross(mag[edge_src], mag[edge_dst]))
+            j_off_cross = self.offsite_ex_cross(e_te, pair_idx)
+            off_1e = j_off_cross[:, None, :, :] * m_cross_pauli[:, :, None, None]
+
+            h_on_c = (
+                _compose_packed_spin_block(
+                    on_0e,
+                    None,
+                    None,
+                    on_1o,
+                    species_idx,
+                    self.onsite_spatial_dims,
+                    self.d_max_spatial,
+                    self.is_hetero,
+                )
+                * n_mask
+            )
+            h_off_c = (
+                _compose_packed_spin_block(
+                    off_0e,
+                    off_1e,
+                    None,
+                    off_1o,
+                    pair_idx,
+                    self.offsite_spatial_dims,
+                    self.d_max_spatial,
+                    self.is_hetero,
+                )
+                * env
+            )
+            h_onsite = 0.5 * (h_on_c + jnp.conj(jnp.swapaxes(h_on_c, -1, -2)))
+            h_offsite = 0.5 * (h_off_c + jnp.conj(jnp.swapaxes(h_off_c[conj_edge_index], -1, -2)))
+            return h_onsite, h_offsite
+
+        # Regimes 2 & 3: Spin-Orbit Coupling (non-magnetic 2-sector or locked magnetic 4-sector)
         assert self.onsite_ls1_even is not None and self.offsite_ls1_even is not None
-        on_0e = self.onsite_ls0_even(v, species_idx)
-        on_1e = self.onsite_ls1_even(v, species_idx)
-        off_0e = self.offsite_ls0_even(e, pair_idx)
-        off_1e = self.offsite_ls1_even(e, pair_idx)
+        on_0e = self.onsite_ls0_even(v_te, species_idx)
+        on_1e = self.onsite_ls1_even(v_te, species_idx)
+        off_0e = self.offsite_ls0_even(e_te, pair_idx)
+        off_1e = self.offsite_ls1_even(e_te, pair_idx)
 
-        on_0o = self.onsite_ls0_odd(v, species_idx) if self.onsite_ls0_odd is not None else None
-        on_1o = self.onsite_ls1_odd(v, species_idx) if self.onsite_ls1_odd is not None else None
-        off_0o = self.offsite_ls0_odd(e, pair_idx) if self.offsite_ls0_odd is not None else None
-        off_1o = self.offsite_ls1_odd(e, pair_idx) if self.offsite_ls1_odd is not None else None
+        if self.magnetic and v.shape[2] == 4:
+            v_to = v[:, :, 2:4, :]
+            e_to = e[:, :, 2:4, :]
+            on_0o = (
+                self.onsite_ls0_odd(v_to, species_idx) if self.onsite_ls0_odd is not None else None
+            )
+            on_1o = (
+                self.onsite_ls1_odd(v_to, species_idx) if self.onsite_ls1_odd is not None else None
+            )
+            off_0o = (
+                self.offsite_ls0_odd(e_to, pair_idx) if self.offsite_ls0_odd is not None else None
+            )
+            off_1o = (
+                self.offsite_ls1_odd(e_to, pair_idx) if self.offsite_ls1_odd is not None else None
+            )
+        else:
+            on_0o = None
+            on_1o = None
+            off_0o = None
+            off_1o = None
 
-        h_on_c = SpinorSOCConverter.compose_spin_block(on_0e, on_1e, on_0o, on_1o) * n_mask
-        h_off_c = SpinorSOCConverter.compose_spin_block(off_0e, off_1e, off_0o, off_1o) * env
+        h_on_c = (
+            _compose_packed_spin_block(
+                on_0e,
+                on_1e,
+                on_0o,
+                on_1o,
+                species_idx,
+                self.onsite_spatial_dims,
+                self.d_max_spatial,
+                self.is_hetero,
+            )
+            * n_mask
+        )
+        h_off_c = (
+            _compose_packed_spin_block(
+                off_0e,
+                off_1e,
+                off_0o,
+                off_1o,
+                pair_idx,
+                self.offsite_spatial_dims,
+                self.d_max_spatial,
+                self.is_hetero,
+            )
+            * env
+        )
 
         h_onsite = 0.5 * (h_on_c + jnp.conj(jnp.swapaxes(h_on_c, -1, -2)))
         h_offsite = 0.5 * (h_off_c + jnp.conj(jnp.swapaxes(h_off_c[conj_edge_index], -1, -2)))

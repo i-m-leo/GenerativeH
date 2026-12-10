@@ -1,4 +1,4 @@
-"""EquiformerV3 Merged Equivariant LayerNorm (`arXiv:2604.09130`) without scatter-copy updates."""
+"""EquiformerV3 Merged Equivariant LayerNorm extended to `O(3) x Z_2^T` (`n_sectors in {2, 4}`)."""
 
 from __future__ import annotations
 
@@ -14,25 +14,30 @@ from generative_h.so2_ops import _degree_index_map, _scalar_00_mask
 
 
 @functools.cache
-def _degree_balance_weights(lmax: int) -> np.ndarray:
-    """Return `(1, 2, (lmax+1)**2)` degree-balanced weights summing to `1.0` over `(2, D)`."""
+def _degree_balance_weights(lmax: int, n_sectors: int = 2) -> np.ndarray:
+    """Return `(1, n_sectors, (lmax+1)**2)` degree-balanced weights summing to `1.0`."""
     d_sh = (lmax + 1) ** 2
-    w = np.zeros((1, 2, d_sh), dtype=np.float64)
+    w = np.zeros((1, n_sectors, d_sh), dtype=np.float64)
     for l in range(lmax + 1):
-        val = 1.0 / (2.0 * (lmax + 1) * (2 * l + 1))
+        val = 1.0 / (float(n_sectors) * (lmax + 1) * (2 * l + 1))
         w[:, :, l * l : (l + 1) * (l + 1)] = val
     return w
 
 
 class EquivariantMergeLayerNorm(eqx.Module):
-    """EquiformerV3 Merged LayerNorm for `(..., C, 2, (lmax+1)**2)` equivariant tensors."""
+    """EquiformerV3 Merged LayerNorm for `(..., C, n_sectors, (lmax+1)**2)` equivariant tensors.
+
+    Centers and biases strictly the `0ee` scalar `(sector=0, l=0, m=0)` while normalizing all
+    `(sector, l, m)` components with a single shared `0ee` degree-balanced RMS factor.
+    """
 
     lmax: int = eqx.field(static=True)
     channels: int = eqx.field(static=True)
+    n_sectors: int = eqx.field(static=True)
     centering: bool = eqx.field(static=True)
     eps: float = eqx.field(static=True)
 
-    affine_weight: Array  # (channels, 2, lmax + 1)
+    affine_weight: Array  # (channels, n_sectors, lmax + 1)
     affine_bias_0e: Array | None  # (channels,)
 
     def __init__(
@@ -40,26 +45,27 @@ class EquivariantMergeLayerNorm(eqx.Module):
         lmax: int,
         channels: int,
         *,
+        n_sectors: int = 2,
         centering: bool = True,
         eps: float = 1e-6,
         dtype: jnp.dtype = jnp.float64,
     ) -> None:
         self.lmax = int(lmax)
         self.channels = int(channels)
+        self.n_sectors = int(n_sectors)
         self.centering = bool(centering)
         self.eps = float(eps)
-        self.affine_weight = jnp.ones((channels, 2, lmax + 1), dtype=dtype)
+        self.affine_weight = jnp.ones((channels, n_sectors, lmax + 1), dtype=dtype)
         self.affine_bias_0e = jnp.zeros((channels,), dtype=dtype) if centering else None
 
     def __call__(self, x: Array) -> Array:
-        """Normalize `(..., C, 2, (lmax+1)**2)` with shared degree-balanced RMS."""
         d_sh = (self.lmax + 1) ** 2
-        mask_00 = jnp.asarray(_scalar_00_mask(d_sh), dtype=x.dtype)
+        mask_00 = jnp.asarray(_scalar_00_mask(d_sh, self.n_sectors), dtype=x.dtype)
         if self.centering:
-            mean_0e = jnp.mean(x[..., :, 0, 0], axis=-1, keepdims=True)  # (..., 1)
+            mean_0e = jnp.mean(x[..., :, 0, 0], axis=-1, keepdims=True)
             x = x - mean_0e[..., None, None] * mask_00
 
-        bal = jnp.asarray(_degree_balance_weights(self.lmax), dtype=x.dtype)
+        bal = jnp.asarray(_degree_balance_weights(self.lmax, self.n_sectors), dtype=x.dtype)
         sq_weighted = (x * x) * bal
         shared_var = jnp.mean(jnp.sum(sq_weighted, axis=(-2, -1)), axis=-1)
         inv_rms = jax.lax.rsqrt(shared_var + jnp.asarray(self.eps, dtype=x.dtype))[

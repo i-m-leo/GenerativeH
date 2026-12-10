@@ -1,6 +1,4 @@
-"""DeepH-2 Equivariant Local-Coordinate Transformer (`ELCTBlock`, `arXiv:2401.17015`)
-with vectorized radial projections and J-aligned local O(2) frame operations.
-"""
+"""DeepH-2 Equivariant Local-Coordinate Transformer (`ELCTBlock`) extended to `O(2) x Z_2^T`."""
 
 from __future__ import annotations
 
@@ -29,13 +27,14 @@ from generative_h.so2_ops import (
 
 
 class SO2MultiHeadVertexAttention(eqx.Module):
-    """Bond-aligned O(2)/SO(2) multi-head graph attention with smooth radius cutoff."""
+    """Bond-aligned `O(2) x Z_2^T` multi-head graph attention with smooth radius cutoff."""
 
     lmax: int = eqx.field(static=True)
     c_model: int = eqx.field(static=True)
     num_heads: int = eqx.field(static=True)
     head_dim: int = eqx.field(static=True)
     alpha_dim: int = eqx.field(static=True)
+    n_sectors: int = eqx.field(static=True)
 
     msg_in: O2Linear
     rad_to_extra: eqx.nn.Linear
@@ -43,7 +42,7 @@ class SO2MultiHeadVertexAttention(eqx.Module):
     msg_val: O2Linear
 
     alpha_norm: eqx.nn.LayerNorm
-    alpha_vec: Array  # (num_heads, alpha_dim)
+    alpha_vec: Array
     rad_to_alpha: eqx.nn.Linear
     envelope: PolynomialEnvelope
     out_proj: EquivariantChannelLinear
@@ -56,6 +55,7 @@ class SO2MultiHeadVertexAttention(eqx.Module):
         radial_dim: int,
         cutoff: float,
         *,
+        n_sectors: int = 2,
         alpha_dim: int = 16,
         activation_mode: ActivationMode = "strict",
         dtype: jnp.dtype = jnp.float64,
@@ -68,22 +68,34 @@ class SO2MultiHeadVertexAttention(eqx.Module):
         self.num_heads = int(num_heads)
         self.head_dim = c_model // num_heads
         self.alpha_dim = int(alpha_dim)
+        self.n_sectors = int(n_sectors)
 
         k1, k2, k3, k4, k5, k6 = jax.random.split(key, 6)
-        extra_act_dim = (2 + 2 * (lmax + 1)) * c_model
+        extra_act_dim = (2 + n_sectors * (lmax + 1)) * c_model
         total_extra = extra_act_dim + num_heads * alpha_dim
 
         self.msg_in = O2Linear(
-            lmax, 3 * c_model, 2 * c_model, extra_m0_out=total_extra, dtype=dtype, key=k1
+            lmax,
+            3 * c_model,
+            2 * c_model,
+            extra_m0_out=total_extra,
+            n_sectors=n_sectors,
+            dtype=dtype,
+            key=k1,
         )
         self.rad_to_extra = eqx.nn.Linear(radial_dim, extra_act_dim, dtype=dtype, key=k2)
         self.rad_to_extra = jax.tree_util.tree_map(
             lambda a: a.astype(dtype) if eqx.is_array(a) else a, self.rad_to_extra
         )
         self.msg_act = EquivariantSwiGLUCore(
-            lmax, c_model, mode=activation_mode, is_local_frame=True, dtype=dtype
+            lmax,
+            c_model,
+            mode=activation_mode,
+            n_sectors=n_sectors,
+            is_local_frame=True,
+            dtype=dtype,
         )
-        self.msg_val = O2Linear(lmax, c_model, c_model, dtype=dtype, key=k3)
+        self.msg_val = O2Linear(lmax, c_model, c_model, n_sectors=n_sectors, dtype=dtype, key=k3)
 
         self.alpha_norm = eqx.nn.LayerNorm(alpha_dim, dtype=dtype)
         self.alpha_norm = jax.tree_util.tree_map(
@@ -97,7 +109,9 @@ class SO2MultiHeadVertexAttention(eqx.Module):
             lambda a: a.astype(dtype) if eqx.is_array(a) else a, self.rad_to_alpha
         )
         self.envelope = PolynomialEnvelope(cutoff=cutoff, exponent=5)
-        self.out_proj = EquivariantChannelLinear(lmax, c_model, c_model, dtype=dtype, key=k6)
+        self.out_proj = EquivariantChannelLinear(
+            lmax, c_model, c_model, n_sectors=n_sectors, dtype=dtype, key=k6
+        )
 
     def __call__(
         self,
@@ -119,7 +133,7 @@ class SO2MultiHeadVertexAttention(eqx.Module):
         x_cat_local = rotate_to_local(bond_wigner_d, x_cat_global)
 
         x_two, extra_all = self.msg_in(x_cat_local)
-        extra_act_dim = (2 + 2 * (self.lmax + 1)) * self.c_model
+        extra_act_dim = (2 + self.n_sectors * (self.lmax + 1)) * self.c_model
         extra_act = extra_all[:, :extra_act_dim] + (
             radial_emb @ self.rad_to_extra.weight.T + self.rad_to_extra.bias
         )
@@ -127,10 +141,18 @@ class SO2MultiHeadVertexAttention(eqx.Module):
             radial_emb @ self.rad_to_alpha.weight.T + self.rad_to_alpha.bias
         )
 
+        # In magnetic 4-sector mode, also inject 0ee magnetic dot-product scalar into attention logits
+        if self.n_sectors == 4:
+            mag_dot = jnp.mean(
+                jnp.sum(x_cat_local[:, :, 2:4, :] * x_cat_local[:, :, 2:4, :], axis=(-2, -1)),
+                axis=-1,
+                keepdims=True,
+            )
+            alpha_raw = alpha_raw + 0.1 * mag_dot
+
         msg_hidden = self.msg_act(x_two, extra_act)
         val_local = self.msg_val(msg_hidden)
 
-        # Vectorized LayerNorm over last axis without nested vmap(vmap(eqx.nn.LayerNorm))
         alpha_heads = alpha_raw.reshape(n_edges, self.num_heads, self.alpha_dim)
         a_mean = jnp.mean(alpha_heads, axis=-1, keepdims=True)
         a_var = jnp.var(alpha_heads, axis=-1, keepdims=True)
@@ -157,9 +179,9 @@ class SO2MultiHeadVertexAttention(eqx.Module):
         )
         attn = exp_weights / denom[edge_src]
 
-        val_heads = val_local.reshape(n_edges, self.num_heads, self.head_dim, 2, d_sh)
+        val_heads = val_local.reshape(n_edges, self.num_heads, self.head_dim, self.n_sectors, d_sh)
         weighted_local = (val_heads * attn[:, :, None, None, None]).reshape(
-            n_edges, self.c_model, 2, d_sh
+            n_edges, self.c_model, self.n_sectors, d_sh
         )
         weighted_global = rotate_to_global(bond_wigner_d, weighted_local)
 
@@ -169,7 +191,7 @@ class SO2MultiHeadVertexAttention(eqx.Module):
 
 
 class ELCTBlock(eqx.Module):
-    """Single DeepH-2 Equivariant Local-Coordinate Transformer block (`vertex` + `edge` update)."""
+    """Single DeepH-2 `O(2) x Z_2^T` Equivariant Local-Coordinate Transformer block."""
 
     v_norm1: EquivariantMergeLayerNorm
     e_norm1: EquivariantMergeLayerNorm
@@ -192,36 +214,39 @@ class ELCTBlock(eqx.Module):
         radial_dim: int,
         cutoff: float,
         *,
+        n_sectors: int = 2,
         activation_mode: ActivationMode = "strict",
         dtype: jnp.dtype = jnp.float64,
         key: Array,
     ) -> None:
         k1, k2, k3 = jax.random.split(key, 3)
-        self.v_norm1 = EquivariantMergeLayerNorm(lmax, c_model, dtype=dtype)
-        self.e_norm1 = EquivariantMergeLayerNorm(lmax, c_model, dtype=dtype)
+        self.v_norm1 = EquivariantMergeLayerNorm(lmax, c_model, n_sectors=n_sectors, dtype=dtype)
+        self.e_norm1 = EquivariantMergeLayerNorm(lmax, c_model, n_sectors=n_sectors, dtype=dtype)
         self.attn = SO2MultiHeadVertexAttention(
             lmax=lmax,
             c_model=c_model,
             num_heads=num_heads,
             radial_dim=radial_dim,
             cutoff=cutoff,
+            n_sectors=n_sectors,
             activation_mode=activation_mode,
             dtype=dtype,
             key=k1,
         )
 
-        self.v_norm2 = EquivariantMergeLayerNorm(lmax, c_model, dtype=dtype)
+        self.v_norm2 = EquivariantMergeLayerNorm(lmax, c_model, n_sectors=n_sectors, dtype=dtype)
         self.v_ffn = GlobalVertexFFN(
             lmax=lmax,
             c_model=c_model,
             c_hidden=ffn_hidden,
             mode=activation_mode,
+            n_sectors=n_sectors,
             dtype=dtype,
             key=k2,
         )
 
-        self.v_norm3 = EquivariantMergeLayerNorm(lmax, c_model, dtype=dtype)
-        self.e_norm2 = EquivariantMergeLayerNorm(lmax, c_model, dtype=dtype)
+        self.v_norm3 = EquivariantMergeLayerNorm(lmax, c_model, n_sectors=n_sectors, dtype=dtype)
+        self.e_norm2 = EquivariantMergeLayerNorm(lmax, c_model, n_sectors=n_sectors, dtype=dtype)
         self.e_ffn = LocalBondFFN(
             lmax=lmax,
             c_in=3 * c_model,
@@ -229,6 +254,7 @@ class ELCTBlock(eqx.Module):
             c_out=c_model,
             radial_dim=radial_dim,
             mode=activation_mode,
+            n_sectors=n_sectors,
             dtype=dtype,
             key=k3,
         )

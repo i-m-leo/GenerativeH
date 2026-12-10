@@ -1,4 +1,4 @@
-"""GenerativeH: Periodic DFT Hamiltonian Construction via O(2)/SO(2) Local-Coordinate Transformers."""
+"""GenerativeH: Periodic DFT Hamiltonian Construction via O(2) x Z_2^T Local-Coordinate Transformers."""
 
 import jax
 
@@ -19,6 +19,12 @@ from generative_h.io.abacus import (  # noqa: E402
     load_abacus_directory,
     load_deeph_hdf5,
     load_sample_auto,
+)
+from generative_h.magnetic import (  # noqa: E402
+    ChebyshevMagneticRadialBasis,
+    MagneticNodeEdgeInjector,
+    magnetic_regular_solid_harmonics,
+    non_soc_exchange_edge_invariants,
 )
 from generative_h.model import GenerativeHConfig, GenerativeHModel  # noqa: E402
 from generative_h.physics.band import (  # noqa: E402
@@ -52,10 +58,12 @@ __version__ = "0.2.0"
 __all__ = [
     "AbacusSample",
     "BandPathResult",
+    "ChebyshevMagneticRadialBasis",
     "CrystalStructure",
     "EvaluationMetrics",
     "GenerativeHConfig",
     "GenerativeHModel",
+    "MagneticNodeEdgeInjector",
     "OrbitalBasisSpec",
     "PeriodicCrystalGraph",
     "SpinorSOCConverter",
@@ -71,7 +79,9 @@ __all__ = [
     "load_abacus_directory",
     "load_deeph_hdf5",
     "load_sample_auto",
+    "magnetic_regular_solid_harmonics",
     "make_kpath",
+    "non_soc_exchange_edge_invariants",
     "openmx_orbital_perm",
     "openmx_to_standard_block",
     "pad_periodic_graph",

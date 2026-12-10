@@ -1,5 +1,11 @@
-"""Smooth cutoff envelopes, radial basis expansions, and dual-mode EquiformerV3 / Local-O(2)
-activations without Python degree loops or scatter-update buffer copies.
+"""Smooth cutoff envelopes, radial basis expansions, and `O(2) x Z_2^T` parity-complete
+equivariant nonlinearities (`arXiv:2608.16592v2` + `EquiformerV3`).
+
+Includes:
+  - Full-degree local `m = 0` nonlinearities (`SwiGLU` on reflection/time-even `0ee`, odd `tanh`
+    gating on `0oe`, `0eo`, `0oo`, and bitwise-XOR `(q1*q2, t1*t2)` bilinear scalar products).
+  - Global/local cross-time-parity bilinear coupling (`0eo` x `(t)` -> `(-t)`) when `n_sectors == 4`.
+  - Antipodally symmetric `S^2` quadrature grid activation (`mode="s2"`) for both 2 and 4 sectors.
 """
 
 from __future__ import annotations
@@ -27,7 +33,6 @@ ActivationMode = Literal["strict", "s2"]
 
 
 def smooth_leaky_relu(x: Array, negative_slope: float = 0.2) -> Array:
-    """C^infty smooth LeakyReLU helper matching EquiformerV3 attention logits."""
     alpha = jnp.asarray(negative_slope, dtype=x.dtype)
     one = jnp.ones((), dtype=x.dtype)
     return alpha * x + (one - alpha) * jax.nn.softplus(x)
@@ -91,13 +96,11 @@ class RadialBesselMLP(eqx.Module):
         )
 
     def __call__(self, distance: Array) -> Array:
-        """Map distances `(E,)` -> radial embeddings `(E, out_dim)`."""
         safe_d = jnp.maximum(distance, jnp.asarray(1e-8, dtype=distance.dtype))[..., None]
         norm_factor = jnp.asarray(math.sqrt(2.0 / self.cutoff), dtype=distance.dtype)
         bessel = norm_factor * jnp.sin(self.freqs[None, :] * safe_d) / safe_d
         env = self.envelope(distance)[..., None]
         rbf = bessel * env
-        # Vectorized dense matrix multiplications instead of per-edge vmap over eqx.nn.Linear
         h = jax.nn.silu(rbf @ self.lin1.weight.T + self.lin1.bias)
         out = h @ self.lin2.weight.T + self.lin2.bias
         return out * env
@@ -105,7 +108,6 @@ class RadialBesselMLP(eqx.Module):
 
 @functools.cache
 def _degree_pool_matrix(lmax: int) -> np.ndarray:
-    """Cached `(lmax + 1, (lmax + 1)**2)` matrix summing `m=-l..+l` weighted by `1/sqrt(2l+1)`."""
     d_sh = (lmax + 1) ** 2
     mat = np.zeros((lmax + 1, d_sh), dtype=np.float64)
     for l in range(lmax + 1):
@@ -114,8 +116,28 @@ def _degree_pool_matrix(lmax: int) -> np.ndarray:
 
 
 @functools.cache
+def _m0_embed_matrix(lmax: int) -> tuple[np.ndarray, np.ndarray]:
+    """Return `(m0_idx, m0_to_d)` where `m0_to_d` has shape `(lmax + 1, (lmax + 1)**2)`."""
+    d_sh = (lmax + 1) ** 2
+    m0_idx = np.array([l * l + l for l in range(lmax + 1)], dtype=np.int32)
+    m0_to_d = np.zeros((lmax + 1, d_sh), dtype=np.float64)
+    for l in range(lmax + 1):
+        m0_to_d[l, l * l + l] = 1.0
+    return m0_idx, m0_to_d
+
+
+@functools.cache
+def _xor_coupling_tensor(n_sectors: int) -> np.ndarray:
+    """Parity multiplication tensor `X[s1, s2, s_out] = 1` iff `(s1 ^ s2) == s_out`."""
+    mat = np.zeros((n_sectors, n_sectors, n_sectors), dtype=np.float64)
+    for s1 in range(n_sectors):
+        for s2 in range(n_sectors):
+            mat[s1, s2, s1 ^ s2] = 1.0 / float(n_sectors)
+    return mat
+
+
+@functools.cache
 def _build_s2_quadrature(lmax: int) -> tuple[np.ndarray, np.ndarray]:
-    """Precompute antipodally symmetric Gauss-Legendre spherical grid transforms on S^2."""
     n_theta = 2 * lmax + 3
     n_phi = 4 * (lmax + 1)
     cos_t, w_t = np.polynomial.legendre.leggauss(n_theta)
@@ -139,19 +161,17 @@ def _build_s2_quadrature(lmax: int) -> tuple[np.ndarray, np.ndarray]:
 
 
 class EquivariantSwiGLUCore(eqx.Module):
-    """Fused loop-free & scatter-free EquiformerV3 nonlinearity (`'strict'` and `'s2'`).
-
-    Note: In the J-aligned local O(2) frame (`is_local_frame=True`), `B_J` is orthogonal on
-    each degree `l` (`<B_J x1, B_J x2>_l == <x1, x2>_l`), so `'strict'` inner-product invariants
-    are invariant under `B_J`, while `'s2'` temporarily undoes `B_J` on `sigma = -1` before
-    evaluating spherical harmonics on S^2 and reapplies `B_J` afterward.
-    """
+    """Parity- and time-reversal-complete nonlinearity (`'strict'` and `'s2'`, `n_sectors in {2, 4}`)."""
 
     lmax: int = eqx.field(static=True)
     c_hidden: int = eqx.field(static=True)
+    n_sectors: int = eqx.field(static=True)
     mode: ActivationMode = eqx.field(static=True)
     is_local_frame: bool = eqx.field(static=True)
-    gate_proj: Array  # (C_hidden, 2, lmax + 1)
+
+    gate_proj: Array  # (C_hidden, n_sectors, lmax + 1)
+    local_m0_scale: Array | None  # (C_hidden, n_sectors, lmax + 1) when is_local_frame=True
+    time_cross_scale: Array | None  # (C_hidden,) when n_sectors == 4
 
     def __init__(
         self,
@@ -159,6 +179,7 @@ class EquivariantSwiGLUCore(eqx.Module):
         c_hidden: int,
         mode: ActivationMode = "strict",
         *,
+        n_sectors: int = 2,
         is_local_frame: bool = False,
         dtype: jnp.dtype = jnp.float64,
     ) -> None:
@@ -166,11 +187,41 @@ class EquivariantSwiGLUCore(eqx.Module):
             raise ValueError(f"Unsupported activation_mode={mode!r}; expected 'strict' or 's2'.")
         self.lmax = int(lmax)
         self.c_hidden = int(c_hidden)
+        self.n_sectors = int(n_sectors)
         self.mode = mode
         self.is_local_frame = bool(is_local_frame)
         if mode == "s2":
             _build_s2_quadrature(self.lmax)
-        self.gate_proj = jnp.full((c_hidden, 2, lmax + 1), 0.2, dtype=dtype)
+
+        self.gate_proj = jnp.full((c_hidden, n_sectors, lmax + 1), 0.2, dtype=dtype)
+        self.local_m0_scale = (
+            jnp.full((c_hidden, n_sectors, lmax + 1), 0.25, dtype=dtype) if is_local_frame else None
+        )
+        self.time_cross_scale = jnp.full((c_hidden,), 0.25, dtype=dtype) if n_sectors == 4 else None
+
+    def _local_m0_enhancement(self, x1: Array, x2: Array) -> Array:
+        """Local O(2) x Z_2^T `m = 0` full-degree nonlinearity (`arXiv:2608.16592v2` Fig. 2b & Table 1).
+
+        - `sector 0 (0ee)` across `l = 0..lmax`: `SiLU(m0_1) * m0_2`.
+        - `sectors s > 0 (0oe, 0eo, 0oo)`: odd `tanh(m0_1) * sigmoid(m0_2_0ee)`.
+        - Exact bitwise-XOR bilinear parity product `sum_{s1 ^ s2 == s_out} m0_1[s1] * m0_2[s2]`.
+        """
+        assert self.local_m0_scale is not None
+        m0_idx, m0_to_d_np = _m0_embed_matrix(self.lmax)
+        m0_1 = x1[..., m0_idx]  # (..., C, n_sectors, lmax + 1)
+        m0_2 = x2[..., m0_idx]
+
+        even_act = jax.nn.silu(m0_1[..., 0:1, :]) * m0_2[..., 0:1, :]
+        gate_0ee = jax.nn.sigmoid(m0_2[..., 0:1, :])
+        odd_act = jnp.tanh(m0_1[..., 1:, :]) * gate_0ee
+        label_preserving = jnp.concatenate([even_act, odd_act], axis=-2)
+
+        xor_t = jnp.asarray(_xor_coupling_tensor(self.n_sectors), dtype=x1.dtype)
+        bilinear = jnp.einsum("...cal,...cbl,abs->...csl", m0_1, m0_2, xor_t)
+
+        m0_out = (label_preserving + bilinear) * self.local_m0_scale
+        m0_to_d = jnp.asarray(m0_to_d_np, dtype=x1.dtype)
+        return jnp.einsum("...csl,ld->...csd", m0_out, m0_to_d)
 
     def __call__(self, x_two: Array, extra_scalars: Array) -> Array:
         c = self.c_hidden
@@ -181,30 +232,52 @@ class EquivariantSwiGLUCore(eqx.Module):
 
         s1 = extra_scalars[..., :c]
         s2 = extra_scalars[..., c : 2 * c]
-        gate_raw = extra_scalars[..., 2 * c :].reshape(*x1.shape[:-3], c, 2, n_l)
+        gate_raw = extra_scalars[..., 2 * c :].reshape(*x1.shape[:-3], c, self.n_sectors, n_l)
         scalar_swiglu = jax.nn.silu(s1) * s2
 
         l_map = _degree_index_map(self.lmax)
-        mask_00 = jnp.asarray(_scalar_00_mask(d_sh), dtype=x_two.dtype)
+        mask_00 = jnp.asarray(_scalar_00_mask(d_sh, self.n_sectors), dtype=x_two.dtype)
         scale_rt2 = jnp.asarray(1.0 / math.sqrt(2.0), dtype=x_two.dtype)
 
         if self.mode == "strict":
             pool_mat = jnp.asarray(_degree_pool_matrix(self.lmax), dtype=x_two.dtype)
-            inv_tensor = jnp.einsum("ld,...csd->...csl", pool_mat, x1 * x2)
-            gates = jax.nn.sigmoid(gate_raw + self.gate_proj * inv_tensor)
+            # Self-sector dot products <x1_s, x2_s>_l have q^2 = +1 and t^2 = +1 -> pure 0ee!
+            inv_0ee = jnp.einsum("ld,...csd->...csl", pool_mat, x1 * x2)
+            if self.n_sectors == 4:
+                # Pool 0ee invariants across both t=+1 and t=-1 so magnetic order modulates all gates
+                t_shared = 0.5 * (inv_0ee[..., :2, :] + inv_0ee[..., 2:4, :])
+                inv_eff = inv_0ee + jnp.concatenate([t_shared, t_shared], axis=-2)
+            else:
+                inv_eff = inv_0ee
+
+            gates = jax.nn.sigmoid(gate_raw + self.gate_proj * inv_eff)
             y = x1 * gates[..., l_map]
+
+            if self.is_local_frame and self.local_m0_scale is not None:
+                y = y + self._local_m0_enhancement(x1, x2)
+
+            if self.n_sectors == 4 and self.time_cross_scale is not None:
+                # Exact O(3) x Z_2^T cross-time-parity coupling via 0eo scalar (sector 2, l=0, m=0)
+                s_0eo = jnp.tanh(x2[..., :, 2, 0]) * self.time_cross_scale  # (..., C)
+                x1_tflip = x1[..., :, jnp.array([2, 3, 0, 1]), :]
+                y = y + s_0eo[..., None, None] * x1_tflip
+
             merged_0e = (y[..., :, 0, 0] + scalar_swiglu) * scale_rt2
             return y + (merged_0e - y[..., :, 0, 0])[..., None, None] * mask_00
 
-        # Mode == "s2": S^2 quadrature activation
+        # Mode == "s2": S^2 quadrature activation supporting n_sectors in {2, 4}
         if self.is_local_frame:
             b_j = jnp.asarray(_build_j_basis_matrix(self.lmax), dtype=x_two.dtype)
-            x1_sh = jnp.stack(
-                [x1[..., 0, :], jnp.einsum("ji,...cj->...ci", b_j, x1[..., 1, :])], axis=-2
-            )
-            x2_sh = jnp.stack(
-                [x2[..., 0, :], jnp.einsum("ji,...cj->...ci", b_j, x2[..., 1, :])], axis=-2
-            )
+
+            def _undo_j(arr: Array) -> Array:
+                odd_q = jnp.einsum("ji,...csj->...csi", b_j, arr[..., 1::2, :])
+                if self.n_sectors == 2:
+                    return jnp.stack([arr[..., 0, :], odd_q[..., 0, :]], axis=-2)
+                return jnp.stack(
+                    [arr[..., 0, :], odd_q[..., 0, :], arr[..., 2, :], odd_q[..., 1, :]], axis=-2
+                )
+
+            x1_sh, x2_sh = _undo_j(x1), _undo_j(x2)
         else:
             x1_sh, x2_sh = x1, x2
 
@@ -215,21 +288,37 @@ class EquivariantSwiGLUCore(eqx.Module):
         g1 = jnp.einsum("gd,...csd->...csg", y_to_grid, x1_sh)
         g2 = jnp.einsum("gd,...csd->...csg", y_to_grid, x2_sh)
 
-        g1_pos, g1_neg = g1[..., 0, :], g1[..., 1, :]
-        g2_pos, g2_neg = g2[..., 0, :], g2[..., 1, :]
-
-        act_pos = (jax.nn.silu(g1_pos) * g2_pos + 0.5 * (g1_neg * g2_neg)) * jnp.asarray(
-            1.0 / math.sqrt(1.25), dtype=x_two.dtype
-        )
-        act_neg = jax.nn.silu(g1_pos) * g2_neg
-        act_grid = jnp.stack([act_pos, act_neg], axis=-2)
+        c125 = jnp.asarray(1.0 / math.sqrt(1.25), dtype=x_two.dtype)
+        act_0 = (
+            jax.nn.silu(g1[..., 0, :]) * g2[..., 0, :] + 0.5 * (g1[..., 1, :] * g2[..., 1, :])
+        ) * c125
+        act_1 = jax.nn.silu(g1[..., 0, :]) * g2[..., 1, :]
+        if self.n_sectors == 4:
+            # Add magnetic t=-1 * t=-1 -> t=+1 and t=+1 * t=-1 -> t=-1 on S^2
+            act_0 = (
+                act_0 + 0.5 * (g1[..., 2, :] * g2[..., 2, :] + g1[..., 3, :] * g2[..., 3, :]) * c125
+            )
+            act_1 = act_1 + 0.5 * (g1[..., 2, :] * g2[..., 3, :] + g1[..., 3, :] * g2[..., 2, :])
+            act_2 = jax.nn.silu(g1[..., 0, :]) * g2[..., 2, :] + 0.5 * (
+                g1[..., 1, :] * g2[..., 3, :]
+            )
+            act_3 = jax.nn.silu(g1[..., 0, :]) * g2[..., 3, :] + 0.5 * (
+                g1[..., 1, :] * g2[..., 2, :]
+            )
+            act_grid = jnp.stack([act_0, act_1, act_2, act_3], axis=-2)
+        else:
+            act_grid = jnp.stack([act_0, act_1], axis=-2)
 
         y_s2 = jnp.einsum("dg,...csg->...csd", y_from_grid, act_grid)
         if self.is_local_frame:
             b_j = jnp.asarray(_build_j_basis_matrix(self.lmax), dtype=x_two.dtype)
-            y_s2 = jnp.stack(
-                [y_s2[..., 0, :], jnp.einsum("ij,...cj->...ci", b_j, y_s2[..., 1, :])], axis=-2
-            )
+            odd_q = jnp.einsum("ij,...csj->...csi", b_j, y_s2[..., 1::2, :])
+            if self.n_sectors == 2:
+                y_s2 = jnp.stack([y_s2[..., 0, :], odd_q[..., 0, :]], axis=-2)
+            else:
+                y_s2 = jnp.stack(
+                    [y_s2[..., 0, :], odd_q[..., 0, :], y_s2[..., 2, :], odd_q[..., 1, :]], axis=-2
+                )
 
         gates = jax.nn.sigmoid(gate_raw)
         y = y_s2 * gates[..., l_map]
@@ -238,7 +327,7 @@ class EquivariantSwiGLUCore(eqx.Module):
 
 
 class GlobalVertexFFN(eqx.Module):
-    """Global-frame O(3)-equivariant Feed-Forward Network for vertex features."""
+    """Global-frame `O(3) x Z_2^T`-equivariant Feed-Forward Network for vertex features."""
 
     fc1: EquivariantChannelLinear
     act: EquivariantSwiGLUCore
@@ -251,18 +340,32 @@ class GlobalVertexFFN(eqx.Module):
         c_hidden: int,
         mode: ActivationMode = "strict",
         *,
+        n_sectors: int = 2,
         dtype: jnp.dtype = jnp.float64,
         key: Array,
     ) -> None:
         k1, k2 = jax.random.split(key)
-        extra_dim = (2 + 2 * (lmax + 1)) * c_hidden
+        extra_dim = (2 + n_sectors * (lmax + 1)) * c_hidden
         self.fc1 = EquivariantChannelLinear(
-            lmax, c_model, 2 * c_hidden, extra_scalar_out=extra_dim, dtype=dtype, key=k1
+            lmax,
+            c_model,
+            2 * c_hidden,
+            extra_scalar_out=extra_dim,
+            n_sectors=n_sectors,
+            dtype=dtype,
+            key=k1,
         )
         self.act = EquivariantSwiGLUCore(
-            lmax, c_hidden, mode=mode, is_local_frame=False, dtype=dtype
+            lmax,
+            c_hidden,
+            mode=mode,
+            n_sectors=n_sectors,
+            is_local_frame=False,
+            dtype=dtype,
         )
-        self.fc2 = EquivariantChannelLinear(lmax, c_hidden, c_model, dtype=dtype, key=k2)
+        self.fc2 = EquivariantChannelLinear(
+            lmax, c_hidden, c_model, n_sectors=n_sectors, dtype=dtype, key=k2
+        )
 
     def __call__(self, v: Array) -> Array:
         x_two, extra = self.fc1(v)
@@ -271,7 +374,7 @@ class GlobalVertexFFN(eqx.Module):
 
 
 class LocalBondFFN(eqx.Module):
-    """Bond-aligned local-coordinate O(2)-equivariant Feed-Forward Network for edges."""
+    """Bond-aligned local-coordinate `O(2) x Z_2^T`-equivariant Feed-Forward Network for edges."""
 
     fc1: O2Linear
     rad_proj: eqx.nn.Linear
@@ -287,20 +390,34 @@ class LocalBondFFN(eqx.Module):
         radial_dim: int,
         mode: ActivationMode = "strict",
         *,
+        n_sectors: int = 2,
         dtype: jnp.dtype = jnp.float64,
         key: Array,
     ) -> None:
         k1, k2, k3 = jax.random.split(key, 3)
-        extra_dim = (2 + 2 * (lmax + 1)) * c_hidden
-        self.fc1 = O2Linear(lmax, c_in, 2 * c_hidden, extra_m0_out=extra_dim, dtype=dtype, key=k1)
+        extra_dim = (2 + n_sectors * (lmax + 1)) * c_hidden
+        self.fc1 = O2Linear(
+            lmax,
+            c_in,
+            2 * c_hidden,
+            extra_m0_out=extra_dim,
+            n_sectors=n_sectors,
+            dtype=dtype,
+            key=k1,
+        )
         self.rad_proj = eqx.nn.Linear(radial_dim, extra_dim, dtype=dtype, key=k2)
         self.rad_proj = jax.tree_util.tree_map(
             lambda a: a.astype(dtype) if eqx.is_array(a) else a, self.rad_proj
         )
         self.act = EquivariantSwiGLUCore(
-            lmax, c_hidden, mode=mode, is_local_frame=True, dtype=dtype
+            lmax,
+            c_hidden,
+            mode=mode,
+            n_sectors=n_sectors,
+            is_local_frame=True,
+            dtype=dtype,
         )
-        self.fc2 = O2Linear(lmax, c_hidden, c_out, dtype=dtype, key=k3)
+        self.fc2 = O2Linear(lmax, c_hidden, c_out, n_sectors=n_sectors, dtype=dtype, key=k3)
 
     def __call__(self, x_local: Array, radial_emb: Array) -> Array:
         x_two, extra = self.fc1(x_local)
