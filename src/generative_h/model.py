@@ -56,6 +56,7 @@ class GenerativeHConfig:
 
     shell_ls: tuple[int, ...] = (0, 0, 1, 1, 2)
     species_table: tuple[int, ...] = (6,)
+    species_shell_ls: tuple[tuple[int, ...], ...] | None = None
     lmax: int = 4
     c_model: int = 32
     num_layers: int = 3
@@ -67,6 +68,29 @@ class GenerativeHConfig:
     activation_mode: ActivationMode = "strict"
     spinful_soc: bool = False
     magnetic: bool = False
+
+    @property
+    def resolved_species_shells(self) -> tuple[tuple[int, ...], ...]:
+        if self.species_shell_ls is not None:
+            return tuple(tuple(s) for s in self.species_shell_ls)
+        return (tuple(self.shell_ls),) * len(self.species_table)
+
+    @property
+    def species_spatial_dims(self) -> tuple[int, ...]:
+        return tuple(sum(2 * l + 1 for l in s) for s in self.resolved_species_shells)
+
+    @property
+    def species_orbital_dims(self) -> tuple[int, ...]:
+        fac = 2 if self.spinful_soc else 1
+        return tuple(fac * d for d in self.species_spatial_dims)
+
+    @property
+    def max_orbital_dim(self) -> int:
+        return max(self.species_orbital_dims)
+
+    @property
+    def is_heterogeneous_basis(self) -> bool:
+        return len(set(self.resolved_species_shells)) > 1
 
 
 class GenerativeHModel(eqx.Module):
@@ -86,10 +110,11 @@ class GenerativeHModel(eqx.Module):
         dtype: jnp.dtype = jnp.float64,
         key: Array,
     ) -> None:
-        min_lmax = 2 * max(config.shell_ls) + (1 if config.spinful_soc else 0)
+        max_l_orb = max(l for shells in config.resolved_species_shells for l in shells)
+        min_lmax = 2 * max_l_orb + (1 if config.spinful_soc else 0)
         if config.lmax < min_lmax:
             raise ValueError(
-                f"config.lmax={config.lmax} is smaller than required {min_lmax} for shells {config.shell_ls}."
+                f"config.lmax={config.lmax} is smaller than required {min_lmax} for shells {config.resolved_species_shells}."
             )
         self.config = config
         num_species = len(config.species_table)
@@ -134,6 +159,7 @@ class GenerativeHModel(eqx.Module):
             c_model=config.c_model,
             cutoff=config.cutoff,
             num_species=num_species,
+            species_shell_ls=config.species_shell_ls,
             spinful_soc=config.spinful_soc,
             magnetic=config.magnetic,
             dtype=dtype,

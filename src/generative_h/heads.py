@@ -26,29 +26,36 @@ def _cached_cg(l1: int, l2: int, L: int) -> np.ndarray:
 
 
 def _build_orbital_cg_tensors(
-    shell_ls: Sequence[int],
+    shell_ls_row: Sequence[int],
     lmax: int,
+    shell_ls_col: Sequence[int] | None = None,
+    n_orb_pad: int | None = None,
 ) -> tuple[int, dict[tuple[int, int], np.ndarray]]:
-    """Build orthonormal Clebsch-Gordan synthesis tensors per `(sigma_idx, L)` for `B (x) B`.
+    """Build orthonormal Clebsch-Gordan synthesis tensors per `(sigma_idx, L)` for `B_row (x) B_col`.
 
-    For spatial shells `shell_ls = (l_0, l_1, ...)`, each shell pair `(a, b)` with angular
-    momenta `(l_a, l_b)` and natural spatial parity `(-1)^(l_a + l_b)` couples to
-    `L in |l_a - l_b| .. l_a + l_b` with reduced mirror character:
-        `sigma = (-1)^(l_a + l_b + L) in {+1 (sigma_idx=0), -1 (sigma_idx=1)}`.
-
-    Returns `(n_orb, cg_dict)` where `cg_dict[(sigma_idx, L)]` has shape
-    `(M_{sigma, L}, 2L + 1, n_orb, n_orb)`.
+    Supports both homogeneous (`shell_ls_col is None`) and heterogeneous multi-species pairs
+    (`shell_ls_row != shell_ls_col`, e.g., Mo `s3p2d2` x S `s2p2d1` in DeepH-E3/DeepH-2).
+    When `n_orb_pad` is provided, each exact `(n_row, n_col)` CG block is embedded in the
+    top-left `[:n_row, :n_col]` of `(2L + 1, n_orb_pad, n_orb_pad)` with zero fake couplings.
     """
-    offsets = [0]
-    for l in shell_ls:
-        offsets.append(offsets[-1] + (2 * l + 1))
-    n_orb = offsets[-1]
+    ls_col = shell_ls_row if shell_ls_col is None else shell_ls_col
+    off_r = [0]
+    for l in shell_ls_row:
+        off_r.append(off_r[-1] + (2 * l + 1))
+    n_row = off_r[-1]
+
+    off_c = [0]
+    for l in ls_col:
+        off_c.append(off_c[-1] + (2 * l + 1))
+    n_col = off_c[-1]
+
+    n_pad = max(n_row, n_col) if n_orb_pad is None else int(n_orb_pad)
 
     buckets: dict[tuple[int, int], list[np.ndarray]] = {}
-    for a, l1 in enumerate(shell_ls):
-        r0, r1 = offsets[a], offsets[a + 1]
-        for b, l2 in enumerate(shell_ls):
-            c0, c1 = offsets[b], offsets[b + 1]
+    for a, l1 in enumerate(shell_ls_row):
+        r0, r1 = off_r[a], off_r[a + 1]
+        for b, l2 in enumerate(ls_col):
+            c0, c1 = off_c[b], off_c[b + 1]
             for L in range(abs(l1 - l2), l1 + l2 + 1):
                 if L > lmax:
                     raise ValueError(
@@ -59,34 +66,38 @@ def _build_orbital_cg_tensors(
                 cg_sub = np.asarray(
                     e3nn.clebsch_gordan(l1, l2, L), dtype=np.float64
                 )  # (2l1+1, 2l2+1, 2L+1)
-                full = np.zeros((2 * L + 1, n_orb, n_orb), dtype=np.float64)
+                full = np.zeros((2 * L + 1, n_pad, n_pad), dtype=np.float64)
                 full[:, r0:r1, c0:c1] = np.transpose(cg_sub, (2, 0, 1))
                 buckets.setdefault((sigma_idx, L), []).append(full)
 
     cg_dict = {key: np.stack(mats, axis=0) for key, mats in buckets.items()}
-    return n_orb, cg_dict
+    return n_pad, cg_dict
 
 
 def _build_soc_ls1_cg_tensors(
-    shell_ls: Sequence[int],
+    shell_ls_row: Sequence[int],
     lmax: int,
+    shell_ls_col: Sequence[int] | None = None,
+    n_orb_pad: int | None = None,
 ) -> dict[tuple[int, int], np.ndarray]:
-    """Build `(L_orb (x) 1e) -> L_tot` Clebsch-Gordan tensors for `l_s = 1e` SOC channels.
+    """Build `(L_orb (x) 1e) -> L_tot` Clebsch-Gordan tensors for `l_s = 1e` SOC channels."""
+    ls_col = shell_ls_row if shell_ls_col is None else shell_ls_col
+    off_r = [0]
+    for l in shell_ls_row:
+        off_r.append(off_r[-1] + (2 * l + 1))
+    n_row = off_r[-1]
 
-    Spin `l_s = 1e` has spatial parity `+1`, so total spatial parity remains `(-1)^(l_a + l_b)`,
-    meaning `sigma_tot = (-1)^(l_a + l_b) * (-1)^L_tot = (-1)^(l_a + l_b + L_tot)`.
-    Returns `soc_dict[(sigma_idx, L_tot)]` of shape `(M_soc, 2*L_tot + 1, 3, n_orb, n_orb)`.
-    """
-    offsets = [0]
-    for l in shell_ls:
-        offsets.append(offsets[-1] + (2 * l + 1))
-    n_orb = offsets[-1]
+    off_c = [0]
+    for l in ls_col:
+        off_c.append(off_c[-1] + (2 * l + 1))
+    n_col = off_c[-1]
+    n_pad = max(n_row, n_col) if n_orb_pad is None else int(n_orb_pad)
 
     buckets: dict[tuple[int, int], list[np.ndarray]] = {}
-    for a, l1 in enumerate(shell_ls):
-        r0, r1 = offsets[a], offsets[a + 1]
-        for b, l2 in enumerate(shell_ls):
-            c0, c1 = offsets[b], offsets[b + 1]
+    for a, l1 in enumerate(shell_ls_row):
+        r0, r1 = off_r[a], off_r[a + 1]
+        for b, l2 in enumerate(ls_col):
+            c0, c1 = off_c[b], off_c[b + 1]
             for l_orb in range(abs(l1 - l2), l1 + l2 + 1):
                 cg_orb = _cached_cg(l1, l2, l_orb)
                 for l_tot in range(abs(l_orb - 1), l_orb + 2):
@@ -95,9 +106,8 @@ def _build_soc_ls1_cg_tensors(
                             f"SOC coupling ({l1}x{l2}->L_orb={l_orb}) x 1e requires L_tot={l_tot} > lmax={lmax}."
                         )
                     cg_spin = _cached_cg(l_orb, 1, l_tot)
-                    # Contract M_orb -> shape (2*l_tot + 1, 3_spin, 2*l1+1, 2*l2+1)
                     coupled = np.einsum("ijm,mst->tsij", cg_orb, cg_spin)
-                    full = np.zeros((2 * l_tot + 1, 3, n_orb, n_orb), dtype=np.float64)
+                    full = np.zeros((2 * l_tot + 1, 3, n_pad, n_pad), dtype=np.float64)
                     full[:, :, r0:r1, c0:c1] = coupled
                     sigma = (-1) ** (l1 + l2 + l_tot)
                     sigma_idx = 0 if sigma == 1 else 1
@@ -130,6 +140,8 @@ class OrbitalTensorProjection(eqx.Module):
         c_model: int,
         num_pair_types: int = 1,
         *,
+        shell_ls_col: Sequence[int] | None = None,
+        n_orb_pad: int | None = None,
         is_vector_spin: bool = False,
         allow_scalar_bias: bool = True,
         dtype: jnp.dtype = jnp.float64,
@@ -140,10 +152,17 @@ class OrbitalTensorProjection(eqx.Module):
         self.norm = EquivariantMergeLayerNorm(lmax, c_model, dtype=dtype)
 
         if not is_vector_spin:
-            n_orb, cg_dict = _build_orbital_cg_tensors(shell_ls, lmax)
+            n_orb, cg_dict = _build_orbital_cg_tensors(
+                shell_ls, lmax, shell_ls_col=shell_ls_col, n_orb_pad=n_orb_pad
+            )
         else:
-            n_orb = sum(2 * l + 1 for l in shell_ls)
-            cg_dict = _build_soc_ls1_cg_tensors(shell_ls, lmax)
+            ls_c = shell_ls if shell_ls_col is None else shell_ls_col
+            n_r = sum(2 * l + 1 for l in shell_ls)
+            n_c = sum(2 * l + 1 for l in ls_c)
+            n_orb = max(n_r, n_c) if n_orb_pad is None else int(n_orb_pad)
+            cg_dict = _build_soc_ls1_cg_tensors(
+                shell_ls, lmax, shell_ls_col=shell_ls_col, n_orb_pad=n_orb
+            )
         self.n_orb = int(n_orb)
 
         sorted_keys = tuple(sorted(cg_dict.keys()))
@@ -212,6 +231,81 @@ class OrbitalTensorProjection(eqx.Module):
 Mapping_or_Array = Array | np.ndarray
 
 
+class HeterogeneousOrbitalProjection(eqx.Module):
+    """DeepH-E3/DeepH-2-consistent per-species-pair Wigner-Eckart projection for heterogeneous bases.
+
+    Each pair type `t` (e.g. Mo-Mo 19x19, Mo-S 19x13, S-Mo 13x19, S-S 13x13) owns its exact
+    Clebsch-Gordan synthesis tensor `CG(ls_i, ls_j)` with zero fake padded orbital couplings,
+    embedding outputs cleanly into the top-left `[:d_i, :d_j]` of `(B, D_max, D_max)`.
+    """
+
+    n_orb: int = eqx.field(static=True)
+    is_vector_spin: bool = eqx.field(static=True)
+    projections: tuple[OrbitalTensorProjection, ...]
+
+    def __init__(
+        self,
+        pair_shells: Sequence[tuple[Sequence[int], Sequence[int]]],
+        lmax: int,
+        c_model: int,
+        n_orb_pad: int,
+        *,
+        is_vector_spin: bool = False,
+        allow_scalar_bias: bool = True,
+        dtype: jnp.dtype = jnp.float64,
+        key: Array,
+    ) -> None:
+        self.n_orb = int(n_orb_pad)
+        self.is_vector_spin = bool(is_vector_spin)
+        keys = jax.random.split(key, max(len(pair_shells), 1))
+        self.projections = tuple(
+            OrbitalTensorProjection(
+                ls_r,
+                lmax,
+                c_model,
+                num_pair_types=1,
+                shell_ls_col=ls_c,
+                n_orb_pad=n_orb_pad,
+                is_vector_spin=is_vector_spin,
+                allow_scalar_bias=allow_scalar_bias,
+                dtype=dtype,
+                key=keys[t],
+            )
+            for t, (ls_r, ls_c) in enumerate(pair_shells)
+        )
+
+    @property
+    def cg_tensors(self) -> tuple[Array, ...]:
+        return tuple(t for proj in self.projections for t in proj.cg_tensors)
+
+    def with_initialized_scalar_bias(
+        self, mean_onsite_blocks: Mapping_or_Array
+    ) -> HeterogeneousOrbitalProjection:
+        new_projs = tuple(
+            proj.with_initialized_scalar_bias(mean_onsite_blocks[t : t + 1])
+            for t, proj in enumerate(self.projections)
+        )
+        return eqx.tree_at(lambda m: m.projections, self, new_projs)
+
+    def __call__(self, x: Array, pair_type_idx: Array) -> Array:
+        b_size = x.shape[0]
+        zeros_idx = jnp.zeros((b_size,), dtype=jnp.int32)
+        if not self.is_vector_spin:
+            out = jnp.zeros((b_size, self.n_orb, self.n_orb), dtype=x.dtype)
+            for t, proj in enumerate(self.projections):
+                mask = (pair_type_idx == t).astype(x.dtype)[:, None, None]
+                out = out + proj(x, zeros_idx) * mask
+            return out
+        out = jnp.zeros((b_size, 3, self.n_orb, self.n_orb), dtype=x.dtype)
+        for t, proj in enumerate(self.projections):
+            mask = (pair_type_idx == t).astype(x.dtype)[:, None, None, None]
+            out = out + proj(x, zeros_idx) * mask
+        return out
+
+
+OrbitalProjModule = OrbitalTensorProjection | HeterogeneousOrbitalProjection
+
+
 class WignerEckartHamiltonianHead(eqx.Module):
     """Wigner-Eckart output head reconstructing periodic on-site & off-site DFT Hamiltonians.
 
@@ -220,7 +314,8 @@ class WignerEckartHamiltonianHead(eqx.Module):
       2. Smooth `C^2` cutoff decay to `0` at `d_ij = cutoff`.
       3. Exact algebraic Hermiticity:
            `H_{ii}(0) = H_{ii}(0)^dagger` and `H_{ij}(R) = H_{ji}(-R)^dagger`.
-      4. Optional Spin-Orbit Coupling (`spinful_soc=True`) reconstructing complex
+      4. Supports both uniform and heterogeneous multi-species orbital bases (`species_shell_ls`).
+      5. Optional Spin-Orbit Coupling (`spinful_soc=True`) reconstructing complex
          `2*N_orb x 2*N_orb` blocks with exact time-reversal invariance `T H T^{-1} = H`
          (when `magnetic=False`) or full magnetic TR-odd components (`magnetic=True`).
     """
@@ -229,16 +324,16 @@ class WignerEckartHamiltonianHead(eqx.Module):
     magnetic: bool = eqx.field(static=True)
     num_species: int = eqx.field(static=True)
 
-    onsite_ls0_even: OrbitalTensorProjection
-    offsite_ls0_even: OrbitalTensorProjection
+    onsite_ls0_even: OrbitalProjModule
+    offsite_ls0_even: OrbitalProjModule
 
     # Reserved SOC / magnetic projections (instantiated only when spinful_soc=True)
-    onsite_ls1_even: OrbitalTensorProjection | None
-    offsite_ls1_even: OrbitalTensorProjection | None
-    onsite_ls0_odd: OrbitalTensorProjection | None
-    offsite_ls0_odd: OrbitalTensorProjection | None
-    onsite_ls1_odd: OrbitalTensorProjection | None
-    offsite_ls1_odd: OrbitalTensorProjection | None
+    onsite_ls1_even: OrbitalProjModule | None
+    offsite_ls1_even: OrbitalProjModule | None
+    onsite_ls0_odd: OrbitalProjModule | None
+    offsite_ls0_odd: OrbitalProjModule | None
+    onsite_ls1_odd: OrbitalProjModule | None
+    offsite_ls1_odd: OrbitalProjModule | None
 
     envelope: PolynomialEnvelope
 
@@ -250,6 +345,7 @@ class WignerEckartHamiltonianHead(eqx.Module):
         cutoff: float,
         *,
         num_species: int = 1,
+        species_shell_ls: Sequence[Sequence[int]] | None = None,
         spinful_soc: bool = False,
         magnetic: bool = False,
         dtype: jnp.dtype = jnp.float64,
@@ -260,90 +356,53 @@ class WignerEckartHamiltonianHead(eqx.Module):
         self.num_species = int(num_species)
         num_pairs = num_species * num_species
 
+        resolved_shells = (
+            tuple(tuple(s) for s in species_shell_ls)
+            if species_shell_ls is not None
+            else (tuple(shell_ls),) * num_species
+        )
+        is_hetero = len(set(resolved_shells)) > 1
+        d_max = max(sum(2 * l + 1 for l in s) for s in resolved_shells)
+        onsite_pairs = [(s, s) for s in resolved_shells]
+        offsite_pairs = [(si, sj) for si in resolved_shells for sj in resolved_shells]
+
+        def _make_proj(
+            is_onsite: bool, is_vec: bool, allow_bias: bool, subkey: Array
+        ) -> OrbitalProjModule:
+            if not is_hetero:
+                return OrbitalTensorProjection(
+                    resolved_shells[0],
+                    lmax,
+                    c_model,
+                    num_species if is_onsite else num_pairs,
+                    is_vector_spin=is_vec,
+                    allow_scalar_bias=allow_bias,
+                    dtype=dtype,
+                    key=subkey,
+                )
+            return HeterogeneousOrbitalProjection(
+                onsite_pairs if is_onsite else offsite_pairs,
+                lmax,
+                c_model,
+                n_orb_pad=d_max,
+                is_vector_spin=is_vec,
+                allow_scalar_bias=allow_bias,
+                dtype=dtype,
+                key=subkey,
+            )
+
         keys = jax.random.split(key, 8)
-        self.onsite_ls0_even = OrbitalTensorProjection(
-            shell_ls,
-            lmax,
-            c_model,
-            num_species,
-            is_vector_spin=False,
-            allow_scalar_bias=True,
-            dtype=dtype,
-            key=keys[0],
-        )
-        self.offsite_ls0_even = OrbitalTensorProjection(
-            shell_ls,
-            lmax,
-            c_model,
-            num_pairs,
-            is_vector_spin=False,
-            allow_scalar_bias=False,
-            dtype=dtype,
-            key=keys[1],
-        )
+        self.onsite_ls0_even = _make_proj(True, False, True, keys[0])
+        self.offsite_ls0_even = _make_proj(False, False, False, keys[1])
 
         if spinful_soc:
-            self.onsite_ls1_even = OrbitalTensorProjection(
-                shell_ls,
-                lmax,
-                c_model,
-                num_species,
-                is_vector_spin=True,
-                allow_scalar_bias=False,
-                dtype=dtype,
-                key=keys[2],
-            )
-            self.offsite_ls1_even = OrbitalTensorProjection(
-                shell_ls,
-                lmax,
-                c_model,
-                num_pairs,
-                is_vector_spin=True,
-                allow_scalar_bias=False,
-                dtype=dtype,
-                key=keys[3],
-            )
+            self.onsite_ls1_even = _make_proj(True, True, False, keys[2])
+            self.offsite_ls1_even = _make_proj(False, True, False, keys[3])
             if magnetic:
-                self.onsite_ls0_odd = OrbitalTensorProjection(
-                    shell_ls,
-                    lmax,
-                    c_model,
-                    num_species,
-                    is_vector_spin=False,
-                    allow_scalar_bias=False,
-                    dtype=dtype,
-                    key=keys[4],
-                )
-                self.offsite_ls0_odd = OrbitalTensorProjection(
-                    shell_ls,
-                    lmax,
-                    c_model,
-                    num_pairs,
-                    is_vector_spin=False,
-                    allow_scalar_bias=False,
-                    dtype=dtype,
-                    key=keys[5],
-                )
-                self.onsite_ls1_odd = OrbitalTensorProjection(
-                    shell_ls,
-                    lmax,
-                    c_model,
-                    num_species,
-                    is_vector_spin=True,
-                    allow_scalar_bias=False,
-                    dtype=dtype,
-                    key=keys[6],
-                )
-                self.offsite_ls1_odd = OrbitalTensorProjection(
-                    shell_ls,
-                    lmax,
-                    c_model,
-                    num_pairs,
-                    is_vector_spin=True,
-                    allow_scalar_bias=False,
-                    dtype=dtype,
-                    key=keys[7],
-                )
+                self.onsite_ls0_odd = _make_proj(True, False, False, keys[4])
+                self.offsite_ls0_odd = _make_proj(False, False, False, keys[5])
+                self.onsite_ls1_odd = _make_proj(True, True, False, keys[6])
+                self.offsite_ls1_odd = _make_proj(False, True, False, keys[7])
             else:
                 self.onsite_ls0_odd = None
                 self.offsite_ls0_odd = None

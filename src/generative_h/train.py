@@ -153,22 +153,36 @@ def hamiltonian_loss(
     n_mask = graph.node_mask[:, None, None].astype(jnp.real(pred_on).dtype)
     e_mask = graph.edge_mask[:, None, None].astype(jnp.real(pred_off).dtype)
 
-    diff_on = jnp.abs(pred_on - target_onsite) * n_mask
-    diff_off = jnp.abs(pred_off - target_offsite) * e_mask
+    if model.config.is_heterogeneous_basis:
+        d_max = model.config.max_orbital_dim
+        sp_dims = jnp.asarray(model.config.species_orbital_dims, dtype=jnp.int32)
+        node_d = sp_dims[graph.species_idx]
+        idx_orb = jnp.arange(d_max, dtype=jnp.int32)
+        on_orb = (idx_orb[None, :, None] < node_d[:, None, None]) & (
+            idx_orb[None, None, :] < node_d[:, None, None]
+        )
+        src_d = node_d[graph.edge_src]
+        dst_d = node_d[graph.edge_dst]
+        off_orb = (idx_orb[None, :, None] < src_d[:, None, None]) & (
+            idx_orb[None, None, :] < dst_d[:, None, None]
+        )
+        n_mask_full = n_mask * on_orb.astype(n_mask.dtype)
+        e_mask_full = e_mask * off_orb.astype(e_mask.dtype)
+    else:
+        n_mask_full = jnp.broadcast_to(n_mask, pred_on.shape)
+        e_mask_full = jnp.broadcast_to(e_mask, pred_off.shape)
 
-    d_orb_sq = float(pred_on.shape[-1] * pred_on.shape[-2])
+    diff_on = jnp.abs(pred_on - target_onsite) * n_mask_full
+    diff_off = jnp.abs(pred_off - target_offsite) * e_mask_full
+
     r_dt = n_mask.dtype
-    n_valid_entries = jnp.maximum(
-        jnp.sum(n_mask) * jnp.asarray(d_orb_sq, dtype=r_dt), jnp.ones((), dtype=r_dt)
-    )
-    e_valid_entries = jnp.maximum(
-        jnp.sum(e_mask) * jnp.asarray(d_orb_sq, dtype=r_dt), jnp.ones((), dtype=r_dt)
-    )
+    n_valid_entries = jnp.maximum(jnp.sum(n_mask_full), jnp.ones((), dtype=r_dt))
+    e_valid_entries = jnp.maximum(jnp.sum(e_mask_full), jnp.ones((), dtype=r_dt))
     tot_entries = n_valid_entries + e_valid_entries
 
     # Smooth Huber + L1 drives fast initial descent AND sharp sub-meV fine convergence
-    huber_on = optax.huber_loss(diff_on, delta=huber_delta) * n_mask
-    huber_off = optax.huber_loss(diff_off, delta=huber_delta) * e_mask
+    huber_on = optax.huber_loss(diff_on, delta=huber_delta) * n_mask_full
+    huber_off = optax.huber_loss(diff_off, delta=huber_delta) * e_mask_full
 
     delta_arr = jnp.asarray(huber_delta, dtype=r_dt)
     w_mae = jnp.asarray(mae_weight, dtype=r_dt)
@@ -254,10 +268,28 @@ def evaluate_samples(
         )
         err_on = np.abs(pred_on - s.h_onsite)
         err_off = np.abs(pred_off - s.h_offsite)
-        abs_on_list.append(err_on.reshape(-1))
-        abs_off_list.append(err_off.reshape(-1))
-        sq_all_list.append((err_on**2).reshape(-1))
-        sq_all_list.append((err_off**2).reshape(-1))
+        if model.config.is_heterogeneous_basis:
+            spin_fac = 2 if s.spinful else 1
+            site_d = [
+                spin_fac * sum(2 * l + 1 for l in s.element_orbitals[int(z)])
+                for z in s.structure.atomic_numbers
+            ]
+            for ia, di in enumerate(site_d):
+                sub_on = err_on[ia, :di, :di].reshape(-1)
+                abs_on_list.append(sub_on)
+                sq_all_list.append(sub_on**2)
+            src_np = np.asarray(s.graph.edge_src)
+            dst_np = np.asarray(s.graph.edge_dst)
+            for e_i in range(len(src_np)):
+                di, dj = site_d[int(src_np[e_i])], site_d[int(dst_np[e_i])]
+                sub_off = err_off[e_i, :di, :dj].reshape(-1)
+                abs_off_list.append(sub_off)
+                sq_all_list.append(sub_off**2)
+        else:
+            abs_on_list.append(err_on.reshape(-1))
+            abs_off_list.append(err_off.reshape(-1))
+            sq_all_list.append((err_on**2).reshape(-1))
+            sq_all_list.append((err_off**2).reshape(-1))
 
     all_on = np.concatenate(abs_on_list)
     all_off = np.concatenate(abs_off_list)
@@ -290,12 +322,17 @@ def evaluate_species_pairs(
             model, s, jit_eval_fn=jit_eval_fn, buckets=buckets
         )
         zs = s.structure.atomic_numbers
+        spin_fac = 2 if s.spinful else 1
+        dim_by_z = {
+            int(z): spin_fac * sum(2 * l + 1 for l in ls) for z, ls in s.element_orbitals.items()
+        }
         err_on = np.abs(pred_on - s.h_onsite)
         err_off = np.abs(pred_off - s.h_offsite)
 
         for ia, zi in enumerate(zs):
+            di = dim_by_z[int(zi)]
             key = f"{int(zi)}-{int(zi)}"
-            flat = err_on[ia].reshape(-1)
+            flat = err_on[ia, :di, :di].reshape(-1)
             pair_errs.setdefault(key, []).append(flat)
             pair_on_errs.setdefault(key, []).append(flat)
 
@@ -304,12 +341,14 @@ def evaluate_species_pairs(
         z_src = zs[src]
         z_dst = zs[dst]
         for zi in np.unique(zs):
+            di = dim_by_z[int(zi)]
             for zj in np.unique(zs):
+                dj = dim_by_z[int(zj)]
                 sel = (z_src == zi) & (z_dst == zj)
                 if not np.any(sel):
                     continue
                 key = f"{int(zi)}-{int(zj)}"
-                flat = err_off[sel].reshape(-1)
+                flat = err_off[sel, :di, :dj].reshape(-1)
                 pair_errs.setdefault(key, []).append(flat)
                 pair_off_errs.setdefault(key, []).append(flat)
 

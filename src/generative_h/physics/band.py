@@ -94,11 +94,14 @@ def assemble_bloch_matrices(
     h_offsite: np.ndarray,
     s_onsite: np.ndarray,
     s_offsite: np.ndarray,
+    *,
+    site_norbs: Sequence[int] | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """Assemble Bloch k-space matrices `(H(k), S(k))` for `k_frac` of shape `(N_k, 3)`.
 
     Uses the standard crystal Bloch convention:
         `H_{ia, jb}(k) = delta_{ij} H_{ii}(0) + sum_R exp(+i 2*pi k_frac . R) H_{ij}(R)`.
+    Supports both uniform orbital counts and heterogeneous per-atom orbital counts (`site_norbs`).
     """
     n_real = int(np.sum(np.asarray(graph.node_mask)))
     e_mask = np.asarray(graph.edge_mask)
@@ -112,7 +115,9 @@ def assemble_bloch_matrices(
     s_off = np.asarray(s_offsite)[e_mask]
 
     d_orb = h_on.shape[-1]
-    n_tot = n_real * d_orb
+    dims = [d_orb] * n_real if site_norbs is None else [int(x) for x in site_norbs[:n_real]]
+    offsets = np.insert(np.cumsum(dims), 0, 0)
+    n_tot = int(offsets[-1])
     n_k = k_frac.shape[0]
 
     hk_all = np.zeros((n_k, n_tot, n_tot), dtype=np.complex128)
@@ -120,22 +125,25 @@ def assemble_bloch_matrices(
 
     # Place R = 0 on-site blocks along the block diagonal
     for ia in range(n_real):
-        r0, r1 = ia * d_orb, (ia + 1) * d_orb
-        hk_all[:, r0:r1, r0:r1] = h_on[ia][None, :, :]
-        sk_all[:, r0:r1, r0:r1] = s_on[ia][None, :, :]
+        di = dims[ia]
+        r0, r1 = int(offsets[ia]), int(offsets[ia + 1])
+        hk_all[:, r0:r1, r0:r1] = h_on[ia, :di, :di][None, :, :]
+        sk_all[:, r0:r1, r0:r1] = s_on[ia, :di, :di][None, :, :]
 
     # Vectorized Bloch phase accumulation over all (i, j) pairs
     phases = np.exp(2.0j * np.pi * (k_frac @ shifts.T))  # (N_k, E_real)
     for ia in range(n_real):
-        r0, r1 = ia * d_orb, (ia + 1) * d_orb
+        di = dims[ia]
+        r0, r1 = int(offsets[ia]), int(offsets[ia + 1])
         for ja in range(n_real):
-            c0, c1 = ja * d_orb, (ja + 1) * d_orb
+            dj = dims[ja]
+            c0, c1 = int(offsets[ja]), int(offsets[ja + 1])
             pair_sel = (src == ia) & (dst == ja)
             if not np.any(pair_sel):
                 continue
             ph_sub = phases[:, pair_sel]  # (N_k, E_ij)
-            hk_all[:, r0:r1, c0:c1] += np.einsum("ke,eab->kab", ph_sub, h_off[pair_sel])
-            sk_all[:, r0:r1, c0:c1] += np.einsum("ke,eab->kab", ph_sub, s_off[pair_sel])
+            hk_all[:, r0:r1, c0:c1] += np.einsum("ke,eab->kab", ph_sub, h_off[pair_sel, :di, :dj])
+            sk_all[:, r0:r1, c0:c1] += np.einsum("ke,eab->kab", ph_sub, s_off[pair_sel, :di, :dj])
 
     # Enforce numerical Hermiticity at machine precision (1e-16) before eigh
     hk_all = 0.5 * (hk_all + np.conj(np.swapaxes(hk_all, -1, -2)))

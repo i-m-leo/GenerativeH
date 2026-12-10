@@ -268,9 +268,7 @@ def load_abacus_directory(
     site_norbs = [
         spin_fac * sum(2 * l + 1 for l in elem_orbitals[int(z)]) for z in structure.atomic_numbers
     ]
-    if len(set(site_norbs)) != 1:
-        raise ValueError("Uniform orbital count per atom required for dense tensor batching.")
-    d_orb = site_norbs[0]
+    d_orb = max(site_norbs)
     offsets = np.insert(np.cumsum(site_norbs), 0, 0)
 
     dtype = np.complex128 if spinful else np.float64
@@ -280,13 +278,14 @@ def load_abacus_directory(
     zero_r = (0, 0, 0)
     for ia in range(n_atoms):
         ls_i = elem_orbitals[int(structure.atomic_numbers[ia])]
+        di = site_norbs[ia]
         r0, r1 = offsets[ia], offsets[ia + 1]
         if zero_r in sr_dict:
             s_blk = sr_dict[zero_r][r0:r1, r0:r1].toarray()
-            s_onsite[ia] = abacus_to_standard_block(s_blk, ls_i, ls_i, spinful=spinful)
+            s_onsite[ia, :di, :di] = abacus_to_standard_block(s_blk, ls_i, ls_i, spinful=spinful)
         if zero_r in hr_dict:
             h_blk = hr_dict[zero_r][r0:r1, r0:r1].toarray() * RY_TO_EV
-            h_onsite[ia] = abacus_to_standard_block(h_blk, ls_i, ls_i, spinful=spinful)
+            h_onsite[ia, :di, :di] = abacus_to_standard_block(h_blk, ls_i, ls_i, spinful=spinful)
 
     n_edges = int(graph.edge_src.shape[0])
     h_offsite = np.zeros((n_edges, d_orb, d_orb), dtype=dtype)
@@ -301,17 +300,18 @@ def load_abacus_directory(
         ia, ja = int(src_np[e]), int(dst_np[e])
         ls_i = elem_orbitals[int(structure.atomic_numbers[ia])]
         ls_j = elem_orbitals[int(structure.atomic_numbers[ja])]
+        di, dj = site_norbs[ia], site_norbs[ja]
         r0, r1 = offsets[ia], offsets[ia + 1]
         c0, c1 = offsets[ja], offsets[ja + 1]
 
         if r_key in sr_dict:
             s_blk = sr_dict[r_key][r0:r1, c0:c1].toarray()
             if np.any(s_blk):
-                s_offsite[e] = abacus_to_standard_block(s_blk, ls_i, ls_j, spinful=spinful)
+                s_offsite[e, :di, :dj] = abacus_to_standard_block(s_blk, ls_i, ls_j, spinful=spinful)
         if r_key in hr_dict:
             h_blk = hr_dict[r_key][r0:r1, c0:c1].toarray() * RY_TO_EV
             if np.any(h_blk):
-                h_offsite[e] = abacus_to_standard_block(h_blk, ls_i, ls_j, spinful=spinful)
+                h_offsite[e, :di, :dj] = abacus_to_standard_block(h_blk, ls_i, ls_j, spinful=spinful)
 
     return AbacusSample(
         name=job_path.name,
@@ -416,12 +416,16 @@ def load_deeph_hdf5(
     with h5py.File(dpath / "hamiltonian.h5", "r") as hf:
         h_pairs = hf["atom_pairs"][:]
         h_bounds = hf["chunk_boundaries"][:]
+        h_shapes = hf["chunk_shapes"][:]
         h_entries = hf["entries"][:]
 
     graph = build_periodic_graph(
         structure=structure, cutoff=cutoff, species_table=resolved_species, dtype=dtype
     )
-    d_orb = int(s_shapes[0, 0])
+    spin_fac = 2 if spinful else 1
+    d_orb = max(
+        spin_fac * sum(2 * l + 1 for l in ls) for ls in elem_orbitals.values()
+    )
     dtype = np.complex128 if spinful else np.float64
 
     n_atoms = structure.num_atoms
@@ -449,19 +453,21 @@ def load_deeph_hdf5(
     h_pairs_list = h_pairs.tolist()
     for k, row in enumerate(s_pairs_list):
         key = (row[0], row[1], row[2], row[3], row[4])
-        blk = s_entries[s_bounds[k] : s_bounds[k + 1]].reshape(d_orb, d_orb)
+        nr, nc = int(s_shapes[k, 0]), int(s_shapes[k, 1])
+        blk = s_entries[s_bounds[k] : s_bounds[k + 1]].reshape(nr, nc)
         if key[:3] == (0, 0, 0) and key[3] == key[4]:
-            s_onsite[key[3]] = blk
+            s_onsite[key[3], :nr, :nc] = blk
         elif key in edge_lookup:
-            s_offsite[edge_lookup[key]] = blk
+            s_offsite[edge_lookup[key], :nr, :nc] = blk
 
     for k, row in enumerate(h_pairs_list):
         key = (row[0], row[1], row[2], row[3], row[4])
-        blk = h_entries[h_bounds[k] : h_bounds[k + 1]].reshape(d_orb, d_orb)
+        nr, nc = int(h_shapes[k, 0]), int(h_shapes[k, 1])
+        blk = h_entries[h_bounds[k] : h_bounds[k + 1]].reshape(nr, nc)
         if key[:3] == (0, 0, 0) and key[3] == key[4]:
-            h_onsite[key[3]] = blk
+            h_onsite[key[3], :nr, :nc] = blk
         elif key in edge_lookup:
-            h_offsite[edge_lookup[key]] = blk
+            h_offsite[edge_lookup[key], :nr, :nc] = blk
 
     return AbacusSample(
         name=dpath.name,

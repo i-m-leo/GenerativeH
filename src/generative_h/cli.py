@@ -175,20 +175,24 @@ def main(argv: list[str] | None = None) -> dict:
         flush=True,
     )
 
-    # Infer species & orbital shells directly from the dataset
+    # Infer species & orbital shells directly from the dataset (supports heterogeneous bases)
     first = train_samples[0]
     species_table = (
         global_species
         if global_species is not None
         else tuple(sorted(first.element_orbitals.keys()))
     )
-    shell_ls = first.element_orbitals[species_table[0]]
-    min_lmax = 2 * max(shell_ls) + (1 if first.spinful else 0)
+    species_shell_ls = tuple(first.element_orbitals[z] for z in species_table)
+    shell_ls = species_shell_ls[0]
+    is_hetero = len(set(species_shell_ls)) > 1
+    max_l_orb = max(l for shells in species_shell_ls for l in shells)
+    min_lmax = 2 * max_l_orb + (1 if first.spinful else 0)
     lmax = min_lmax if args.lmax is None else int(args.lmax)
 
     model_cfg = GenerativeHConfig(
         shell_ls=shell_ls,
         species_table=species_table,
+        species_shell_ls=species_shell_ls if is_hetero else None,
         lmax=lmax,
         c_model=args.c_model,
         num_layers=args.num_layers,
@@ -295,6 +299,7 @@ def main(argv: list[str] | None = None) -> dict:
         "dtype": args.dtype,
         "species_table": list(species_table),
         "shell_ls": list(shell_ls),
+        "species_shell_ls": [list(s) for s in species_shell_ls],
         "activation_mode": args.activation_mode,
         "c_model": args.c_model,
         "num_layers": args.num_layers,
