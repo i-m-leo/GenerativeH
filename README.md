@@ -27,8 +27,6 @@
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/i-m-leo/GenerativeH/blob/main/notebooks/GenerativeH_Colab_GPU_Train.ipynb)
 
 
-**GenerativeH**（*Generative Construction of First-Principles Hamiltonians*）是一个面向**三维周期性晶体体系**的现代化开源机器学习密度泛函理论（DFT）哈密顿量框架。项目的核心创新在于将 [**EquiformerV3**](https://github.com/atomicarchitects/equiformer_v3)（`arXiv:2604.09130`）与 [**Local $O(2)$ 宇称完备局部标架架构**](https://arxiv.org/abs/2608.16592)（*Through the Looking-Glass: Efficient Parity-Complete Learning via Local O(2) Frames*, `arXiv:2608.16592`）深度融合：在保留 EquiformerV3 跨阶次合并归一化（Merged LayerNorm）、平滑多项式截断注意力及球面网格激活（`SwiGLU-S²` / `strict`）的同时，将局部坐标 $SO(2)$ 算子升级为具备镜面反射完备性的 $O(2)$ 算子（通过镜面约化特征标 $\sigma = p(-1)^l$ 统一处理自然宇称与赝张量通道，以低阶复杂度实现严格全局 $O(3)$ 旋转与空间反演等变性），并结合节点-边双流局部坐标更新与 Wigner-Eckart 轨道张量重构（借鉴自 DeepH 系列工作：[DeepH-2](https://arxiv.org/abs/2401.17015) `arXiv:2401.17015`、[DeepH-E3](https://arxiv.org/abs/2210.13955) `arXiv:2210.13955`）实现高效、高精度的周期性哈密顿量预测。
-
 ## 模型架构
 
 ![GenerativeH Architecture](fig/generative_h_architecture.png)
