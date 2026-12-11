@@ -1,5 +1,5 @@
 """Periodic crystal structure, neighbor multi-graph construction, conjugate-pair indexing,
-and static bucket padding for single-compile JAX/XLA execution.
+atomic magnetic moment representation, and static bucket padding for JAX/XLA execution.
 """
 
 from __future__ import annotations
@@ -15,16 +15,7 @@ from jax import Array
 
 @dataclass(frozen=True)
 class OrbitalBasisSpec:
-    """Atomic orbital shell specification for an element or uniform basis set.
-
-    Parameters
-    ----------
-    element_orbitals:
-        Mapping from atomic number `Z` (e.g. `6` for Carbon) to sequence of shell
-        angular momenta `l` (e.g. `(0, 0, 1, 1, 2)` for `2s2p1d`, 13 orbitals/atom).
-    spinful:
-        Whether Hamiltonian blocks carry explicit spin-1/2 SOC degrees of freedom.
-    """
+    """Atomic orbital shell specification for an element or uniform basis set."""
 
     element_orbitals: Mapping[int, tuple[int, ...]]
     spinful: bool = False
@@ -45,18 +36,20 @@ class OrbitalBasisSpec:
 
     @property
     def max_coupled_l(self) -> int:
-        """Maximum coupled angular momentum L_max = 2 * l_orb_max (+ 1 if spinful SOC)."""
         return 2 * self.max_orbital_l + (1 if self.spinful else 0)
 
 
 @dataclass(frozen=True)
 class CrystalStructure:
-    """3D periodic crystal unit cell in Cartesian physical coordinates (Angstrom)."""
+    """3D periodic crystal unit cell in Cartesian physical coordinates (Angstrom)
+    with optional atomic magnetic moments `(N, 3)` in Bohr magnetons (`mu_B`).
+    """
 
     lattice: np.ndarray  # (3, 3) row-wise lattice vectors [a1; a2; a3] in Angstrom
     atomic_numbers: np.ndarray  # (N,) int32 atomic numbers Z_i
     cart_coords: np.ndarray  # (N, 3) Cartesian positions in Angstrom
     fermi_energy_ev: float = 0.0
+    magnetic_moments: np.ndarray | None = None  # Optional (N, 3) axial magnetic moments in mu_B
 
     @property
     def num_atoms(self) -> int:
@@ -69,20 +62,11 @@ class CrystalStructure:
 
 
 class PeriodicCrystalGraph(eqx.Module):
-    """JAX PyTree representing a periodic crystal multi-graph for GenerativeH.
-
-    Every directed off-site bond `e` represents an atom pair `(src=i, dst=j)` across
-    integer lattice translation `R = cell_shifts[e]` with relative displacement:
-        `edge_vec[e] = cart_coords[j] + cell_shifts[e] @ lattice - cart_coords[i]`
-    matching the Hamiltonian block convention `H_{ij}(R) = <phi_{i, 0} | H | phi_{j, R}>`.
-
-    Each edge `e = (i, j, R)` has an exact conjugate index `conj_edge_index[e] = e_bar`
-    corresponding to `(j, i, -R)` so exact Hermiticity `H_{ij}(R) = H_{ji}(-R)^dagger`
-    is guaranteed algebraically.
-    """
+    """JAX PyTree representing a periodic crystal multi-graph for GenerativeH."""
 
     atomic_numbers: Array  # (N,) int32
     species_idx: Array  # (N,) int32 mapped into 0..num_species-1
+    magnetic_moments: Array  # (N, 3) float axial magnetic moments in mu_B (zeros if non-magnetic)
     edge_src: Array  # (E,) int32 row atom index i
     edge_dst: Array  # (E,) int32 col atom index j
     cell_shifts: Array  # (E, 3) int32 lattice translation (R1, R2, R3)
@@ -95,7 +79,6 @@ class PeriodicCrystalGraph(eqx.Module):
 
 def enumerate_lattice_translations(lattice: np.ndarray, cutoff: float) -> np.ndarray:
     """Compute integer lattice shifts `(R1, R2, R3)` capable of intersecting a sphere of `cutoff`."""
-    # Perpendicular heights of the parallelopiped faces = 1 / ||b_i / (2 pi)||
     inv_lat_cols = np.linalg.norm(np.linalg.inv(lattice), axis=0)
     max_n = np.ceil(cutoff * inv_lat_cols).astype(int) + 1
     r1 = np.arange(-max_n[0], max_n[0] + 1)
@@ -112,26 +95,24 @@ def build_periodic_graph(
     explicit_pairs: np.ndarray | None = None,
     dtype: jnp.dtype = jnp.float64,
 ) -> PeriodicCrystalGraph:
-    """Construct a periodic crystal multi-graph with exact conjugate-pair indexing.
-
-    Parameters
-    ----------
-    structure:
-        Periodic crystal structure (`lattice`, `atomic_numbers`, `cart_coords`).
-    cutoff:
-        Spatial cutoff radius in Angstrom (`d_ij <= cutoff`).
-    species_table:
-        Ordered list of supported atomic numbers `Z`, mapping `Z -> 0..len-1`.
-    explicit_pairs:
-        Optional `(M, 5)` integer array `[R1, R2, R3, i_atom, j_atom]` (e.g. from ABACUS CSR
-        sparsity pattern). Off-site pairs `(i != j or R != 0)` within `cutoff` (plus any missing
-        conjugate partners) are included in deterministic lexicographic order.
-    dtype:
-        Floating-point precision (`jnp.float64` or `jnp.float32`).
-    """
+    """Construct a periodic crystal multi-graph with exact conjugate-pair indexing."""
     n_atoms = structure.num_atoms
     z_to_idx = {int(z): idx for idx, z in enumerate(species_table)}
     species_idx = np.array([z_to_idx[int(z)] for z in structure.atomic_numbers], dtype=np.int32)
+
+    if structure.magnetic_moments is None:
+        mag_np = np.zeros((n_atoms, 3), dtype=np.float64)
+    else:
+        mag_raw = np.asarray(structure.magnetic_moments, dtype=np.float64)
+        if mag_raw.ndim == 1 and mag_raw.shape[0] == n_atoms:
+            # Collinear scalar magnetic moments along z
+            mag_np = np.stack([np.zeros_like(mag_raw), np.zeros_like(mag_raw), mag_raw], axis=-1)
+        elif mag_raw.shape == (n_atoms, 3):
+            mag_np = mag_raw
+        else:
+            raise ValueError(
+                f"Expected magnetic_moments shape ({n_atoms}, 3) or ({n_atoms},), got {mag_raw.shape}"
+            )
 
     if explicit_pairs is not None:
         pair_set: set[tuple[int, int, int, int, int]] = set()
@@ -163,14 +144,13 @@ def build_periodic_graph(
             dst = np.zeros((0,), dtype=np.int32)
     else:
         grid_r = enumerate_lattice_translations(structure.lattice, cutoff)
-        shift_cart = grid_r @ structure.lattice  # (G, 3)
-        # Compute all (G, N, N, 3) displacements: r_j + R - r_i
+        shift_cart = grid_r @ structure.lattice
         diff = (
             structure.cart_coords[None, None, :, :]
             + shift_cart[:, None, None, :]
             - structure.cart_coords[None, :, None, :]
         )
-        dist = np.linalg.norm(diff, axis=-1)  # (G, N, N)
+        dist = np.linalg.norm(diff, axis=-1)
         is_zero_r = np.all(grid_r == 0, axis=-1)[:, None, None]
         is_diag = np.eye(n_atoms, dtype=bool)[None, :, :]
         valid = (dist <= cutoff) & ~(is_zero_r & is_diag)
@@ -189,7 +169,6 @@ def build_periodic_graph(
     edge_vec = structure.cart_coords[dst] + shifts @ structure.lattice - structure.cart_coords[src]
     edge_dist = np.linalg.norm(edge_vec, axis=-1)
 
-    # Build exact conjugate index mapping (R1, R2, R3, i, j) <-> (-R1, -R2, -R3, j, i)
     key_to_idx = {
         (int(shifts[e, 0]), int(shifts[e, 1]), int(shifts[e, 2]), int(src[e]), int(dst[e])): e
         for e in range(len(src))
@@ -213,6 +192,7 @@ def build_periodic_graph(
     return PeriodicCrystalGraph(
         atomic_numbers=jnp.asarray(structure.atomic_numbers, dtype=jnp.int32),
         species_idx=jnp.asarray(species_idx, dtype=jnp.int32),
+        magnetic_moments=jnp.asarray(mag_np, dtype=dtype),
         edge_src=jnp.asarray(src, dtype=jnp.int32),
         edge_dst=jnp.asarray(dst, dtype=jnp.int32),
         cell_shifts=jnp.asarray(shifts, dtype=jnp.int32),
@@ -231,15 +211,9 @@ def pad_periodic_graph(
     cutoff: float,
     dtype: jnp.dtype | None = None,
 ) -> PeriodicCrystalGraph:
-    """Pad a `PeriodicCrystalGraph` to static `(max_nodes, max_edges)` shapes for `jax.jit`.
-
-    Dummy nodes are isolated and dummy edges are placed beyond `cutoff` (`cutoff + 1.0`)
-    along `[0, 0, cutoff + 1.0]` with `edge_mask = False` and self-conjugate indexing,
-    guaranteeing zero message leakage into real nodes or real edges.
-    """
+    """Pad a `PeriodicCrystalGraph` to static `(max_nodes, max_edges)` shapes for `jax.jit`."""
     n_real = int(graph.atomic_numbers.shape[0])
     e_real = int(graph.edge_src.shape[0])
-    # Ensure at least 1 dummy node slot so dummy edges never scatter into real nodes!
     if max_nodes < n_real + 1 and max_edges > e_real:
         raise ValueError(
             f"When padding edges ({e_real} -> {max_edges}), max_nodes ({max_nodes}) "
@@ -259,6 +233,9 @@ def pad_periodic_graph(
         graph.atomic_numbers, (0, dn), constant_values=int(graph.atomic_numbers[0])
     )
     species_idx = jnp.pad(graph.species_idx, (0, dn), constant_values=0)
+    magnetic_moments = jnp.pad(
+        graph.magnetic_moments.astype(target_dtype), ((0, dn), (0, 0)), constant_values=0.0
+    )
     node_mask = jnp.pad(graph.node_mask, (0, dn), constant_values=False)
 
     edge_src = jnp.pad(graph.edge_src, (0, de), constant_values=dummy_node)
@@ -281,6 +258,7 @@ def pad_periodic_graph(
     return PeriodicCrystalGraph(
         atomic_numbers=atomic_numbers,
         species_idx=species_idx,
+        magnetic_moments=magnetic_moments,
         edge_src=edge_src,
         edge_dst=edge_dst,
         cell_shifts=cell_shifts,
