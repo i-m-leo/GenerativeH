@@ -40,6 +40,17 @@
 | `src/generative_h/magnetic.py` & `heads.py` | 切比雪夫磁矩径向基、正则实心球谐 $\mathcal{R}^{(\ell)}(\mathbf{m}_i)$、缓存单次 GEMM CG 合成、有/无 SOC 四象限磁性头 | **mTACE** (Xu & Xie, [arXiv:2608.16592](https://arxiv.org/abs/2608.16592)); **xDeepH** ([arXiv:2211.10604](https://arxiv.org/abs/2211.10604)); **DeepH-E3** ([arXiv:2210.13955](https://arxiv.org/abs/2210.13955)) |
 | `src/generative_h/physics/band.py` | 周期 Bloch 傅里叶组装与 Cholesky 白化 JAX 可微广义本征求解器 | **ABACUS** (Chen et al., *J. Phys.: Condens. Matter* 2010; Li et al., *Comput. Mater. Sci.* 2016) |
 
+## 核心概念与架构示意图索引（`figures/`）
+
+教程配套绘制了与主架构图视觉风格统一的 6 张高清机制原理图，内嵌于各章核心推导处：
+
+- `figures/ch01_nao_and_periodic_multigraph.png`：数值原子轨道（NAO）紧致截断稀疏性与周期性晶体多重图折叠
+- `figures/ch01_gnn_message_passing.png`：图神经网络（GNN）消息传递四步曲（Gather $\to$ Message $\to$ `segment_sum` $\to$ 残差更新）
+- `figures/ch02_equivariance_and_o3_parity.png`：等变性交换图与满群 $O(3)$ 四类物理张量（`0e / 1o / 1e / 0o`）镜面宇称对照
+- `figures/ch03_local_o2_frame_and_irreptuple.png`：键对齐局部 $O(2)$ 标架 $J$-基降维与真零填充 `IrrepTuple` 阶梯内存布局
+- `figures/ch04_transformer_attention_and_gat.png`：经典 Pre-LN Transformer QKV 缩放点积自注意力、静态 `GAT` vs 动态 `GATv2` 与 `GenerativeH` 局部 $O(2)$ 双分支等变图注意力
+- `figures/ch05_wigner_eckart_and_spin.png`：缓存单次 GEMM Wigner-Eckart 轨道块重构、Bloch 能带求解与有/无 SOC 四象限磁性对称群
+
 ## 本地或 Colab 运行方式
 
 ```bash
