@@ -19,14 +19,18 @@
 
 ## 动手学教程（Dive into GenerativeH）
 
-如果你想从零系统了解等变神经网络与第一性原理哈密顿量预测，推荐阅读仓库 [`notebooks/tutorials/`](notebooks/tutorials/README.md) 下的 **6 章预执行交互式学习教程**（只需基础神经网络与矩阵乘法知识，无需预先掌握群论或量子化学编程）：
+如果你想从零系统了解等变神经网络与第一性原理哈密顿量预测，推荐阅读仓库 [`notebooks/tutorials/`](notebooks/tutorials/README.md) 下的 **6 章主线预执行交互式教程 + 3 篇进阶深潜 DLC**（只需基础神经网络与矩阵乘法知识，配有极简图解与实测代码）：
 
 - **第 1 章**：数值原子轨道基（NAO，`2s2p1d`）与 Kohn-Sham 哈密顿量、图神经网络消息传递与周期晶体多重图
 - **第 2 章**：群论直觉、$SO(3)$ 与 $O(3)$ 镜面反演、球谐函数与 **3D Tetris 手性对映体实测**
 - **第 3 章**：局部 $O(2)$ 标架降维、$J$-基吸收单次实矩阵乘法、零填充 `IrrepTuple`、等变 LayerNorm 与非线性激活
-- **第 4 章**：经典 Transformer / QKV 自注意力、从 `GAT` 到 `GATv2` / 局部 $O(2)$ 动态图注意力、双流 `ELCTBlock` 与 Wigner-Eckart 输出头
+- **第 4 章**：经典 Transformer / QKV 自注意力、从 `GAT` 到 `GATv2` / 局部 $O(2)$ 动态图注意力、FFN（`SwiGLU` / 双流等变 FFN）原理、双流 `ELCTBlock` 与 Wigner-Eckart 输出头
 - **第 5 章**：自旋轨道耦合（SOC）、Kramers 与磁性时间反演，以及 **3D Tetris 8 项哈密顿量全对称性实测**
 - **第 6 章（源码导读扩展）**：对照上方模型架构图 `(a)`–`(e)` 五个子面板，逐框拆解 `src/generative_h/` 真实源码与中间张量流向
+- **进阶扩展专题（[`notebooks/tutorials/dlc/`](notebooks/tutorials/dlc/)）**：
+  - **DLC 1**：详解数值原子轨道（NAO 球贝塞尔限制、双 $\zeta$ 呼吸与极化基、Slater-Koster vs 多体自洽势、Hellmann-Feynman 自动微分）
+  - **DLC 2**：群论与等变表示论知识大全（李代数 $\mathfrak{so}(3)$、Schur 引理群平均、子群限制 $O(3)\downarrow O(2)$ $J$-基证明、旋量 $SU(2)$ 与 Kramers 定理）
+  - **DLC 3**：Transformer 与几何 GNN 必要数学知识（Softmax 雅可比谱分析、SwiGLU 双线性展开与 Pre-LN 梯度定理、图拉普拉斯过平滑、几何 WL 层级与 $C^2$ 截断包络）
 
 ## 仓库目录结构
 
@@ -42,7 +46,7 @@ GenerativeH/
 │   └── abacus_and_dft_ecosystem.md        # ABACUS 实球谐约定、Bloch 能带求解与开源原子基 DFT 软件横向评估
 ├── notebooks/
 │   ├── GenerativeH_Colab_GPU_Train.ipynb  # Google Colab 一键 GPU 训练与石墨烯狄拉克锥能带绘图 Notebook
-│   └── tutorials/                         # 6 章《动手学 GenerativeH》预执行交互式教程与架构图源码导读
+│   └── tutorials/                         # 6 章《动手学 GenerativeH》主线教程 + 3 篇进阶 DLC 专题
 ├── examples/
 │   └── train_graphene_abacus.py           # 端到端命令行训练与能带验证脚本
 ├── src/generative_h/
