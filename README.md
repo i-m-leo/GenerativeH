@@ -1,25 +1,11 @@
-# GenerativeH
-
-[![CI](https://img.shields.io/badge/CI-GitHub_Actions-2088FF?logo=github-actions&logoColor=white)](.github/workflows/ci.yml)
-[![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](pyproject.toml)
-[![JAX + Equinox](https://img.shields.io/badge/JAX-Equinox_%2B_e3nn--jax-9C27B0)](https://github.com/patrick-kidger/equinox)
-[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](pyproject.toml)
-[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/i-m-leo/GenerativeH/blob/main/notebooks/GenerativeH_Colab_GPU_Train.ipynb)
+# 动手学教程（Dive into GenerativeH）
 
 > [!NOTE]
 > **100% AI 自动开发说明**：本项目完全由 AI 从零人类代码自动开发完成（仓库中没有任何一行人类手写代码），基于开发者的领域知识、现有学术论文与开源项目构建，主要目的是验证神经网络架构想法与提升模型效率。
 >
 > 本项目并非严肃的科研项目，而是一个兴趣驱动的实验性项目，旨在进行技术探索并促进开源计算软件的发展，非常欢迎大家参与贡献与讨论。尽管如此，开发组仍在持续进行严格测试以保障软件可靠性，相关 benchmark 也在逐步推进中。
 
-**GenerativeH**（*Generative Construction of First-Principles Hamiltonians*）是一个面向**三维周期性晶体体系**的现代化开源机器学习密度泛函理论（DFT）哈密顿量框架。项目的核心创新在于将 [**EquiformerV3**](https://github.com/atomicarchitects/equiformer_v3)（`arXiv:2604.09130`）与 [**Local $O(2)$ 宇称完备局部标架架构**](https://arxiv.org/abs/2608.16592)（*Through the Looking-Glass: Efficient Parity-Complete Learning via Local O(2) Frames*, `arXiv:2608.16592`）深度融合：在保留 EquiformerV3 跨阶次合并归一化（Merged LayerNorm）、平滑多项式截断注意力及球面网格激活（`SwiGLU-S²` / `strict`）的同时，将局部坐标 $SO(2)$ 算子升级为具备镜面反射完备性的 $O(2)$ 算子（通过镜面约化特征标 $\sigma = p(-1)^l$ 统一处理自然宇称与赝张量通道，以低阶复杂度实现严格全局 $O(3)$ 旋转与空间反演等变性），并结合节点-边双流局部坐标更新与 Wigner-Eckart 轨道张量重构（借鉴自 DeepH 系列工作：[DeepH-2](https://arxiv.org/abs/2401.17015) `arXiv:2401.17015`、[DeepH-E3](https://arxiv.org/abs/2210.13955) `arXiv:2210.13955`）实现高效、高精度的周期性哈密顿量预测。
-
-## 模型架构
-
-![GenerativeH Architecture](fig/generative_h_architecture.png)
-
-## 动手学教程（Dive into GenerativeH）
-
-如果你想从零系统了解等变神经网络与第一性原理哈密顿量预测，推荐阅读仓库 [`notebooks/tutorials/`](notebooks/tutorials/README.md) 下的 **6 章主线预执行交互式教程 + 3 篇进阶深潜 DLC**（只需基础神经网络与矩阵乘法知识，配有极简图解与实测代码）：
+本项目是一套兴趣驱动的课程项目，如果你想从零系统了解等变神经网络与第一性原理哈密顿量预测，推荐阅读仓库 [`notebooks/tutorials/`](notebooks/tutorials/README.md) 下的 **6 章主线预执行交互式教程 + 3 篇进阶深潜 DLC**（只需基础神经网络与矩阵乘法知识，配有极简图解与实测代码）：
 
 - **第 1 章**：数值原子轨道基（NAO，`2s2p1d`）与 Kohn-Sham 哈密顿量、图神经网络消息传递与周期晶体多重图
 - **第 2 章**：群论直觉、$SO(3)$ 与 $O(3)$ 镜面反演、球谐函数与 **3D Tetris 手性对映体实测**
@@ -31,6 +17,23 @@
   - **DLC 1**：详解数值原子轨道（NAO 球贝塞尔限制、双 $\zeta$ 呼吸与极化基、Slater-Koster vs 多体自洽势、Hellmann-Feynman 自动微分）
   - **DLC 2**：群论与等变表示论知识大全（李代数 $\mathfrak{so}(3)$、Schur 引理群平均、子群限制 $O(3)\downarrow O(2)$ $J$-基证明、旋量 $SU(2)$ 与 Kramers 定理）
   - **DLC 3**：Transformer 与几何 GNN 必要数学知识（Softmax 雅可比谱分析、SwiGLU 双线性展开与 Pre-LN 梯度定理、图拉普拉斯过平滑、几何 WL 层级与 $C^2$ 截断包络）
+
+## GenerativeH
+
+[![CI](https://img.shields.io/badge/CI-GitHub_Actions-2088FF?logo=github-actions&logoColor=white)](.github/workflows/ci.yml)
+[![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](pyproject.toml)
+[![JAX + Equinox](https://img.shields.io/badge/JAX-Equinox_%2B_e3nn--jax-9C27B0)](https://github.com/patrick-kidger/equinox)
+[![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](pyproject.toml)
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/i-m-leo/GenerativeH/blob/main/notebooks/GenerativeH_Colab_GPU_Train.ipynb)
+
+
+**GenerativeH**（*Generative Construction of First-Principles Hamiltonians*）是一个面向**三维周期性晶体体系**的现代化开源机器学习密度泛函理论（DFT）哈密顿量框架。项目的核心创新在于将 [**EquiformerV3**](https://github.com/atomicarchitects/equiformer_v3)（`arXiv:2604.09130`）与 [**Local $O(2)$ 宇称完备局部标架架构**](https://arxiv.org/abs/2608.16592)（*Through the Looking-Glass: Efficient Parity-Complete Learning via Local O(2) Frames*, `arXiv:2608.16592`）深度融合：在保留 EquiformerV3 跨阶次合并归一化（Merged LayerNorm）、平滑多项式截断注意力及球面网格激活（`SwiGLU-S²` / `strict`）的同时，将局部坐标 $SO(2)$ 算子升级为具备镜面反射完备性的 $O(2)$ 算子（通过镜面约化特征标 $\sigma = p(-1)^l$ 统一处理自然宇称与赝张量通道，以低阶复杂度实现严格全局 $O(3)$ 旋转与空间反演等变性），并结合节点-边双流局部坐标更新与 Wigner-Eckart 轨道张量重构（借鉴自 DeepH 系列工作：[DeepH-2](https://arxiv.org/abs/2401.17015) `arXiv:2401.17015`、[DeepH-E3](https://arxiv.org/abs/2210.13955) `arXiv:2210.13955`）实现高效、高精度的周期性哈密顿量预测。
+
+## 模型架构
+
+![GenerativeH Architecture](fig/generative_h_architecture.png)
+
+
 
 ## 仓库目录结构
 
