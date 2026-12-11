@@ -68,7 +68,7 @@ GenerativeH/
 │   ├── cli.py                             # 支持 nspin=1/2/4 自动识别与迁移学习的命令行训练入口
 │   ├── io/abacus.py                       # ABACUS (nspin=1,2,4) CSR/log 原生解析器与 DeepH HDF5 双向读写
 │   └── physics/band.py                    # 周期 Bloch 傅里叶变换、可微 Cholesky 广义本征求解与双面板出图
-└── tests/                                 # 17 项机器精度旋转/反演/时间反演/磁性/可变通道单元测试套件
+└── tests/                                 # 19 项机器精度旋转/反演/时间反演/磁性/可变通道单元测试套件
 ```
 
 ## 快速开始

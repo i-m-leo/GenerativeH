@@ -244,7 +244,9 @@ def test_generative_h_channel_flexible_o3_equivariance_and_grad() -> None:
     m_uni = GenerativeHModel(cfg_uni, key=jax.random.PRNGKey(606))
     m_flex = GenerativeHModel(cfg_flex, key=jax.random.PRNGKey(606))
     p_uni = sum(x.size for x in jax.tree_util.tree_leaves(eqx.filter(m_uni, eqx.is_inexact_array)))
-    p_flex = sum(x.size for x in jax.tree_util.tree_leaves(eqx.filter(m_flex, eqx.is_inexact_array)))
+    p_flex = sum(
+        x.size for x in jax.tree_util.tree_leaves(eqx.filter(m_flex, eqx.is_inexact_array))
+    )
     assert p_flex < 0.65 * p_uni
 
     struct = _sample_distorted_graphene()

@@ -660,9 +660,7 @@ class EquivariantChannelLinear(eqx.Module):
             self.weight = jnp.zeros((0,), dtype=dtype)
             l_keys = jax.random.split(k1, lmax + 1)
             self.weight_per_l = tuple(
-                jax.random.normal(
-                    l_keys[l], (n_sectors, in_by_l[l], out_by_l[l]), dtype=dtype
-                )
+                jax.random.normal(l_keys[l], (n_sectors, in_by_l[l], out_by_l[l]), dtype=dtype)
                 / math.sqrt(in_by_l[l])
                 for l in range(lmax + 1)
             )
@@ -671,9 +669,7 @@ class EquivariantChannelLinear(eqx.Module):
 
         if extra_scalar_out > 0:
             std0 = 1.0 / math.sqrt(in_by_l[0])
-            self.w_extra = (
-                jax.random.normal(k2, (in_by_l[0], extra_scalar_out), dtype=dtype) * std0
-            )
+            self.w_extra = jax.random.normal(k2, (in_by_l[0], extra_scalar_out), dtype=dtype) * std0
             self.b_extra = jnp.zeros((extra_scalar_out,), dtype=dtype) if use_bias else None
         else:
             self.w_extra = None
