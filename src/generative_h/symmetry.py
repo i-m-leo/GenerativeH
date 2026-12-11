@@ -1,5 +1,5 @@
-"""Symmetry primitives: physical real spherical harmonics, ABACUS NAO basis transforms,
-and reserved E(3) x {I, T} time-reversal / Spin-Orbit Coupling (SOC) interfaces.
+"""Symmetry primitives: physical real spherical harmonics, ABACUS/OpenMX NAO basis transforms,
+and E(3) x {I, T} time-reversal / Spin-Orbit Coupling (SOC) spinor operators.
 
 Coordinate Convention Note
 --------------------------
@@ -106,21 +106,7 @@ def physical_wigner_d_per_degree(lmax: int, so3_matrix_phys: Array) -> Array:
 
 
 def physical_spherical_harmonics(lmax: int, r_vec_phys: Array, normalize: bool = True) -> Array:
-    """Evaluate physical real spherical harmonics Y_{lm}(r) for l=0..lmax, m=-l..+l.
-
-    Parameters
-    ----------
-    lmax:
-        Maximum angular momentum degree.
-    r_vec_phys:
-        Cartesian vectors `(..., 3)` in physical `(x, y, z)` coordinates.
-    normalize:
-        Whether to normalize input vectors to the unit sphere before evaluation.
-
-    Returns
-    -------
-    Array of shape `(..., (lmax + 1)**2)` ordered by `(l=0, m=0), (l=1, m=-1,0,+1), ...`.
-    """
+    """Evaluate physical real spherical harmonics Y_{lm}(r) for l=0..lmax, m=-l..+l."""
     irreps_str = " + ".join(f"{l}{'e' if l % 2 == 0 else 'o'}" for l in range(lmax + 1))
     c = jnp.asarray(PHYS_TO_E3NN, dtype=r_vec_phys.dtype)
     r_e3nn = jnp.einsum("ij,...j->...i", c, r_vec_phys)
@@ -131,18 +117,12 @@ def physical_spherical_harmonics(lmax: int, r_vec_phys: Array, normalize: bool =
 
 
 # ---------------------------------------------------------------------------
-# ABACUS Numerical Atomic Orbital (NAO) <-> Standard Physical Real SH Basis
+# ABACUS / OpenMX Numerical Atomic Orbital (NAO) <-> Standard Real SH Basis
 # ---------------------------------------------------------------------------
 
 
 def abacus_orbital_perm_and_phase(orbital_ls: Sequence[int]) -> tuple[np.ndarray, np.ndarray]:
-    """Return index permutation and Condon-Shortley phase factors from ABACUS to standard SH.
-
-    ABACUS orders magnetic quantum numbers within each `l` shell as:
-        `m = 0, +1, -1, +2, -2, ..., +l, -l`
-    without the `(-1)^m` Condon-Shortley sign used in standard real spherical harmonics
-    ordered as `m = -l, -l+1, ..., 0, ..., +l`.
-    """
+    """Return index permutation and Condon-Shortley phase factors from ABACUS to standard SH."""
     indices: list[np.ndarray] = []
     phases: list[np.ndarray] = []
     offset = 0
@@ -163,12 +143,7 @@ def abacus_to_standard_block(
     ls_col: Sequence[int],
     spinful: bool = False,
 ) -> np.ndarray:
-    """Transform an ABACUS orbital matrix block into standard physical real SH order.
-
-    Supports both spinless `(N_i, N_j)` real blocks and spinful SOC `(2*N_i, 2*N_j)`
-    complex blocks (interleaved spin-orbital ordering in ABACUS `nspin=4`, converted
-    to block-spin `[[up-up, up-dn], [dn-up, dn-dn]]` convention matching DeepH-dock).
-    """
+    """Transform an ABACUS orbital matrix block into standard physical real SH order."""
     idx1, fac1 = abacus_orbital_perm_and_phase(ls_row)
     idx2, fac2 = abacus_orbital_perm_and_phase(ls_col)
     if not spinful:
@@ -179,7 +154,6 @@ def abacus_to_standard_block(
     n2 = len(idx2)
     if block.shape != (2 * n1, 2 * n2):
         raise ValueError(f"Expected spinful block shape {(2 * n1, 2 * n2)}, got {block.shape}")
-    # ABACUS nspin=4 interleaves spin (orb, 2); reshape and convert to spin-major (2, orb)
     reshaped = block.reshape((n1, 2, n2, 2)).transpose((0, 2, 1, 3))
     reshaped = reshaped[idx1, :, :, :][:, idx2, :, :]
     reshaped = reshaped * fac1[:, None, None, None] * fac2[None, :, None, None]
@@ -204,7 +178,6 @@ def standard_to_abacus_block(
 
     n1 = len(idx1)
     n2 = len(idx2)
-    # Undo spin-major (2, orb, 2, orb) -> interleaved (orb, 2, orb, 2)
     reshaped = block.reshape((2, n1, 2, n2)).transpose((1, 3, 0, 2))
     reshaped = reshaped * fac1[:, None, None, None] * fac2[None, :, None, None]
     reshaped = reshaped[inv_idx1, :, :, :][:, inv_idx2, :, :]
@@ -212,17 +185,7 @@ def standard_to_abacus_block(
 
 
 def openmx_orbital_perm(orbital_ls: Sequence[int]) -> np.ndarray:
-    """Return index permutation from native OpenMX real SH order to standard physical real SH.
-
-    OpenMX orders real spherical harmonics without Condon-Shortley phase as:
-      - `l = 0`: `[s]` -> `[0]`
-      - `l = 1`: `[px, py, pz]` -> standard `[py, pz, px]` (`[1, 2, 0]`)
-      - `l = 2`: `[3z^2-r^2, x^2-y^2, xy, xz, yz]` -> standard `[xy, yz, 3z^2-r^2, xz, x^2-y^2]`
-                 (`[2, 4, 0, 3, 1]`)
-      - `l = 3`: `[z(5z^2-3r^2), x(5z^2-r^2), y(5z^2-r^2), z(x^2-y^2), xyz, x(x^2-3y^2), y(3x^2-y^2)]`
-                 -> standard `m = -3..+3` (`[6, 4, 2, 0, 1, 3, 5]`)
-    All signs are `+1`, matching DeepH-E3 `Rotate.Us_openmx2wiki` and `physical_spherical_harmonics`.
-    """
+    """Return index permutation from native OpenMX real SH order to standard physical real SH."""
     perm_table: dict[int, list[int]] = {
         0: [0],
         1: [1, 2, 0],
@@ -259,24 +222,15 @@ def openmx_to_standard_block(
 
 
 # ---------------------------------------------------------------------------
-# Reserved E(3) x {I, T} Time-Reversal & Spin-Orbit Coupling (SOC) Interface
-# (Reference: He Li PhD Dissertation Ch. 4, xDeepH; Gong et al. DeepH-E3)
+# E(3) x {I, T} Time-Reversal & Spin-Orbit Coupling (SOC) Primitives
+# (References: He Li PhD Dissertation Ch. 4, xDeepH; Gong et al. DeepH-E3;
+#  Xu & Xie arXiv:2608.16592v2)
 # ---------------------------------------------------------------------------
 
 
 @dataclass(frozen=True)
 class TimeReversalIrrep:
-    """Irreducible representation of O(3) x {I, T} labeled by (l, p, t).
-
-    Attributes
-    ----------
-    l:
-        Angular momentum degree `l >= 0` (dimension `2l + 1`).
-    p:
-        Spatial inversion parity `p in {+1 ('e'), -1 ('o')}`.
-    t:
-        Time-reversal parity `t in {+1 ('E'), -1 ('O')}`.
-    """
+    """Irreducible representation of O(3) x {I, T} labeled by `(l, p, t)`."""
 
     l: int
     p: int = 1
@@ -318,7 +272,7 @@ class TimeReversalIrrep:
 
     @property
     def mirror_parity(self) -> int:
-        """Reduced O(2) mirror character sigma = p * (-1)^l in {+1, -1}."""
+        """Reduced O(2) mirror character `sigma = p * (-1)^l in {+1, -1}`."""
         return self.p * ((-1) ** self.l)
 
     def to_o3_irrep(self) -> e3nn.Irrep:
@@ -331,7 +285,7 @@ class TimeReversalIrrep:
 
 
 class TimeReversalIrreps(tuple):
-    """Direct sum of ` (multiplicity, TimeReversalIrrep) ` blocks for E(3) x {I, T} networks."""
+    """Direct sum of `(multiplicity, TimeReversalIrrep)` blocks for E(3) x {I, T} networks."""
 
     def __new__(
         cls, specs: str | Sequence[tuple[int, TimeReversalIrrep | str]]
@@ -374,56 +328,29 @@ class TimeReversalIrreps(tuple):
 
 
 class SpinorSOCConverter:
-    r"""Unitary decomposition of spin-1/2 outer products `1/2 (x) 1/2* = 0e (+) 1e` for SOC.
+    r"""Unitary decomposition of spin-1/2 outer products `1/2 (x) 1/2* = 0e (+) 1e` for SOC & magnetism.
 
-    Following Li He's dissertation (Ch. 4, Eqs. 4.10-4.18) and DeepH-E3:
-    1. Conjugated spinor `|s>*` transforms as `D^{1/2}(R)* = P D^{1/2}(R) P^T` with
-       `P = [[0, 1], [-1, 0]]` (`-i sigma_y`).
-    2. After right-multiplying a `2 x 2` spin matrix `M_spin = [[M_uu, M_ud], [M_du, M_dd]]`
-       by `P^T` (`M_tilde = M_spin @ P^T`), the flattened 4-vector `(uu, ud, du, dd)` of `M_tilde`
-       decomposes via unitary `Q` into `l_s = 0` (`|0>`) and `l_s = 1` (`|y>, |z>, |x>` in
-       physical real spherical harmonic order `m = -1, 0, +1`):
-         - Non-magnetic (time-reversal even, `t = +1`) SOC Hamiltonian components live purely in:
-           `Re(l_s = 0)` (1 real scalar channel) and `Im(l_s = 1)` (3 real pseudovector channels `1eE`).
-         - Magnetic / TR-breaking (`t = -1`) components live in:
-           `Im(l_s = 0)` (`0eO`) and `Re(l_s = 1)` (`1eO`).
+    Decomposes a `2 x 2` spin block `M_spin = c_0 I_2 + c_x sigma_x + c_y sigma_y + c_z sigma_z`:
+      - Under SU(2) rotation `U(R) = exp(-i theta n . sigma / 2)`:
+          `U(R) I_2 U(R)^dagger = I_2`                   (`l_s = 0e`)
+          `U(R) (sigma_y, sigma_z, sigma_x) U(R)^dagger` (`l_s = 1e` in `m = -1, 0, +1` order)
+      - Under anti-unitary time reversal `T = -i sigma_y K`:
+          `Re(c_0)` (`ls0_t_even`) and `Im(c_y, c_z, c_x)` (`ls1_t_even`) have `t = +1`.
+          `Im(c_0)` (`ls0_t_odd`)  and `Re(c_y, c_z, c_x)` (`ls1_t_odd`)  have `t = -1`.
     """
 
-    # P = [[0, 1], [-1, 0]] so D^{1/2}(R)* = P @ D^{1/2}(R) @ P.T
     P_MAT: np.ndarray = np.array([[0.0, 1.0], [-1.0, 0.0]], dtype=np.complex128)
-
-    # Unitary Q mapping (|0>, |y>, |z>, |x>) -> flattened (tilde_uu, tilde_ud, tilde_du, tilde_dd)
-    # Verified directly against SU(2) Wigner-D^{1/2} and SO(3) Wigner-D^{0,1} in physical basis:
-    #   |0> = (|ud> - |du>) / sqrt(2)
-    #   |y> = (|uu> + |dd>) / sqrt(2)         (m = -1)
-    #   |z> = i (|ud> + |du>) / sqrt(2)       (m =  0)
-    #   |x> = i (|dd> - |uu>) / sqrt(2)       (m = +1)
-    # Wait: let's express directly from M_spin = [[H_uu, H_ud], [H_du, H_dd]] via Pauli matrices!
-    # Notice M_spin = c_0 * I_2 + c_x * sigma_x + c_y * sigma_y + c_z * sigma_z:
-    # Under SU(2) rotation U(R) = exp(-i theta n . sigma / 2):
-    #   U(R) I_2 U(R)^dagger = I_2                       -> l_s = 0e!
-    #   U(R) (sigma_y, sigma_z, sigma_x) U(R)^dagger     -> transforms EXACTLY as l_s = 1e (m=-1, 0, +1)!
-    # AND under anti-unitary time reversal T = -i sigma_y K (where K is complex conjugation):
-    #   T (c_0 I_2) T^{-1}       = c_0* I_2              -> Re(c_0) has t=+1, Im(c_0) has t=-1!
-    #   T (c_a sigma_a) T^{-1}   = -c_a* sigma_a         -> Im(c_a) has t=+1 (since T(i sigma_a)T^-1 = +i sigma_a!),
-    #                                                       Re(c_a) has t=-1 (Zeeman / exchange field)!
 
     @staticmethod
     def su2_from_so3(rot_mat_phys: np.ndarray) -> np.ndarray:
-        """Construct the SU(2) spin-1/2 rotation matrix U(R) for a proper rotation R in SO(3).
-
-        Uses the axis-angle representation `U(R) = cos(theta/2) I - i sin(theta/2) (n . sigma)`.
-         Note: for improper `O = -R` (spatial inversion `I`), spinors have even parity so `U(-R) = U(R)`.
-        """
+        """Construct the SU(2) spin-1/2 rotation matrix `U(R)` for `O in O(3)` (`U(-R) = U(R)`)."""
         det = np.linalg.det(rot_mat_phys)
         proper_r = rot_mat_phys if det > 0 else -rot_mat_phys
-        # Extract rotation vector via Rodrigues / matrix logarithm
         trace = np.clip((np.trace(proper_r) - 1.0) / 2.0, -1.0, 1.0)
         theta = float(np.arccos(trace))
         if theta < 1e-12:
             return np.eye(2, dtype=np.complex128)
         if abs(np.pi - theta) < 1e-6:
-            # Near 180 degrees: extract axis from (R + I) / 2 = n n^T
             sym = 0.5 * (proper_r + np.eye(3))
             idx = int(np.argmax(np.diag(sym)))
             axis = sym[:, idx] / np.sqrt(max(sym[idx, idx], 1e-15))
@@ -445,15 +372,7 @@ class SpinorSOCConverter:
 
     @staticmethod
     def decompose_spin_block(block_spinful: Array) -> dict[str, Array]:
-        """Decompose a `(..., 2*N1, 2*N2)` complex spinful block into real TR-graded O(3) tensors.
-
-        Input block has spin-major layout `[[H_uu, H_ud], [H_du, H_dd]]`.
-        Returns a dictionary of four real arrays:
-          - `'ls0_t_even'`: `(..., N1, N2)` (`Re(c_0)`, `l_s=0e`, `t=+1`, spinless part)
-          - `'ls1_t_even'`: `(..., 3, N1, N2)` (`Im(c_y, c_z, c_x)`, `l_s=1e`, `t=+1`, non-magnetic SOC)
-          - `'ls0_t_odd'`:  `(..., N1, N2)` (`Im(c_0)`, `l_s=0e`, `t=-1`, orbital current / TR-odd)
-          - `'ls1_t_odd'`:  `(..., 3, N1, N2)` (`Re(c_y, c_z, c_x)`, `l_s=1e`, `t=-1`, magnetic exchange)
-        """
+        """Decompose a `(..., 2*N1, 2*N2)` complex spinful block into real TR-graded O(3) tensors."""
         two_n1, two_n2 = block_spinful.shape[-2], block_spinful.shape[-1]
         n1, n2 = two_n1 // 2, two_n2 // 2
         h_uu = block_spinful[..., :n1, :n2]
@@ -461,13 +380,11 @@ class SpinorSOCConverter:
         h_du = block_spinful[..., n1:, :n2]
         h_dd = block_spinful[..., n1:, n2:]
 
-        # Pauli coefficients M = c0 * I + cx * sigma_x + cy * sigma_y + cz * sigma_z
         c0 = 0.5 * (h_uu + h_dd)
         cx = 0.5 * (h_ud + h_du)
         cy = 0.5j * (h_ud - h_du)
         cz = 0.5 * (h_uu - h_dd)
 
-        # Physical m = -1, 0, +1 order for l_s = 1e is (y, z, x)!
         c_vec = jnp.stack([cy, cz, cx], axis=-3)
         return {
             "ls0_t_even": jnp.real(c0),
@@ -479,22 +396,27 @@ class SpinorSOCConverter:
     @staticmethod
     def compose_spin_block(
         ls0_t_even: Array,
-        ls1_t_even: Array,
+        ls1_t_even: Array | None = None,
         ls0_t_odd: Array | None = None,
         ls1_t_odd: Array | None = None,
     ) -> Array:
         """Reconstruct a `(..., 2*N1, 2*N2)` complex spinful block from real TR-graded tensors.
 
-        When `ls0_t_odd` and `ls1_t_odd` are omitted (or zero), the reconstructed complex SOC
-        block is strictly time-reversal invariant (`T H T^{-1} = H`).
+        Preserves input floating precision (`float32 -> complex64`, `float64 -> complex128`).
         """
-        c0 = ls0_t_even.astype(jnp.complex128)
+        c_dtype = jnp.result_type(ls0_t_even.dtype, jnp.complex64)
+        c0 = ls0_t_even.astype(c_dtype)
         if ls0_t_odd is not None:
-            c0 = c0 + 1.0j * ls0_t_odd.astype(jnp.complex128)
+            c0 = c0 + (1.0j * ls0_t_odd.astype(c_dtype))
 
-        c_vec = 1.0j * ls1_t_even.astype(jnp.complex128)
-        if ls1_t_odd is not None:
-            c_vec = c_vec + ls1_t_odd.astype(jnp.complex128)
+        if ls1_t_even is not None:
+            c_vec = 1.0j * ls1_t_even.astype(c_dtype)
+            if ls1_t_odd is not None:
+                c_vec = c_vec + ls1_t_odd.astype(c_dtype)
+        elif ls1_t_odd is not None:
+            c_vec = ls1_t_odd.astype(c_dtype)
+        else:
+            c_vec = jnp.zeros((*ls0_t_even.shape[:-2], 3, *ls0_t_even.shape[-2:]), dtype=c_dtype)
 
         cy = c_vec[..., 0, :, :]
         cz = c_vec[..., 1, :, :]
@@ -519,7 +441,6 @@ class SpinorSOCConverter:
         h_du = jnp.conj(block_spinful[..., n1:, :n2])
         h_dd = jnp.conj(block_spinful[..., n1:, n2:])
 
-        # sigma_y [[uu, ud], [du, dd]] sigma_y = [[dd, -du], [-ud, uu]]
         top = jnp.concatenate([h_dd, -h_du], axis=-1)
         bot = jnp.concatenate([-h_ud, h_uu], axis=-1)
         return jnp.concatenate([top, bot], axis=-2)

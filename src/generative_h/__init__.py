@@ -1,52 +1,69 @@
-"""GenerativeH: Periodic DFT Hamiltonian Construction via O(2)/SO(2) Local-Coordinate Transformers."""
+"""GenerativeH: Periodic DFT Hamiltonian Construction via O(2) x Z_2^T Local-Coordinate Transformers."""
 
-from generative_h.graph import (
+import jax
+
+# Enable float64 support on package import so library-mode float64 models and complex128
+# Bloch generalized eigensolvers never silently truncate to float32.
+jax.config.update("jax_enable_x64", True)
+
+from generative_h.graph import (  # noqa: E402
     CrystalStructure,
     OrbitalBasisSpec,
     PeriodicCrystalGraph,
     build_periodic_graph,
     pad_periodic_graph,
 )
-from generative_h.io.abacus import (
+from generative_h.io.abacus import (  # noqa: E402
     AbacusSample,
     export_deeph_hdf5,
     load_abacus_directory,
     load_deeph_hdf5,
     load_sample_auto,
 )
-from generative_h.model import GenerativeHConfig, GenerativeHModel
-from generative_h.physics.band import (
+from generative_h.magnetic import (  # noqa: E402
+    ChebyshevMagneticRadialBasis,
+    MagneticNodeEdgeInjector,
+    magnetic_regular_solid_harmonics,
+    non_soc_exchange_edge_invariants,
+)
+from generative_h.model import GenerativeHConfig, GenerativeHModel  # noqa: E402
+from generative_h.physics.band import (  # noqa: E402
     BandPathResult,
     compute_band_structure,
     make_kpath,
     plot_band_comparison,
     solve_bloch_bands_jax,
 )
-from generative_h.symmetry import (
+from generative_h.symmetry import (  # noqa: E402
     SpinorSOCConverter,
     TimeReversalIrrep,
     TimeReversalIrreps,
     abacus_to_standard_block,
+    openmx_orbital_perm,
+    openmx_to_standard_block,
     physical_spherical_harmonics,
     physical_wigner_d,
     standard_to_abacus_block,
 )
-from generative_h.train import (
+from generative_h.train import (  # noqa: E402
     EvaluationMetrics,
     TrainConfig,
     evaluate_samples,
+    evaluate_species_pairs,
     train_generative_h,
 )
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 __all__ = [
     "AbacusSample",
     "BandPathResult",
+    "ChebyshevMagneticRadialBasis",
     "CrystalStructure",
     "EvaluationMetrics",
     "GenerativeHConfig",
     "GenerativeHModel",
+    "MagneticNodeEdgeInjector",
     "OrbitalBasisSpec",
     "PeriodicCrystalGraph",
     "SpinorSOCConverter",
@@ -57,11 +74,16 @@ __all__ = [
     "build_periodic_graph",
     "compute_band_structure",
     "evaluate_samples",
+    "evaluate_species_pairs",
     "export_deeph_hdf5",
     "load_abacus_directory",
     "load_deeph_hdf5",
     "load_sample_auto",
+    "magnetic_regular_solid_harmonics",
     "make_kpath",
+    "non_soc_exchange_edge_invariants",
+    "openmx_orbital_perm",
+    "openmx_to_standard_block",
     "pad_periodic_graph",
     "physical_spherical_harmonics",
     "physical_wigner_d",

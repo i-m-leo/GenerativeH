@@ -17,6 +17,17 @@
 
 ![GenerativeH Architecture](fig/generative_h_architecture.png)
 
+## 动手学教程（Dive into GenerativeH）
+
+如果你想从零系统了解等变神经网络与第一性原理哈密顿量预测，推荐阅读仓库 [`notebooks/tutorials/`](notebooks/tutorials/README.md) 下的 **6 章预执行交互式学习教程**（只需基础神经网络与矩阵乘法知识，无需预先掌握群论或量子化学编程）：
+
+- **第 1 章**：数值原子轨道基（NAO，`2s2p1d`）与 Kohn-Sham 哈密顿量、图神经网络消息传递与周期晶体多重图
+- **第 2 章**：群论直觉、$SO(3)$ 与 $O(3)$ 镜面反演、球谐函数与 **3D Tetris 手性对映体实测**
+- **第 3 章**：局部 $O(2)$ 标架降维、$J$-基吸收单次实矩阵乘法、零填充 `IrrepTuple`、等变 LayerNorm 与非线性激活
+- **第 4 章**：经典 Transformer / QKV 自注意力、从 `GAT` 到 `GATv2` / 局部 $O(2)$ 动态图注意力、双流 `ELCTBlock` 与 Wigner-Eckart 输出头
+- **第 5 章**：自旋轨道耦合（SOC）、Kramers 与磁性时间反演，以及 **3D Tetris 8 项哈密顿量全对称性实测**
+- **第 6 章（源码导读扩展）**：对照上方模型架构图 `(a)`–`(e)` 五个子面板，逐框拆解 `src/generative_h/` 真实源码与中间张量流向
+
 ## 仓库目录结构
 
 ```text
@@ -30,7 +41,8 @@ GenerativeH/
 │   ├── architecture.md                    # 数学原理、局部坐标 O(2) 推导、SOC 接口与语言框架选型对比
 │   └── abacus_and_dft_ecosystem.md        # ABACUS 实球谐约定、Bloch 能带求解与开源原子基 DFT 软件横向评估
 ├── notebooks/
-│   └── GenerativeH_Colab_GPU_Train.ipynb  # Google Colab 一键 GPU 训练与石墨烯狄拉克锥能带绘图 Notebook
+│   ├── GenerativeH_Colab_GPU_Train.ipynb  # Google Colab 一键 GPU 训练与石墨烯狄拉克锥能带绘图 Notebook
+│   └── tutorials/                         # 6 章《动手学 GenerativeH》预执行交互式教程与架构图源码导读
 ├── examples/
 │   └── train_graphene_abacus.py           # 端到端命令行训练与能带验证脚本
 ├── src/generative_h/
@@ -46,7 +58,7 @@ GenerativeH/
 │   ├── cli.py                             # 命令行训练、评估与能带可视化入口
 │   ├── io/abacus.py                       # ABACUS CSR/log 原生解析器与 DeepH HDF5 双向读写
 │   └── physics/band.py                    # 周期 Bloch 傅里叶变换、可微 Cholesky 广义本征求解与双面板出图
-└── tests/                                 # 10 项核心物理对称性与工程契约单元测试套件
+└── tests/                                 # 核心物理对称性与工程契约单元测试套件
 ```
 
 ## 快速开始

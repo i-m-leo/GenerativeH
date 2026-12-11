@@ -1,4 +1,12 @@
-"""Top-level `GenerativeHModel` periodic DFT Hamiltonian neural network in JAX + Equinox."""
+"""Top-level `GenerativeHModel` periodic DFT Hamiltonian neural network in JAX + Equinox.
+
+Synthesizes:
+  1. Parity- and time-reversal-complete local `O(2) x Z_2^T` frames (`arXiv:2608.16592v2`),
+  2. DeepH-2 Equivariant Local-Coordinate Transformer (`ELCTBlock`, `jax.lax.scan`-folded),
+  3. DeepH-E3 spinor Wigner-Eckart `1/2 (x) 1/2* = 0e (+) 1e` Clebsch-Gordan readout, and
+  4. xDeepH magnetic symmetry (`G_SOC = O(3)_{space+spin} x Z_2^T` and
+     `G_non-SOC = O(3)_space x SO(3)_spin x Z_2^T`).
+"""
 
 from __future__ import annotations
 
@@ -8,57 +16,33 @@ from dataclasses import dataclass
 import equinox as eqx
 import jax
 import jax.numpy as jnp
+import numpy as np
 from jax import Array
 
 from generative_h.activation import ActivationMode, RadialBesselMLP
 from generative_h.elct import ELCTBlock
 from generative_h.graph import PeriodicCrystalGraph
 from generative_h.heads import Mapping_or_Array, WignerEckartHamiltonianHead
-from generative_h.so2_ops import compute_bond_wigner_d
+from generative_h.magnetic import MagneticNodeEdgeInjector
+from generative_h.so2_ops import (
+    IrrepTuple,
+    _is_uniform_channels,
+    _resolve_channels_tuple,
+    compute_bond_wigner_d_per_l,
+)
 from generative_h.symmetry import physical_spherical_harmonics
 
 
 @dataclass(frozen=True)
 class GenerativeHConfig:
-    """Hyperparameter & symmetry configuration for `GenerativeHModel`.
-
-    Attributes
-    ----------
-    shell_ls:
-        Orbital angular momentum shells per site, e.g. `(0, 0, 1, 1, 2)` (`2s2p1d`, 13 orbitals)
-        for Carbon in ABACUS.
-    species_table:
-        Supported atomic numbers `(Z_0, Z_1, ...)`, e.g. `(6,)` for Graphene.
-    lmax:
-        Maximum internal spherical harmonic degree (`lmax >= 2 * max(shell_ls)`, or `+1` with SOC).
-    c_model:
-        Equivariant channel multiplicity per `(sigma, l)` irrep.
-    num_layers:
-        Number of stacked DeepH-2 / EquiformerV3 `ELCTBlock` layers.
-    num_heads:
-        Number of attention heads in `SO2MultiHeadVertexAttention`.
-    ffn_hidden:
-        Hidden channel width inside vertex and edge equivariant SwiGLU FFNs.
-    num_radial_basis:
-        Number of smooth Bessel radial basis functions.
-    radial_dim:
-        Dimension of MLP-projected radial bond embeddings.
-    cutoff:
-        Spatial cutoff radius in Angstrom (`8.7` A covers full `2 * 8.0 Bohr` ABACUS NAO pairs).
-    activation_mode:
-        `'strict'` (default, exact machine-precision O(3) equivariance protecting k-space band
-        degeneracies) or `'s2'` (EquiformerV3 `SwiGLU-S²` spherical quadrature activation).
-    spinful_soc:
-        Enable complex `2*N_orb x 2*N_orb` Spin-Orbit Coupling output head (`SU(2) x O(3) x {I, T}`).
-    magnetic:
-        When `spinful_soc=True`, also enable time-reversal-odd (`t = -1`) magnetic channels.
-    """
+    """Hyperparameter & symmetry configuration for `GenerativeHModel`."""
 
     shell_ls: tuple[int, ...] = (0, 0, 1, 1, 2)
     species_table: tuple[int, ...] = (6,)
     species_shell_ls: tuple[tuple[int, ...], ...] | None = None
     lmax: int = 4
     c_model: int = 32
+    channels_by_l: tuple[int, ...] | None = None
     num_layers: int = 3
     num_heads: int = 4
     ffn_hidden: int = 48
@@ -68,6 +52,19 @@ class GenerativeHConfig:
     activation_mode: ActivationMode = "strict"
     spinful_soc: bool = False
     magnetic: bool = False
+    lmax_mag: int = 2
+    num_mag_radial: int = 8
+    mag_cutoff: float = 5.0
+
+    @property
+    def n_sectors(self) -> int:
+        """Number of `(t, q)` symmetry sectors: `4` for magnetic+SOC, `2` otherwise."""
+        return 4 if (self.spinful_soc and self.magnetic) else 2
+
+    @property
+    def is_spinful_output(self) -> bool:
+        """True whenever output blocks carry explicit `2 x 2` spin indices (`SOC` or `magnetic`)."""
+        return self.spinful_soc or self.magnetic
 
     @property
     def resolved_species_shells(self) -> tuple[tuple[int, ...], ...]:
@@ -81,7 +78,7 @@ class GenerativeHConfig:
 
     @property
     def species_orbital_dims(self) -> tuple[int, ...]:
-        fac = 2 if self.spinful_soc else 1
+        fac = 2 if self.is_spinful_output else 1
         return tuple(fac * d for d in self.species_spatial_dims)
 
     @property
@@ -89,18 +86,29 @@ class GenerativeHConfig:
         return max(self.species_orbital_dims)
 
     @property
+    def resolved_channels_by_l(self) -> tuple[int, ...]:
+        """Per-degree channel counts `(C_0, ..., C_{lmax})`."""
+        return _resolve_channels_tuple(self.channels_by_l, self.c_model, self.lmax)
+
+    @property
+    def resolved_c_model(self) -> int:
+        """Maximum channel width across degrees."""
+        return max(self.resolved_channels_by_l)
+
+    @property
     def is_heterogeneous_basis(self) -> bool:
         return len(set(self.resolved_species_shells)) > 1
 
 
 class GenerativeHModel(eqx.Module):
-    """EquiformerV3 + DeepH-2 SO(2)/O(2) Local-Coordinate Transformer for Periodic Hamiltonians."""
+    """`O(2) x Z_2^T` Local-Coordinate Transformer for Non-Magnetic, Magnetic & SOC Hamiltonians."""
 
     config: GenerativeHConfig = eqx.field(static=True)
-    node_species_emb: Array  # (num_species, c_model) -> initializes (sigma=+1, l=0)
+    node_species_emb: Array
     radial_mlp: RadialBesselMLP
-    edge_radial_to_l: Array  # (num_species^2, radial_dim, c_model, lmax + 1)
-    blocks: tuple[ELCTBlock, ...]
+    edge_radial_to_l: Array
+    mag_injector: MagneticNodeEdgeInjector | None
+    stacked_blocks: ELCTBlock
     head: WignerEckartHamiltonianHead
 
     def __init__(
@@ -119,11 +127,16 @@ class GenerativeHModel(eqx.Module):
         self.config = config
         num_species = len(config.species_table)
         num_pairs = num_species * num_species
+        n_sectors = config.n_sectors
 
-        keys = jax.random.split(key, 4 + config.num_layers)
+        c_by_l = config.resolved_channels_by_l
+        c_max = max(c_by_l)
+        c_is_uniform = _is_uniform_channels(c_by_l, c_max)
+
+        keys = jax.random.split(key, 5 + config.num_layers)
         self.node_species_emb = jax.random.normal(
-            keys[0], (num_species, config.c_model), dtype=dtype
-        ) / math.sqrt(config.c_model)
+            keys[0], (num_species, c_max), dtype=dtype
+        ) / math.sqrt(c_max)
 
         self.radial_mlp = RadialBesselMLP(
             cutoff=config.cutoff,
@@ -132,31 +145,59 @@ class GenerativeHModel(eqx.Module):
             dtype=dtype,
             key=keys[1],
         )
-        self.edge_radial_to_l = jax.random.normal(
+        e_rad = jax.random.normal(
             keys[2],
-            (num_pairs, config.radial_dim, config.c_model, config.lmax + 1),
+            (num_pairs, config.radial_dim, c_max, config.lmax + 1),
             dtype=dtype,
         ) / math.sqrt(config.radial_dim)
+        if not c_is_uniform:
+            rad_mask = np.zeros((1, 1, c_max, config.lmax + 1), dtype=np.float64)
+            for l, c_l in enumerate(c_by_l):
+                rad_mask[0, 0, :c_l, l] = 1.0
+            e_rad = e_rad * jnp.asarray(rad_mask, dtype=dtype)
+        self.edge_radial_to_l = e_rad
 
-        self.blocks = tuple(
+        if config.magnetic:
+            self.mag_injector = MagneticNodeEdgeInjector(
+                num_species=num_species,
+                lmax=config.lmax,
+                c_model=c_max,
+                radial_dim=config.radial_dim,
+                lmax_mag=config.lmax_mag,
+                num_mag_radial=config.num_mag_radial,
+                mag_cutoff=config.mag_cutoff,
+                spinful_soc=config.spinful_soc,
+                dtype=dtype,
+                key=keys[3],
+            )
+        else:
+            self.mag_injector = None
+
+        block_list = [
             ELCTBlock(
                 lmax=config.lmax,
-                c_model=config.c_model,
+                c_model=c_max,
                 num_heads=config.num_heads,
                 ffn_hidden=config.ffn_hidden,
                 radial_dim=config.radial_dim,
                 cutoff=config.cutoff,
+                channels_by_l=c_by_l,
+                n_sectors=n_sectors,
                 activation_mode=config.activation_mode,
                 dtype=dtype,
-                key=keys[3 + i],
+                key=keys[4 + i],
             )
             for i in range(config.num_layers)
-        )
+        ]
+        dyn_list = [eqx.filter(b, eqx.is_array) for b in block_list]
+        stat_blk = eqx.filter(block_list[0], lambda x: not eqx.is_array(x))
+        stacked_dyn = jax.tree_util.tree_map(lambda *xs: jnp.stack(xs, axis=0), *dyn_list)
+        self.stacked_blocks = eqx.combine(stacked_dyn, stat_blk)
 
         self.head = WignerEckartHamiltonianHead(
             shell_ls=config.shell_ls,
             lmax=config.lmax,
-            c_model=config.c_model,
+            c_model=c_max,
             cutoff=config.cutoff,
             num_species=num_species,
             species_shell_ls=config.species_shell_ls,
@@ -166,59 +207,91 @@ class GenerativeHModel(eqx.Module):
             key=keys[-1],
         )
 
+    @property
+    def blocks(self) -> tuple[ELCTBlock, ...]:
+        """Unstack `stacked_blocks` on demand for layer-by-layer inspection."""
+        dyn, stat = eqx.partition(self.stacked_blocks, eqx.is_array)
+        return tuple(
+            eqx.combine(jax.tree_util.tree_map(lambda a, idx=i: a[idx], dyn), stat)
+            for i in range(self.config.num_layers)
+        )
+
     def with_onsite_trace_init(self, mean_onsite_blocks: Mapping_or_Array) -> GenerativeHModel:
         """Initialize the O(3)-invariant L=0 scalar on-site bias from training-set averages."""
         new_onsite = self.head.onsite_ls0_even.with_initialized_scalar_bias(mean_onsite_blocks)
         return eqx.tree_at(lambda m: m.head.onsite_ls0_even, self, new_onsite)
 
     def __call__(self, graph: PeriodicCrystalGraph) -> tuple[Array, Array]:
-        """Predict `(H_onsite, H_offsite)` blocks in eV for a `PeriodicCrystalGraph`.
-
-        Returns
-        -------
-        `H_onsite`:
-            `(N, D_orb, D_orb)` Hermitian on-site blocks `H_{ii}(0)`.
-        `H_offsite`:
-            `(E, D_orb, D_orb)` off-site blocks `H_{ij}(R)` satisfying `H_{ij}(R) = H_{ji}(-R)^dagger`.
-        """
+        """Predict Hermitian `(H_onsite, H_offsite)` blocks in eV for a `PeriodicCrystalGraph`."""
         cfg = self.config
         dtype = self.node_species_emb.dtype
+        n_sectors = cfg.n_sectors
+        c_by_l = cfg.resolved_channels_by_l
         n_nodes = graph.species_idx.shape[0]
         n_edges = graph.edge_src.shape[0]
-        d_sh = (cfg.lmax + 1) ** 2
 
-        # 1. Initialize vertex features v_i: species scalar embedding in (sigma=+1, l=0)
-        v = jnp.zeros((n_nodes, cfg.c_model, 2, d_sh), dtype=dtype)
+        # 1. Zero-padding scatter-free per-l vertex initialization in (sector=0 [0ee], l=0, m=0)
         v0 = self.node_species_emb[graph.species_idx] * graph.node_mask[:, None].astype(dtype)
-        v = v.at[:, :, 0, 0].set(v0)
-
-        # 2. Initialize edge features e_{ij}(R): radial basis * spherical harmonics Y_l(r_hat)
-        # Note: Y_l(r_hat) has natural spatial parity p = (-1)^l -> sigma = p*(-1)^l = +1 (index 0)!
-        radial_emb = self.radial_mlp(graph.edge_dist) * graph.edge_mask[:, None].astype(dtype)
-        sh_edge = physical_spherical_harmonics(cfg.lmax, graph.edge_vec, normalize=True)  # (E, D)
-        pair_idx = (
-            graph.species_idx[graph.edge_src] * len(cfg.species_table)
-            + graph.species_idx[graph.edge_dst]
+        v_0_full = jnp.zeros((n_nodes, c_by_l[0], n_sectors, 1), dtype=dtype).at[:, :, 0, 0].set(
+            v0[:, : c_by_l[0]]
         )
-        rad_weights = jnp.einsum(
-            "er,ercl->ecl", radial_emb, self.edge_radial_to_l[pair_idx]
-        )  # (E, C, lmax + 1)
+        v: IrrepTuple = (v_0_full,) + tuple(
+            jnp.zeros((n_nodes, c_l, n_sectors, 2 * l + 1), dtype=dtype)
+            for l, c_l in enumerate(c_by_l[1:], start=1)
+        )
 
-        e_pos = jnp.zeros((n_edges, cfg.c_model, d_sh), dtype=dtype)
-        for l in range(cfg.lmax + 1):
-            sl = slice(l * l, (l + 1) * (l + 1))
-            e_pos = e_pos.at[:, :, sl].set(rad_weights[:, :, l : l + 1] * sh_edge[:, None, sl])
-        e_pos = e_pos * graph.edge_mask[:, None, None].astype(dtype)
-        e = jnp.stack([e_pos, jnp.zeros_like(e_pos)], axis=2)  # (E, C, 2, D)
+        # 2. Radial basis + optional smooth magnetic node/edge injection (mTACE + xDeepH)
+        radial_emb = self.radial_mlp(graph.edge_dist) * graph.edge_mask[:, None].astype(dtype)
+        if self.mag_injector is not None:
+            v_inj, radial_emb = self.mag_injector(
+                v_init=v,
+                radial_emb=radial_emb,
+                mag_moments=graph.magnetic_moments.astype(dtype),
+                species_idx=graph.species_idx,
+                edge_src=graph.edge_src,
+                edge_dst=graph.edge_dst,
+                node_mask=graph.node_mask,
+                edge_mask=graph.edge_mask,
+            )
+            assert isinstance(v_inj, tuple)
+            v = v_inj
 
-        # 3. Precompute bond-frame Wigner-D matrices once for the entire ELCT stack
-        bond_wigner_d = compute_bond_wigner_d(graph.edge_vec, cfg.lmax)
+        # 3. Zero-padding per-l edge initialization: radial basis * Y_l(r_hat) in sector 0
+        sh_edge = physical_spherical_harmonics(cfg.lmax, graph.edge_vec, normalize=True)
+        if self.edge_radial_to_l.shape[0] == 1:
+            rad_weights = jnp.einsum("er,rcl->ecl", radial_emb, self.edge_radial_to_l[0])
+        else:
+            pair_idx = (
+                graph.species_idx[graph.edge_src] * len(cfg.species_table)
+                + graph.species_idx[graph.edge_dst]
+            )
+            all_rad = jnp.einsum("er,prcl->epcl", radial_emb, self.edge_radial_to_l)
+            rad_weights = all_rad[jnp.arange(n_edges, dtype=jnp.int32), pair_idx]
 
-        # 4. Run stacked DeepH-2 / EquiformerV3 ELCT blocks
-        for block in self.blocks:
-            v, e = block(
-                v=v,
-                e=e,
+        e_mask_f = graph.edge_mask[:, None, None].astype(dtype)
+        e_list: list[Array] = []
+        for l, c_l in enumerate(c_by_l):
+            sh_l = sh_edge[:, l * l : (l + 1) * (l + 1)]
+            e_pos_l = (rad_weights[:, :c_l, l : l + 1] * sh_l[:, None, :]) * e_mask_f
+            e_l = jnp.zeros((n_edges, c_l, n_sectors, 2 * l + 1), dtype=dtype)
+            e_l = e_l.at[:, :, 0, :].set(e_pos_l)
+            e_list.append(e_l)
+        e: IrrepTuple = tuple(e_list)
+
+        # 4. Precompute per-degree J-absorbed bond-frame O(2) x Z_2^T Wigner-D blocks (zero padding!)
+        bond_wigner_d = compute_bond_wigner_d_per_l(graph.edge_vec, cfg.lmax, n_sectors=n_sectors)
+
+        # 5. Execute stacked ELCT blocks via `jax.lax.scan` (single-layer XLA compilation!)
+        dyn_blocks, static_block = eqx.partition(self.stacked_blocks, eqx.is_array)
+
+        def _scan_step(
+            carry: tuple[IrrepTuple, IrrepTuple], dyn_blk: ELCTBlock
+        ) -> tuple[tuple[IrrepTuple, IrrepTuple], None]:
+            v_curr, e_curr = carry
+            blk = eqx.combine(dyn_blk, static_block)
+            v_next, e_next = blk(
+                v=v_curr,
+                e=e_curr,
                 edge_src=graph.edge_src,
                 edge_dst=graph.edge_dst,
                 edge_dist=graph.edge_dist,
@@ -227,8 +300,12 @@ class GenerativeHModel(eqx.Module):
                 node_mask=graph.node_mask,
                 edge_mask=graph.edge_mask,
             )
+            assert isinstance(v_next, tuple) and isinstance(e_next, tuple)
+            return (v_next, e_next), None
 
-        # 5. Reconstruct Hermitian orbital blocks via Wigner-Eckart Clebsch-Gordan head
+        (v, e), _ = jax.lax.scan(_scan_step, (v, e), dyn_blocks)
+
+        # 6. Reconstruct Hermitian orbital blocks via Wigner-Eckart Clebsch-Gordan head
         return self.head(
             v=v,
             e=e,
@@ -239,4 +316,5 @@ class GenerativeHModel(eqx.Module):
             conj_edge_index=graph.conj_edge_index,
             node_mask=graph.node_mask,
             edge_mask=graph.edge_mask,
+            magnetic_moments=graph.magnetic_moments,
         )
