@@ -12,7 +12,7 @@
 - **第 3 章**：局部 $O(2)$ 标架降维、$J$-基吸收单次实矩阵乘法、零填充 `IrrepTuple`、等变 LayerNorm 与非线性激活
 - **第 4 章**：经典 Transformer / QKV 自注意力、从 `GAT` 到 `GATv2` / 局部 $O(2)$ 动态图注意力、FFN（`SwiGLU` / 双流等变 FFN）原理、双流 `ELCTBlock` 与 Wigner-Eckart 输出头
 - **第 5 章**：自旋轨道耦合（SOC）、Kramers 与磁性时间反演，以及 **3D Tetris 8 项哈密顿量全对称性实测**
-- **第 6 章（源码导读扩展）**：对照上方模型架构图 `(a)`–`(e)` 五个子面板，逐框拆解 `src/generative_h/` 真实源码与中间张量流向
+- **第 6 章（源码导读扩展）**：对照下方模型架构图 `(a)`–`(e)` 五个子面板，逐框拆解 `src/generative_h/` 真实源码与中间张量流向
 - **进阶扩展专题（[`notebooks/tutorials/dlc/`](notebooks/tutorials/dlc/)）**：
   - **DLC 1**：详解数值原子轨道（NAO 球贝塞尔限制、双 $\zeta$ 呼吸与极化基、Slater-Koster vs 多体自洽势、Hellmann-Feynman 自动微分）
   - **DLC 2**：群论与等变表示论知识大全（李代数 $\mathfrak{so}(3)$、Schur 引理群平均、子群限制 $O(3)\downarrow O(2)$ $J$-基证明、旋量 $SU(2)$ 与 Kramers 定理）
