@@ -3,9 +3,11 @@
 Synthesizes:
   1. Parity- and time-reversal-complete local `O(2) x Z_2^T` frames (`arXiv:2608.16592v2`),
   2. DeepH-2 Equivariant Local-Coordinate Transformer (`ELCTBlock`, `jax.lax.scan`-folded),
-  3. DeepH-E3 spinor Wigner-Eckart `1/2 (x) 1/2* = 0e (+) 1e` Clebsch-Gordan readout, and
+  3. DeepH-E3 spinor Wigner-Eckart `1/2 (x) 1/2* = 0e (+) 1e` Clebsch-Gordan readout,
   4. xDeepH magnetic symmetry (`G_SOC = O(3)_{space+spin} x Z_2^T` and
-     `G_non-SOC = O(3)_space x SO(3)_spin x Z_2^T`).
+     `G_non-SOC = O(3)_space x SO(3)_spin x Z_2^T`), and
+  5. Optional physics-informed reciprocal-space multipole Ewald electrostatics (`long_range=True`,
+     `HamGNN-LR` `arXiv:2603.20007` + `DeepH-Polar` `arXiv:2610.36839` + `UniTB` `arXiv:2610.36135`).
 """
 
 from __future__ import annotations
@@ -21,8 +23,9 @@ from jax import Array
 
 from generative_h.activation import ActivationMode, RadialBesselMLP
 from generative_h.elct import ELCTBlock
-from generative_h.graph import PeriodicCrystalGraph
+from generative_h.graph import PeriodicCrystalGraph, attach_reciprocal_grid
 from generative_h.heads import Mapping_or_Array, WignerEckartHamiltonianHead
+from generative_h.long_range import LongRangeElectrostaticHead
 from generative_h.magnetic import MagneticNodeEdgeInjector
 from generative_h.so2_ops import (
     IrrepTuple,
@@ -55,6 +58,11 @@ class GenerativeHConfig:
     lmax_mag: int = 2
     num_mag_radial: int = 8
     mag_cutoff: float = 5.0
+    long_range: bool = False
+    lr_k_cutoff: float = 2.5
+    lr_init_sigma: float = 2.0
+    lr_use_monopole: bool = True
+    lr_use_dipole: bool = True
 
     @property
     def n_sectors(self) -> int:
@@ -100,6 +108,27 @@ class GenerativeHConfig:
         return len(set(self.resolved_species_shells)) > 1
 
 
+def _resolve_graph_reciprocal_grid(
+    graph: PeriodicCrystalGraph, lr_k_cutoff: float
+) -> tuple[Array, Array]:
+    """Retrieve precomputed `(k_miller, k_mask)` or construct eagerly outside `jax.jit`."""
+    if graph.lattice is None or graph.cart_coords is None:
+        raise ValueError(
+            "Long-range electrostatics (`long_range=True`) requires `graph.lattice` and "
+            "`graph.cart_coords` on `PeriodicCrystalGraph`."
+        )
+    if graph.k_miller is not None and graph.k_mask is not None:
+        return graph.k_miller, graph.k_mask
+    if isinstance(graph.lattice, jax.core.Tracer):
+        raise ValueError(
+            "`PeriodicCrystalGraph.k_miller` is None inside `jax.jit`; pass `lr_k_cutoff` to "
+            "`build_periodic_graph` / `padded_for_training` or call `attach_reciprocal_grid` first."
+        )
+    g_k = attach_reciprocal_grid(graph, lr_k_cutoff)
+    assert g_k.k_miller is not None and g_k.k_mask is not None
+    return g_k.k_miller, g_k.k_mask
+
+
 class GenerativeHModel(eqx.Module):
     """`O(2) x Z_2^T` Local-Coordinate Transformer for Non-Magnetic, Magnetic & SOC Hamiltonians."""
 
@@ -110,6 +139,7 @@ class GenerativeHModel(eqx.Module):
     mag_injector: MagneticNodeEdgeInjector | None
     stacked_blocks: ELCTBlock
     head: WignerEckartHamiltonianHead
+    lr_head: LongRangeElectrostaticHead | None
 
     def __init__(
         self,
@@ -119,10 +149,14 @@ class GenerativeHModel(eqx.Module):
         key: Array,
     ) -> None:
         max_l_orb = max(l for shells in config.resolved_species_shells for l in shells)
-        min_lmax = 2 * max_l_orb + (1 if config.spinful_soc else 0)
+        min_lmax = max(
+            2 * max_l_orb + (1 if config.spinful_soc else 0),
+            1 if (config.long_range and config.lr_use_dipole) else 0,
+        )
         if config.lmax < min_lmax:
             raise ValueError(
-                f"config.lmax={config.lmax} is smaller than required {min_lmax} for shells {config.resolved_species_shells}."
+                f"config.lmax={config.lmax} is smaller than required {min_lmax} for shells "
+                f"{config.resolved_species_shells} (long_range={config.long_range})."
             )
         self.config = config
         num_species = len(config.species_table)
@@ -133,6 +167,7 @@ class GenerativeHModel(eqx.Module):
         c_max = max(c_by_l)
         c_is_uniform = _is_uniform_channels(c_by_l, c_max)
 
+        # Preserve identical PRNG split sequence when `long_range=False`
         keys = jax.random.split(key, 5 + config.num_layers)
         self.node_species_emb = jax.random.normal(
             keys[0], (num_species, c_max), dtype=dtype
@@ -194,6 +229,12 @@ class GenerativeHModel(eqx.Module):
         stacked_dyn = jax.tree_util.tree_map(lambda *xs: jnp.stack(xs, axis=0), *dyn_list)
         self.stacked_blocks = eqx.combine(stacked_dyn, stat_blk)
 
+        if config.long_range:
+            head_key, lr_key = jax.random.split(keys[-1])
+        else:
+            head_key = keys[-1]
+            lr_key = None
+
         self.head = WignerEckartHamiltonianHead(
             shell_ls=config.shell_ls,
             lmax=config.lmax,
@@ -204,8 +245,25 @@ class GenerativeHModel(eqx.Module):
             spinful_soc=config.spinful_soc,
             magnetic=config.magnetic,
             dtype=dtype,
-            key=keys[-1],
+            key=head_key,
         )
+
+        if config.long_range:
+            assert lr_key is not None
+            self.lr_head = LongRangeElectrostaticHead(
+                num_species=num_species,
+                lmax=config.lmax,
+                c_model=c_max,
+                species_orbital_dims=config.species_orbital_dims,
+                channels_by_l=c_by_l,
+                use_monopole=config.lr_use_monopole,
+                use_dipole=config.lr_use_dipole,
+                init_sigma=config.lr_init_sigma,
+                dtype=dtype,
+                key=lr_key,
+            )
+        else:
+            self.lr_head = None
 
     @property
     def blocks(self) -> tuple[ELCTBlock, ...]:
@@ -221,8 +279,8 @@ class GenerativeHModel(eqx.Module):
         new_onsite = self.head.onsite_ls0_even.with_initialized_scalar_bias(mean_onsite_blocks)
         return eqx.tree_at(lambda m: m.head.onsite_ls0_even, self, new_onsite)
 
-    def __call__(self, graph: PeriodicCrystalGraph) -> tuple[Array, Array]:
-        """Predict Hermitian `(H_onsite, H_offsite)` blocks in eV for a `PeriodicCrystalGraph`."""
+    def encode_features(self, graph: PeriodicCrystalGraph) -> tuple[IrrepTuple, IrrepTuple]:
+        """Run local equivariant message passing and return final `(v, e)` per-degree tuples."""
         cfg = self.config
         dtype = self.node_species_emb.dtype
         n_sectors = cfg.n_sectors
@@ -304,9 +362,33 @@ class GenerativeHModel(eqx.Module):
             return (v_next, e_next), None
 
         (v, e), _ = jax.lax.scan(_scan_step, (v, e), dyn_blocks)
+        return v, e
 
-        # 6. Reconstruct Hermitian orbital blocks via Wigner-Eckart Clebsch-Gordan head
-        return self.head(
+    def predict_electrostatics(
+        self, graph: PeriodicCrystalGraph
+    ) -> tuple[Array, Array, Array | None]:
+        """Inspect learned `(phi_ev, q_neutral, p_cart)` from the reciprocal multipole Ewald head."""
+        if self.lr_head is None:
+            raise ValueError("`predict_electrostatics` requires `config.long_range=True`.")
+        k_miller, k_mask = _resolve_graph_reciprocal_grid(graph, self.config.lr_k_cutoff)
+        assert graph.lattice is not None and graph.cart_coords is not None
+        v, _ = self.encode_features(graph)
+        return self.lr_head.compute_site_potentials(
+            v=v,
+            species_idx=graph.species_idx,
+            lattice=graph.lattice,
+            cart_coords=graph.cart_coords,
+            k_miller=k_miller,
+            k_mask=k_mask,
+            node_mask=graph.node_mask,
+        )
+
+    def __call__(self, graph: PeriodicCrystalGraph) -> tuple[Array, Array]:
+        """Predict Hermitian `(H_onsite, H_offsite)` blocks in eV for a `PeriodicCrystalGraph`."""
+        v, e = self.encode_features(graph)
+
+        # 6. Short-range Hermitian orbital blocks via Wigner-Eckart Clebsch-Gordan head
+        h_on, h_off = self.head(
             v=v,
             e=e,
             species_idx=graph.species_idx,
@@ -318,3 +400,31 @@ class GenerativeHModel(eqx.Module):
             edge_mask=graph.edge_mask,
             magnetic_moments=graph.magnetic_moments,
         )
+
+        # 7. Optional physics-informed reciprocal-space multipole Ewald electrostatic correction
+        if self.lr_head is not None:
+            k_miller, k_mask = _resolve_graph_reciprocal_grid(graph, self.config.lr_k_cutoff)
+            assert graph.lattice is not None and graph.cart_coords is not None
+            h_lr_on, h_lr_off = self.lr_head(
+                v=v,
+                species_idx=graph.species_idx,
+                edge_src=graph.edge_src,
+                edge_dst=graph.edge_dst,
+                lattice=graph.lattice,
+                cart_coords=graph.cart_coords,
+                k_miller=k_miller,
+                k_mask=k_mask,
+                node_mask=graph.node_mask,
+                edge_mask=graph.edge_mask,
+                s_onsite=graph.s_onsite,
+                s_offsite=graph.s_offsite,
+                out_dtype=h_on.dtype,
+            )
+            h_on = h_on + h_lr_on
+            h_off = h_off + h_lr_off
+            h_on = 0.5 * (h_on + jnp.conj(jnp.swapaxes(h_on, -1, -2)))
+            h_off = 0.5 * (
+                h_off + jnp.conj(jnp.swapaxes(h_off[graph.conj_edge_index], -1, -2))
+            )
+
+        return h_on, h_off

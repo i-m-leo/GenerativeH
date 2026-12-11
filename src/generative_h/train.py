@@ -1,5 +1,6 @@
 """JIT-compiled Optax training & evaluation engine for `GenerativeHModel` with `jax.vmap`
-mini-batching within static shape buckets.
+mini-batching within static shape buckets (including static reciprocal Ewald buckets and optional
+overlap-proportional `mu * S` gauge-invariant loss alignment).
 """
 
 from __future__ import annotations
@@ -17,8 +18,9 @@ import numpy as np
 import optax
 from jax import Array
 
-from generative_h.graph import PeriodicCrystalGraph
+from generative_h.graph import PeriodicCrystalGraph, _cast_overlap_array
 from generative_h.io.abacus import AbacusSample
+from generative_h.long_range import enumerate_reciprocal_half_space
 from generative_h.model import GenerativeHModel
 
 SchedulerMode = Literal["cosine", "plateau"]
@@ -37,6 +39,7 @@ class TrainConfig:
     huber_delta: float = 0.05
     mae_loss_weight: float = 0.35
     onsite_loss_weight: float = 0.0
+    gauge_align_overlap: bool = False
     scheduler: SchedulerMode = "cosine"
     lr_factor: float = 0.5
     lr_patience: int = 5
@@ -103,6 +106,12 @@ def select_shape_bucket(
     return max(n_real + 1, buckets[-1][0]), max(e_real + 1, buckets[-1][1])
 
 
+def _aligned_max_k(lattice: np.ndarray, lr_k_cutoff: float, align: int = 32) -> int:
+    """Round reciprocal positive-half-space vector count up to a static multiple for `jax.jit`."""
+    mk = int(enumerate_reciprocal_half_space(lattice, lr_k_cutoff).shape[0])
+    return max(16, ((max(mk, 1) + align - 1) // align) * align)
+
+
 def compute_species_mean_onsite(
     samples: Sequence[AbacusSample],
     species_table: Sequence[int] = (6,),
@@ -148,6 +157,36 @@ def compute_species_mean_onsite(
     return sums
 
 
+def optimal_overlap_gauge_shift(
+    delta_on: Array,
+    delta_off: Array,
+    s_on: Array,
+    s_off: Array,
+    n_mask_full: Array,
+    e_mask_full: Array,
+) -> Array:
+    """Compute optimal real energy-reference shift `c_H` minimizing `||delta_H - c_H S||_F^2`.
+
+    Implements gauge-invariant supervision (`DeepH-Polar` Eq. 20, `arXiv:2610.36839`;
+    `UniTB` Eq. S9, `arXiv:2610.36135`) removing arbitrary DFT `G = 0` potential reference offsets.
+    """
+    r_dt = n_mask_full.dtype
+    s_on_m = s_on * n_mask_full
+    s_off_m = s_off * e_mask_full
+    d_on_m = delta_on * n_mask_full
+    d_off_m = delta_off * e_mask_full
+
+    num = jnp.sum(jnp.real(jnp.conj(s_on_m) * d_on_m)) + jnp.sum(
+        jnp.real(jnp.conj(s_off_m) * d_off_m)
+    )
+    den = (
+        jnp.sum(jnp.real(jnp.conj(s_on_m) * s_on_m))
+        + jnp.sum(jnp.real(jnp.conj(s_off_m) * s_off_m))
+        + jnp.asarray(1e-12, dtype=r_dt)
+    )
+    return (num / den).astype(r_dt)
+
+
 def hamiltonian_loss(
     model: GenerativeHModel,
     graph: PeriodicCrystalGraph,
@@ -156,6 +195,7 @@ def hamiltonian_loss(
     huber_delta: float = 0.05,
     mae_weight: float = 0.35,
     onsite_loss_weight: float = 0.0,
+    gauge_align_overlap: bool = False,
 ) -> tuple[Array, tuple[Array, Array]]:
     """Masked Huber + L1 Hamiltonian block loss over valid (non-padded) nodes and edges."""
     pred_on, pred_off = model(graph)
@@ -182,8 +222,22 @@ def hamiltonian_loss(
         n_mask_full = jnp.broadcast_to(n_mask, pred_on.shape)
         e_mask_full = jnp.broadcast_to(e_mask, pred_off.shape)
 
-    diff_on = jnp.abs(pred_on - target_onsite) * n_mask_full
-    diff_off = jnp.abs(pred_off - target_offsite) * e_mask_full
+    raw_on = pred_on - target_onsite
+    raw_off = pred_off - target_offsite
+    if gauge_align_overlap and graph.s_onsite is not None and graph.s_offsite is not None:
+        c_shift = optimal_overlap_gauge_shift(
+            raw_on,
+            raw_off,
+            graph.s_onsite.astype(pred_on.dtype),
+            graph.s_offsite.astype(pred_off.dtype),
+            n_mask_full,
+            e_mask_full,
+        )
+        raw_on = raw_on - c_shift.astype(pred_on.dtype) * graph.s_onsite.astype(pred_on.dtype)
+        raw_off = raw_off - c_shift.astype(pred_off.dtype) * graph.s_offsite.astype(pred_off.dtype)
+
+    diff_on = jnp.abs(raw_on) * n_mask_full
+    diff_off = jnp.abs(raw_off) * e_mask_full
 
     r_dt = n_mask.dtype
     n_valid_entries = jnp.maximum(jnp.sum(n_mask_full), jnp.ones((), dtype=r_dt))
@@ -224,10 +278,11 @@ def batched_hamiltonian_loss(
     huber_delta: float = 0.05,
     mae_weight: float = 0.35,
     onsite_loss_weight: float = 0.0,
+    gauge_align_overlap: bool = False,
 ) -> tuple[Array, tuple[Array, Array]]:
     """Vectorized `jax.vmap` mini-batch loss normalized over valid (non-dummy) batch items."""
     losses, (maes_on, maes_off) = jax.vmap(
-        hamiltonian_loss, in_axes=(None, 0, 0, 0, None, None, None)
+        hamiltonian_loss, in_axes=(None, 0, 0, 0, None, None, None, None)
     )(
         model,
         batched_graph,
@@ -236,6 +291,7 @@ def batched_hamiltonian_loss(
         huber_delta,
         mae_weight,
         onsite_loss_weight,
+        gauge_align_overlap,
     )
     w = sample_weights.astype(losses.dtype)
     denom = jnp.maximum(jnp.sum(w), jnp.ones((), dtype=losses.dtype))
@@ -259,6 +315,8 @@ def _make_zero_masked_item(
             jnp.zeros_like(g.magnetic_moments),
         ),
     )
+    if g_zero.k_mask is not None:
+        g_zero = eqx.tree_at(lambda x: x.k_mask, g_zero, jnp.zeros_like(g_zero.k_mask))
     return g_zero, jnp.zeros_like(y_on), jnp.zeros_like(y_off)
 
 
@@ -275,24 +333,60 @@ def predict_sample(
     """Predict unpadded `(pred_onsite, pred_offsite)` numpy arrays for one crystal sample."""
     n_real = sample.h_onsite.shape[0]
     e_real = sample.h_offsite.shape[0]
+    lr_k_cut = model.config.lr_k_cutoff if model.config.long_range else None
+    max_k = (
+        _aligned_max_k(sample.structure.lattice, model.config.lr_k_cutoff)
+        if model.config.long_range
+        else None
+    )
+    m_dt = model.node_species_emb.dtype
+
     if jit_eval_fn is not None:
         if padded_graph is not None:
             p_graph = padded_graph
         elif buckets is not None:
             bn, be = select_shape_bucket(buckets, n_real, e_real)
             p_graph, _, _ = sample.padded_for_training(
-                bn, be, model.config.cutoff, dtype=model.node_species_emb.dtype
+                bn,
+                be,
+                model.config.cutoff,
+                dtype=m_dt,
+                lr_k_cutoff=lr_k_cut,
+                max_k=max_k,
             )
         elif max_nodes is not None and max_edges is not None:
             p_graph, _, _ = sample.padded_for_training(
-                max_nodes, max_edges, model.config.cutoff, dtype=model.node_species_emb.dtype
+                max_nodes,
+                max_edges,
+                model.config.cutoff,
+                dtype=m_dt,
+                lr_k_cutoff=lr_k_cut,
+                max_k=max_k,
             )
         else:
-            p_graph = sample.graph
+            p_graph, _, _ = sample.padded_for_training(
+                n_real,
+                e_real,
+                model.config.cutoff,
+                dtype=m_dt,
+                lr_k_cutoff=lr_k_cut,
+                max_k=max_k,
+            )
         pred_on_p, pred_off_p = jit_eval_fn(model, p_graph)
         return np.asarray(pred_on_p)[:n_real], np.asarray(pred_off_p)[:e_real]
 
-    pred_on_j, pred_off_j = model(sample.graph)
+    g_eager = sample.graph
+    if g_eager.s_onsite is None or g_eager.s_offsite is None:
+        g_eager = eqx.tree_at(
+            lambda g: (g.s_onsite, g.s_offsite),
+            g_eager,
+            (
+                _cast_overlap_array(sample.s_onsite, m_dt),
+                _cast_overlap_array(sample.s_offsite, m_dt),
+            ),
+            is_leaf=lambda x: x is None,
+        )
+    pred_on_j, pred_off_j = model(g_eager)
     return np.asarray(pred_on_j), np.asarray(pred_off_j)
 
 
@@ -305,6 +399,7 @@ def evaluate_samples(
     max_nodes: int | None = None,
     max_edges: int | None = None,
     padded_graphs: Sequence[PeriodicCrystalGraph] | None = None,
+    gauge_align_overlap: bool = False,
 ) -> EvaluationMetrics:
     """Compute exact unpadded on-site, off-site, overall MAE/RMSE, and max error (in meV)."""
     abs_on_list: list[np.ndarray] = []
@@ -322,8 +417,46 @@ def evaluate_samples(
             max_edges=max_edges,
             padded_graph=p_g,
         )
-        err_on = np.abs(pred_on - s.h_onsite)
-        err_off = np.abs(pred_off - s.h_offsite)
+        raw_on = pred_on - s.h_onsite
+        raw_off = pred_off - s.h_offsite
+
+        if gauge_align_overlap:
+            if model.config.is_heterogeneous_basis:
+                spin_fac = 2 if s.spinful else 1
+                site_d = [
+                    spin_fac * sum(2 * l + 1 for l in s.element_orbitals[int(z)])
+                    for z in s.structure.atomic_numbers
+                ]
+                num, den = 0.0, 1e-12
+                for ia, di in enumerate(site_d):
+                    s_sub = s.s_onsite[ia, :di, :di]
+                    d_sub = raw_on[ia, :di, :di]
+                    num += float(np.sum(np.real(np.conj(s_sub) * d_sub)))
+                    den += float(np.sum(np.abs(s_sub) ** 2))
+                src_np = np.asarray(s.graph.edge_src)
+                dst_np = np.asarray(s.graph.edge_dst)
+                for e_i in range(len(src_np)):
+                    di, dj = site_d[int(src_np[e_i])], site_d[int(dst_np[e_i])]
+                    s_sub = s.s_offsite[e_i, :di, :dj]
+                    d_sub = raw_off[e_i, :di, :dj]
+                    num += float(np.sum(np.real(np.conj(s_sub) * d_sub)))
+                    den += float(np.sum(np.abs(s_sub) ** 2))
+                c_shift = num / den
+            else:
+                num = float(np.sum(np.real(np.conj(s.s_onsite) * raw_on))) + float(
+                    np.sum(np.real(np.conj(s.s_offsite) * raw_off))
+                )
+                den = (
+                    float(np.sum(np.abs(s.s_onsite) ** 2))
+                    + float(np.sum(np.abs(s.s_offsite) ** 2))
+                    + 1e-12
+                )
+                c_shift = num / den
+            raw_on = raw_on - c_shift * s.s_onsite
+            raw_off = raw_off - c_shift * s.s_offsite
+
+        err_on = np.abs(raw_on)
+        err_off = np.abs(raw_off)
         if model.config.is_heterogeneous_basis:
             spin_fac = 2 if s.spinful else 1
             site_d = [
@@ -446,19 +579,48 @@ def train_generative_h(
     cutoff = model.config.cutoff
     m_dtype = model.node_species_emb.dtype
     req_batch_size = max(1, int(train_cfg.batch_size))
+    lr_k_cut = model.config.lr_k_cutoff if model.config.long_range else None
+
+    bucket_max_k: dict[tuple[int, int], int | None] = {b: None for b in buckets}
+    if model.config.long_range:
+        max_k_raw: dict[tuple[int, int], int] = {b: 1 for b in buckets}
+        for s in all_pool:
+            b_key = select_shape_bucket(buckets, s.h_onsite.shape[0], s.h_offsite.shape[0])
+            mk = int(
+                enumerate_reciprocal_half_space(
+                    s.structure.lattice, model.config.lr_k_cutoff
+                ).shape[0]
+            )
+            max_k_raw[b_key] = max(max_k_raw.get(b_key, 1), mk, 1)
+        for b_key, mk in max_k_raw.items():
+            bucket_max_k[b_key] = mk
 
     bucket_groups: dict[tuple[int, int], list[tuple[PeriodicCrystalGraph, Array, Array]]] = {}
     for s in train_samples:
         b_key = select_shape_bucket(buckets, s.h_onsite.shape[0], s.h_offsite.shape[0])
         bucket_groups.setdefault(b_key, []).append(
-            s.padded_for_training(b_key[0], b_key[1], cutoff, dtype=m_dtype)
+            s.padded_for_training(
+                b_key[0],
+                b_key[1],
+                cutoff,
+                dtype=m_dtype,
+                lr_k_cutoff=lr_k_cut,
+                max_k=bucket_max_k.get(b_key),
+            )
         )
 
     eval_pool = val_samples if val_samples else train_samples
     padded_val_graphs = []
     for s in eval_pool:
-        bn, be = select_shape_bucket(buckets, s.h_onsite.shape[0], s.h_offsite.shape[0])
-        pg, _, _ = s.padded_for_training(bn, be, cutoff, dtype=m_dtype)
+        b_key = select_shape_bucket(buckets, s.h_onsite.shape[0], s.h_offsite.shape[0])
+        pg, _, _ = s.padded_for_training(
+            b_key[0],
+            b_key[1],
+            cutoff,
+            dtype=m_dtype,
+            lr_k_cutoff=lr_k_cut,
+            max_k=bucket_max_k.get(b_key),
+        )
         padded_val_graphs.append(pg)
 
     steps_per_epoch = sum(
@@ -522,6 +684,7 @@ def train_generative_h(
             train_cfg.huber_delta,
             train_cfg.mae_loss_weight,
             train_cfg.onsite_loss_weight,
+            train_cfg.gauge_align_overlap,
         )
         updates, new_state = optimizer.update(grads, state, eqx.filter(m, eqx.is_inexact_array))
         new_m = eqx.apply_updates(m, updates)
@@ -602,6 +765,7 @@ def train_generative_h(
                 eval_pool,
                 jit_eval_fn=_eval_forward,
                 padded_graphs=padded_val_graphs,
+                gauge_align_overlap=train_cfg.gauge_align_overlap,
             )
             if val_metrics.overall_mae_mev < best_val_mae:
                 best_val_mae = val_metrics.overall_mae_mev

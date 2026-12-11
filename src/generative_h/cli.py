@@ -137,6 +137,31 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--num-mag-radial", type=int, default=8)
     parser.add_argument("--mag-cutoff", type=float, default=5.0)
 
+    # Long-range reciprocal-space multipole Ewald electrostatics flags
+    parser.add_argument(
+        "--long-range",
+        action="store_true",
+        help="Enable reciprocal-space multipole (monopole + dipole) Ewald electrostatic Hamiltonian correction.",
+    )
+    parser.add_argument(
+        "--lr-k-cutoff",
+        type=float,
+        default=2.5,
+        help="Reciprocal-space spherical wavevector cutoff G_c in Angstrom^{-1} (default: 2.5).",
+    )
+    parser.add_argument(
+        "--lr-init-sigma",
+        type=float,
+        default=2.0,
+        help="Initial Gaussian smearing width sigma in Angstrom for reciprocal Ewald summation (default: 2.0).",
+    )
+    parser.add_argument(
+        "--lr-multipoles",
+        choices=["both", "monopole", "dipole"],
+        default="both",
+        help="Active latent multipole sources in the long-range head: 'both' (0eE + 1oE), 'monopole', or 'dipole'.",
+    )
+
     # Optimization & scheduling hyperparameters
     parser.add_argument("--epochs", type=int, default=350)
     parser.add_argument(
@@ -156,6 +181,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=float,
         default=0.0,
         help="Explicit weight for balanced on-site vs off-site loss (>0 enables separate mean balance).",
+    )
+    parser.add_argument(
+        "--gauge-align-overlap",
+        action="store_true",
+        help="Remove optimal uniform energy shift c_H * S in loss & evaluation (DeepH-Polar / UniTB gauge invariance).",
     )
     parser.add_argument("--scheduler", choices=["cosine", "plateau"], default="cosine")
     parser.add_argument("--lr-factor", type=float, default=0.5)
@@ -253,8 +283,14 @@ def main(argv: list[str] | None = None) -> dict:
         train_samples, args.spinful_soc, args.magnetic
     )
 
+    lr_use_monopole = args.lr_multipoles in ("both", "monopole")
+    lr_use_dipole = args.lr_multipoles in ("both", "dipole")
+
     max_l_orb = max(l for shells in species_shell_ls for l in shells)
-    min_lmax = 2 * max_l_orb + (1 if spinful_soc else 0)
+    min_lmax = max(
+        2 * max_l_orb + (1 if spinful_soc else 0),
+        1 if (args.long_range and lr_use_dipole) else 0,
+    )
     lmax = min_lmax if args.lmax is None else int(args.lmax)
 
     channels_by_l = (
@@ -281,6 +317,11 @@ def main(argv: list[str] | None = None) -> dict:
         lmax_mag=args.lmax_mag,
         num_mag_radial=args.num_mag_radial,
         mag_cutoff=args.mag_cutoff,
+        long_range=args.long_range,
+        lr_k_cutoff=args.lr_k_cutoff,
+        lr_init_sigma=args.lr_init_sigma,
+        lr_use_monopole=lr_use_monopole,
+        lr_use_dipole=lr_use_dipole,
     )
     model = GenerativeHModel(model_cfg, dtype=dtype, key=jax.random.PRNGKey(2026 + args.seed))
 
@@ -293,9 +334,9 @@ def main(argv: list[str] | None = None) -> dict:
     )
     print(
         f"GenerativeHModel initialized (species={species_table}, shells={shell_ls}, "
-        f"soc={spinful_soc}, magnetic={magnetic}, sectors={model_cfg.n_sectors}, "
-        f"mode={args.activation_mode!r}, lmax={lmax}, c_model={model_cfg.resolved_c_model}, "
-        f"channels_by_l={model_cfg.resolved_channels_by_l}, "
+        f"soc={spinful_soc}, magnetic={magnetic}, long_range={args.long_range}, "
+        f"sectors={model_cfg.n_sectors}, mode={args.activation_mode!r}, lmax={lmax}, "
+        f"c_model={model_cfg.resolved_c_model}, channels_by_l={model_cfg.resolved_channels_by_l}, "
         f"layers={args.num_layers}, trainable_params={trainable_params:,}).",
         flush=True,
     )
@@ -311,6 +352,7 @@ def main(argv: list[str] | None = None) -> dict:
         huber_delta=args.huber_delta,
         mae_loss_weight=args.mae_loss_weight,
         onsite_loss_weight=args.onsite_loss_weight,
+        gauge_align_overlap=args.gauge_align_overlap,
         scheduler=args.scheduler,
         lr_factor=args.lr_factor,
         lr_patience=args.lr_patience,
@@ -335,12 +377,24 @@ def main(argv: list[str] | None = None) -> dict:
     )
 
     val_metrics = (
-        evaluate_samples(trained_model, val_samples, jit_eval_fn=_jit_eval, buckets=eval_buckets)
+        evaluate_samples(
+            trained_model,
+            val_samples,
+            jit_eval_fn=_jit_eval,
+            buckets=eval_buckets,
+            gauge_align_overlap=args.gauge_align_overlap,
+        )
         if val_samples
         else None
     )
     test_metrics = (
-        evaluate_samples(trained_model, test_samples, jit_eval_fn=_jit_eval, buckets=eval_buckets)
+        evaluate_samples(
+            trained_model,
+            test_samples,
+            jit_eval_fn=_jit_eval,
+            buckets=eval_buckets,
+            gauge_align_overlap=args.gauge_align_overlap,
+        )
         if test_samples
         else val_metrics
     )
@@ -368,6 +422,11 @@ def main(argv: list[str] | None = None) -> dict:
         "species_shell_ls": [list(s) for s in species_shell_ls],
         "spinful_soc": spinful_soc,
         "magnetic": magnetic,
+        "long_range": args.long_range,
+        "lr_k_cutoff": args.lr_k_cutoff,
+        "lr_init_sigma": args.lr_init_sigma,
+        "lr_multipoles": args.lr_multipoles,
+        "gauge_align_overlap": args.gauge_align_overlap,
         "n_sectors": model_cfg.n_sectors,
         "activation_mode": args.activation_mode,
         "c_model": model_cfg.resolved_c_model,

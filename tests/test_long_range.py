@@ -1,0 +1,524 @@
+"""Physics & symmetry verification suite for reciprocal-space multipole Ewald electrostatics:
+  1. Exact rock-salt NaCl Madelung constant (`1.747564594633`) and `sigma`-split independence.
+  2. Exact analytical Gaussian-smeared point-dipole potential & polar superlattice linear ramp.
+  3. Full `O(3)` (rotation + improper inversion) equivariance, continuous translation & Bravais
+     lattice-wrapping invariance, Hermiticity, and static `(max_nodes, max_edges, max_k)` padding.
+  4. Exact `2 x 1 x 1` supercell intensive replication invariance (`1/Omega` volume consistency).
+  5. Complex spinor SOC + magnetic time-reversal covariance `T H(m) T^{-1} == H(-m)`.
+  6. Gauge-aligned `mu * S` loss invariance, `jax.vmap` bucketed JIT gradients, & strain autodiff.
+"""
+
+from __future__ import annotations
+
+import math
+from pathlib import Path
+
+import equinox as eqx
+import jax
+import jax.numpy as jnp
+import numpy as np
+from scipy.spatial.transform import Rotation
+from scipy.special import erf, erfc
+
+from generative_h.graph import (
+    CrystalStructure,
+    attach_reciprocal_grid,
+    build_periodic_graph,
+    enumerate_lattice_translations,
+    pad_periodic_graph,
+)
+from generative_h.io.abacus import load_sample_auto
+from generative_h.long_range import (
+    COULOMB_KE_EV_ANG,
+    compute_ewald_long_range_potential,
+    enumerate_reciprocal_half_space,
+)
+from generative_h.model import GenerativeHConfig, GenerativeHModel
+from generative_h.symmetry import (
+    SpinorSOCConverter,
+    physical_spherical_harmonics,
+    physical_wigner_d,
+)
+from generative_h.train import _make_zero_masked_item, batched_hamiltonian_loss, hamiltonian_loss
+
+jax.config.update("jax_enable_x64", True)
+
+DATASET_EQ_DIR = (
+    Path(__file__).resolve().parents[1] / "data" / "graphene_abacus_16" / "test_00_equilibrium"
+)
+
+
+def _polar_heterobilayer_structure() -> CrystalStructure:
+    """Non-centrosymmetric distorted Mo-Te-like polar bilayer cell (`Z = 42, 52` surrogate)."""
+    a = 3.52
+    lattice = np.array(
+        [[a, 0.03, 0.0], [-0.48 * a, 0.87 * a, 0.02], [0.0, 0.0, 18.0]],
+        dtype=np.float64,
+    )
+    cart = np.array(
+        [
+            [0.02, -0.01, 6.20],
+            [0.10, a / math.sqrt(3.0) + 0.04, 7.95],
+            [0.35, 0.28, 11.40],
+        ],
+        dtype=np.float64,
+    )
+    return CrystalStructure(
+        lattice=lattice,
+        atomic_numbers=np.array([42, 52, 52], dtype=np.int32),
+        cart_coords=cart,
+    )
+
+
+def _synthetic_covariant_overlap(
+    graph, shell_ls_by_sp: tuple[tuple[int, ...], ...], d_max: int
+) -> tuple[jnp.ndarray, jnp.ndarray]:
+    """Construct an exact O(3)-covariant Hermitian overlap matrix `(s_onsite, s_offsite)` for tests."""
+    n_nodes = int(graph.species_idx.shape[0])
+    n_edges = int(graph.edge_src.shape[0])
+    sp_dims = [sum(2 * l + 1 for l in s) for s in shell_ls_by_sp]
+
+    s_on = np.zeros((n_nodes, d_max, d_max), dtype=np.float64)
+    for i in range(n_nodes):
+        if not bool(graph.node_mask[i]):
+            continue
+        di = sp_dims[int(graph.species_idx[i])]
+        s_on[i, :di, :di] = np.eye(di, dtype=np.float64)
+
+    max_l = max(l for s in shell_ls_by_sp for l in s)
+    sh = np.asarray(physical_spherical_harmonics(max_l, graph.edge_vec, normalize=True))
+
+    def _site_vec(e_idx: int, shells: tuple[int, ...]) -> np.ndarray:
+        parts = [sh[e_idx, l * l : (l + 1) * (l + 1)] for l in shells]
+        return np.concatenate(parts, axis=0)
+
+    s_off_raw = np.zeros((n_edges, d_max, d_max), dtype=np.float64)
+    for e in range(n_edges):
+        if not bool(graph.edge_mask[e]):
+            continue
+        si = int(graph.species_idx[int(graph.edge_src[e])])
+        sj = int(graph.species_idx[int(graph.edge_dst[e])])
+        vi = _site_vec(e, shell_ls_by_sp[si])
+        vj_signs = np.concatenate(
+            [np.full(2 * l + 1, (-1.0) ** l) for l in shell_ls_by_sp[sj]], axis=0
+        )
+        vj = _site_vec(e, shell_ls_by_sp[sj]) * vj_signs
+        decay = 0.18 * math.exp(-0.45 * float(graph.edge_dist[e]))
+        s_off_raw[e, : len(vi), : len(vj)] = decay * np.outer(vi, vj)
+
+    conj = np.asarray(graph.conj_edge_index)
+    s_off = 0.5 * (s_off_raw + np.swapaxes(s_off_raw[conj], -1, -2))
+    return jnp.asarray(s_on), jnp.asarray(s_off)
+
+
+def test_ewald_nacl_madelung_constant_and_sigma_independence() -> None:
+    """Verify reciprocal Ewald potential + erfc partner reproduces NaCl Madelung constant to 1e-11."""
+    a = 5.64
+    d_nn = 0.5 * a
+    lattice = np.array(
+        [[0.0, d_nn, d_nn], [d_nn, 0.0, d_nn], [d_nn, d_nn, 0.0]],
+        dtype=np.float64,
+    )
+    coords = np.array([[0.0, 0.0, 0.0], [d_nn, d_nn, d_nn]], dtype=np.float64)
+    charges = np.array([1.0, -1.0], dtype=np.float64)
+    node_mask = jnp.ones((2,), dtype=bool)
+
+    madelung_exact = 1.7475645946331822
+    expected_phi_na = +COULOMB_KE_EV_ANG * madelung_exact / d_nn
+
+    totals = []
+    for sigma in (0.95, 1.55):
+        k_cut = 14.0 / sigma
+        r_cut = 11.0 * sigma
+        k_miller = enumerate_reciprocal_half_space(lattice, k_cut)
+        phi_lr = np.asarray(
+            compute_ewald_long_range_potential(
+                lattice=jnp.asarray(lattice),
+                cart_coords=jnp.asarray(coords),
+                charges=jnp.asarray(charges),
+                dipoles=None,
+                k_miller=jnp.asarray(k_miller),
+                k_mask=jnp.ones((len(k_miller),), dtype=bool),
+                node_mask=node_mask,
+                sigma=sigma,
+                subtract_self_potential=True,
+            )
+        )
+
+        shifts = enumerate_lattice_translations(lattice, r_cut)
+        shift_vecs = shifts @ lattice
+        phi_sr_na = 0.0
+        for j in range(2):
+            vecs = coords[j] + shift_vecs - coords[0]
+            dists = np.linalg.norm(vecs, axis=-1)
+            valid = (dists > 1e-12) & (dists <= r_cut)
+            r_v = dists[valid]
+            phi_sr_na += float(
+                -COULOMB_KE_EV_ANG
+                * charges[j]
+                * np.sum(erfc(r_v / (math.sqrt(2.0) * sigma)) / r_v)
+            )
+
+        phi_tot_na = float(phi_lr[0]) + phi_sr_na
+        phi_tot_cl = float(phi_lr[1]) - phi_sr_na
+        totals.append(phi_tot_na)
+        np.testing.assert_allclose(phi_tot_na, expected_phi_na, rtol=1e-11, atol=1e-11)
+        np.testing.assert_allclose(phi_tot_cl, -expected_phi_na, rtol=1e-11, atol=1e-11)
+
+    np.testing.assert_allclose(totals[0], totals[1], rtol=1e-11, atol=1e-11)
+
+
+def test_ewald_gaussian_dipole_field_and_polar_superlattice_linear_ramp() -> None:
+    """Verify analytical Gaussian-dipole potential & linear interior ramp in a polar superlattice."""
+    box_l = 36.0
+    sigma = 1.6
+    pz = 0.45
+    z_probe = 3.2
+    lattice = np.diag([box_l, box_l, box_l])
+    coords = np.array([[0.0, 0.0, 0.0], [0.0, 0.0, z_probe]], dtype=np.float64)
+    charges = jnp.zeros((2,), dtype=jnp.float64)
+    dipoles = jnp.array([[0.0, 0.0, pz], [0.0, 0.0, 0.0]], dtype=np.float64)
+    k_miller = enumerate_reciprocal_half_space(lattice, k_cutoff=9.0)
+
+    phi = np.asarray(
+        compute_ewald_long_range_potential(
+            lattice=jnp.asarray(lattice),
+            cart_coords=jnp.asarray(coords),
+            charges=charges,
+            dipoles=dipoles,
+            k_miller=jnp.asarray(k_miller),
+            k_mask=jnp.ones((len(k_miller),), dtype=bool),
+            node_mask=jnp.ones((2,), dtype=bool),
+            sigma=sigma,
+        )
+    )
+    u = z_probe / (math.sqrt(2.0) * sigma)
+    radial_fac = erf(u) - (2.0 / math.sqrt(math.pi)) * u * math.exp(-(u * u))
+    phi_inf = -COULOMB_KE_EV_ANG * (pz * z_probe / (z_probe**3)) * radial_fac
+    phi_pbc_image = +COULOMB_KE_EV_ANG * (4.0 * math.pi * pz * z_probe) / (3.0 * (box_l**3))
+    np.testing.assert_allclose(phi[1], phi_inf + phi_pbc_image, atol=1e-4)
+
+    n_layers = 16
+    dz = 3.2
+    lz = n_layers * dz
+    lat_sl = np.diag([3.5, 3.5, lz])
+    z_pos = (np.arange(n_layers, dtype=np.float64) + 0.5) * dz
+    coords_sl = np.stack([np.zeros(n_layers), np.zeros(n_layers), z_pos], axis=-1)
+    p_sl = np.zeros((n_layers, 3), dtype=np.float64)
+    p_sl[: n_layers // 2, 2] = +0.25
+    p_sl[n_layers // 2 :, 2] = -0.25
+    km_sl = enumerate_reciprocal_half_space(lat_sl, k_cutoff=4.0)
+
+    phi_sl = np.asarray(
+        compute_ewald_long_range_potential(
+            lattice=jnp.asarray(lat_sl),
+            cart_coords=jnp.asarray(coords_sl),
+            charges=jnp.zeros((n_layers,), dtype=jnp.float64),
+            dipoles=jnp.asarray(p_sl),
+            k_miller=jnp.asarray(km_sl),
+            k_mask=jnp.ones((len(km_sl),), dtype=bool),
+            node_mask=jnp.ones((n_layers,), dtype=bool),
+            sigma=1.8,
+        )
+    )
+    interior_diffs = np.diff(phi_sl[2:6])
+    assert np.all(interior_diffs < -0.05)
+    np.testing.assert_allclose(interior_diffs, interior_diffs[0], rtol=2e-2)
+
+
+def test_long_range_model_o3_equivariance_translation_wrapping_padding_and_supercell() -> None:
+    """Verify O(3) equivariance, translation, lattice wrapping, padding, & 2x1x1 supercell invariance."""
+    shells = ((0, 1, 2), (0, 1))
+    cfg = GenerativeHConfig(
+        shell_ls=(0, 1, 2),
+        species_table=(42, 52),
+        species_shell_ls=shells,
+        lmax=4,
+        c_model=8,
+        num_layers=2,
+        num_heads=2,
+        ffn_hidden=12,
+        cutoff=4.4,
+        long_range=True,
+        lr_k_cutoff=2.4,
+        lr_init_sigma=1.8,
+    )
+    model = GenerativeHModel(cfg, key=jax.random.PRNGKey(2026))
+    struct = _polar_heterobilayer_structure()
+    g_base = build_periodic_graph(
+        struct, cutoff=cfg.cutoff, species_table=cfg.species_table, lr_k_cutoff=cfg.lr_k_cutoff
+    )
+    s_on, s_off = _synthetic_covariant_overlap(g_base, shells, cfg.max_orbital_dim)
+    graph = eqx.tree_at(
+        lambda g: (g.s_onsite, g.s_offsite), g_base, (s_on, s_off), is_leaf=lambda x: x is None
+    )
+
+    h_on, h_off = model(graph)
+    phi, q_n, p_c = model.predict_electrostatics(graph)
+    assert p_c is not None
+    assert abs(float(jnp.sum(q_n))) < 1e-14
+
+    sp_dims = cfg.species_orbital_dims
+    for ia in range(struct.num_atoms):
+        di = sp_dims[int(graph.species_idx[ia])]
+        blk = np.asarray(h_on[ia, :di, :di])
+        np.testing.assert_allclose(blk, blk.T, atol=1e-14)
+    conj_idx = np.asarray(graph.conj_edge_index)
+    for e in range(int(graph.edge_src.shape[0])):
+        di = sp_dims[int(graph.species_idx[int(graph.edge_src[e])])]
+        dj = sp_dims[int(graph.species_idx[int(graph.edge_dst[e])])]
+        ec = int(conj_idx[e])
+        np.testing.assert_allclose(
+            np.asarray(h_off[e, :di, :dj]),
+            np.asarray(h_off[ec, :dj, :di]).T,
+            atol=1e-14,
+        )
+
+    wrapped_coords = (
+        struct.cart_coords
+        + np.array([1.37, -0.89, 0.53])
+        + np.array([1.0, 0.0, 0.0])[:, None] * (struct.lattice[0] - struct.lattice[1])
+    )
+    struct_wrap = CrystalStructure(
+        lattice=struct.lattice,
+        atomic_numbers=struct.atomic_numbers,
+        cart_coords=wrapped_coords,
+    )
+    g_wrap_raw = build_periodic_graph(
+        struct_wrap, cutoff=cfg.cutoff, species_table=cfg.species_table, lr_k_cutoff=cfg.lr_k_cutoff
+    )
+    sw_on, sw_off = _synthetic_covariant_overlap(g_wrap_raw, shells, cfg.max_orbital_dim)
+    g_wrap = eqx.tree_at(
+        lambda g: (g.s_onsite, g.s_offsite),
+        g_wrap_raw,
+        (sw_on, sw_off),
+        is_leaf=lambda x: x is None,
+    )
+    h_on_w, _ = model(g_wrap)
+    phi_w, q_w, p_w = model.predict_electrostatics(g_wrap)
+    np.testing.assert_allclose(np.asarray(phi_w), np.asarray(phi), atol=1e-13)
+    np.testing.assert_allclose(np.asarray(q_w), np.asarray(q_n), atol=1e-13)
+    np.testing.assert_allclose(np.asarray(p_w), np.asarray(p_c), atol=1e-13)
+    np.testing.assert_allclose(np.asarray(h_on_w), np.asarray(h_on), atol=1e-13)
+
+    assert graph.k_miller is not None
+    g_pad = pad_periodic_graph(
+        graph,
+        max_nodes=7,
+        max_edges=int(graph.edge_src.shape[0]) + 12,
+        cutoff=cfg.cutoff,
+        max_k=int(graph.k_miller.shape[0]) + 20,
+    )
+    jit_fn = eqx.filter_jit(lambda m, g: m(g))
+    h_on_p, h_off_p = jit_fn(model, g_pad)
+    np.testing.assert_allclose(np.asarray(h_on_p[:3]), np.asarray(h_on), atol=1e-13)
+    np.testing.assert_allclose(
+        np.asarray(h_off_p[: graph.edge_src.shape[0]]), np.asarray(h_off), atol=1e-13
+    )
+    assert np.max(np.abs(np.asarray(h_on_p[3:]))) == 0.0
+    assert np.max(np.abs(np.asarray(h_off_p[graph.edge_src.shape[0] :]))) == 0.0
+
+    rot = Rotation.from_euler("zyx", [0.73, -0.58, 1.29]).as_matrix()
+    d_by_sp = ["0e + 1o + 2e", "0e + 1o"]
+    for sign in (1.0, -1.0):
+        o3_mat = sign * rot
+        d_mats = [np.asarray(physical_wigner_d(ir_s, jnp.asarray(o3_mat))) for ir_s in d_by_sp]
+        rot_struct = CrystalStructure(
+            lattice=struct.lattice @ o3_mat.T,
+            atomic_numbers=struct.atomic_numbers,
+            cart_coords=struct.cart_coords @ o3_mat.T,
+        )
+        gr_raw = build_periodic_graph(
+            rot_struct,
+            cutoff=cfg.cutoff,
+            species_table=cfg.species_table,
+            lr_k_cutoff=cfg.lr_k_cutoff,
+        )
+        sr_on, sr_off = _synthetic_covariant_overlap(gr_raw, shells, cfg.max_orbital_dim)
+        gr = eqx.tree_at(
+            lambda g: (g.s_onsite, g.s_offsite),
+            gr_raw,
+            (sr_on, sr_off),
+            is_leaf=lambda x: x is None,
+        )
+        h_on_r, _ = model(gr)
+        phi_r, q_r, p_r = model.predict_electrostatics(gr)
+        assert p_r is not None
+
+        np.testing.assert_allclose(np.asarray(phi_r), np.asarray(phi), atol=1e-12)
+        np.testing.assert_allclose(np.asarray(q_r), np.asarray(q_n), atol=1e-12)
+        np.testing.assert_allclose(np.asarray(p_r), np.asarray(p_c) @ o3_mat.T, atol=1e-12)
+
+        for ia in range(struct.num_atoms):
+            sp_i = int(graph.species_idx[ia])
+            di = sp_dims[sp_i]
+            d_i = d_mats[sp_i]
+            exp_blk = d_i @ np.asarray(h_on[ia, :di, :di]) @ d_i.T
+            np.testing.assert_allclose(np.asarray(h_on_r[ia, :di, :di]), exp_blk, atol=1e-12)
+
+    lat_sc = struct.lattice.copy()
+    lat_sc[0] = 2.0 * struct.lattice[0]
+    coords_sc = np.concatenate([struct.cart_coords, struct.cart_coords + struct.lattice[0]], axis=0)
+    zs_sc = np.concatenate([struct.atomic_numbers, struct.atomic_numbers], axis=0)
+    struct_sc = CrystalStructure(lattice=lat_sc, atomic_numbers=zs_sc, cart_coords=coords_sc)
+    g_sc_raw = build_periodic_graph(
+        struct_sc, cutoff=cfg.cutoff, species_table=cfg.species_table, lr_k_cutoff=cfg.lr_k_cutoff
+    )
+    ssc_on, ssc_off = _synthetic_covariant_overlap(g_sc_raw, shells, cfg.max_orbital_dim)
+    g_sc = eqx.tree_at(
+        lambda g: (g.s_onsite, g.s_offsite),
+        g_sc_raw,
+        (ssc_on, ssc_off),
+        is_leaf=lambda x: x is None,
+    )
+    h_on_sc, _ = model(g_sc)
+    phi_sc, q_sc, p_sc = model.predict_electrostatics(g_sc)
+    assert p_sc is not None
+
+    np.testing.assert_allclose(np.asarray(phi_sc[:3]), np.asarray(phi), atol=1e-12)
+    np.testing.assert_allclose(np.asarray(phi_sc[3:]), np.asarray(phi), atol=1e-12)
+    np.testing.assert_allclose(np.asarray(q_sc[:3]), np.asarray(q_n), atol=1e-12)
+    np.testing.assert_allclose(np.asarray(p_sc[:3]), np.asarray(p_c), atol=1e-12)
+    np.testing.assert_allclose(np.asarray(h_on_sc[:3]), np.asarray(h_on), atol=1e-12)
+    np.testing.assert_allclose(np.asarray(h_on_sc[3:]), np.asarray(h_on), atol=1e-12)
+
+
+def test_long_range_magnetic_soc_time_reversal_gauge_loss_and_strain_grads() -> None:
+    """Verify magnetic+SOC T H(m) T^{-1} == H(-m), mu*S gauge-aligned loss, vmap JIT, & strain grad."""
+    cfg = GenerativeHConfig(
+        shell_ls=(0, 1),
+        species_table=(42, 52),
+        lmax=3,
+        c_model=8,
+        num_layers=1,
+        num_heads=2,
+        ffn_hidden=12,
+        cutoff=4.2,
+        spinful_soc=True,
+        magnetic=True,
+        long_range=True,
+        lr_k_cutoff=2.2,
+        lr_init_sigma=1.7,
+    )
+    model = GenerativeHModel(cfg, key=jax.random.PRNGKey(909))
+    base = _polar_heterobilayer_structure()
+    mags = np.array([[0.8, -0.4, 1.1], [-0.2, 0.3, -0.5], [0.1, -0.2, 0.4]], dtype=np.float64)
+
+    struct_pos = CrystalStructure(
+        lattice=base.lattice,
+        atomic_numbers=base.atomic_numbers,
+        cart_coords=base.cart_coords,
+        magnetic_moments=mags,
+    )
+    struct_neg = CrystalStructure(
+        lattice=base.lattice,
+        atomic_numbers=base.atomic_numbers,
+        cart_coords=base.cart_coords,
+        magnetic_moments=-mags,
+    )
+    gp_raw = build_periodic_graph(
+        struct_pos, cutoff=cfg.cutoff, species_table=cfg.species_table, lr_k_cutoff=cfg.lr_k_cutoff
+    )
+    gn_raw = build_periodic_graph(
+        struct_neg, cutoff=cfg.cutoff, species_table=cfg.species_table, lr_k_cutoff=cfg.lr_k_cutoff
+    )
+    s_on_sp, s_off_sp = _synthetic_covariant_overlap(gp_raw, ((0, 1), (0, 1)), 4)
+    i2 = jnp.eye(2, dtype=jnp.complex128)
+    s_on_c = jax.vmap(lambda m: jnp.kron(i2, m.astype(jnp.complex128)))(s_on_sp)
+    s_off_c = jax.vmap(lambda m: jnp.kron(i2, m.astype(jnp.complex128)))(s_off_sp)
+
+    gp = eqx.tree_at(
+        lambda g: (g.s_onsite, g.s_offsite), gp_raw, (s_on_c, s_off_c), is_leaf=lambda x: x is None
+    )
+    gn = eqx.tree_at(
+        lambda g: (g.s_onsite, g.s_offsite), gn_raw, (s_on_c, s_off_c), is_leaf=lambda x: x is None
+    )
+
+    hp_on, hp_off = model(gp)
+    hn_on, hn_off = model(gn)
+    np.testing.assert_allclose(
+        np.asarray(SpinorSOCConverter.apply_time_reversal(hp_on)),
+        np.asarray(hn_on),
+        atol=1e-13,
+    )
+    np.testing.assert_allclose(
+        np.asarray(SpinorSOCConverter.apply_time_reversal(hp_off)),
+        np.asarray(hn_off),
+        atol=1e-13,
+    )
+
+    y_on = jnp.zeros_like(hp_on)
+    y_off = jnp.zeros_like(hp_off)
+    mu_shift = 3.75
+    l_orig, _ = hamiltonian_loss(model, gp, y_on, y_off, gauge_align_overlap=True)
+    l_shifted, _ = hamiltonian_loss(
+        model,
+        gp,
+        y_on + mu_shift * s_on_c,
+        y_off + mu_shift * s_off_c,
+        gauge_align_overlap=True,
+    )
+    np.testing.assert_allclose(float(l_orig), float(l_shifted), atol=1e-13)
+
+    (_, _), grads = eqx.filter_value_and_grad(hamiltonian_loss, has_aux=True)(
+        model, gp, y_on, y_off, 0.05, 0.35, 0.0, False
+    )
+    assert grads.lr_head is not None
+    assert grads.lr_head.monopole_weight is not None
+    assert grads.lr_head.dipole_weight is not None
+    assert float(jnp.linalg.norm(grads.lr_head.monopole_weight)) > 1e-9
+    assert float(jnp.linalg.norm(grads.lr_head.dipole_weight)) > 1e-9
+    assert abs(float(grads.lr_head.raw_sigma)) > 1e-10
+    assert abs(float(grads.lr_head.lr_scale)) > 1e-9
+    assert float(jnp.linalg.norm(grads.lr_head.pair_theta)) > 1e-10
+
+    def _potential_energy_probe(lat: jax.Array) -> jax.Array:
+        g_lat = eqx.tree_at(lambda x: x.lattice, gp, lat)
+        phi_v, _, _ = model.predict_electrostatics(g_lat)
+        return jnp.sum(phi_v * phi_v)
+
+    assert gp.lattice is not None
+    strain_grad = jax.grad(_potential_energy_probe)(gp.lattice)
+    assert jnp.all(jnp.isfinite(strain_grad))
+    assert float(jnp.linalg.norm(strain_grad)) > 1e-10
+
+    s0 = load_sample_auto(DATASET_EQ_DIR, cutoff=4.5)
+    s1 = load_sample_auto(DATASET_EQ_DIR.parent / "train_00_deformed", cutoff=4.5)
+    cfg_c = GenerativeHConfig(
+        shell_ls=(0, 0, 1, 1, 2),
+        species_table=(6,),
+        lmax=4,
+        c_model=8,
+        num_layers=1,
+        num_heads=2,
+        ffn_hidden=12,
+        cutoff=4.5,
+        long_range=True,
+        lr_k_cutoff=2.2,
+    )
+    m_c = GenerativeHModel(cfg_c, key=jax.random.PRNGKey(123))
+    it0 = s0.padded_for_training(3, 60, 4.5, dtype=jnp.float64, lr_k_cutoff=2.2, max_k=32)
+    it1 = s1.padded_for_training(3, 60, 4.5, dtype=jnp.float64, lr_k_cutoff=2.2, max_k=32)
+    dum = _make_zero_masked_item(it0)
+
+    u0, _ = hamiltonian_loss(m_c, *it0, gauge_align_overlap=True)
+    u1, _ = hamiltonian_loss(m_c, *it1, gauge_align_overlap=True)
+    chunk = [it0, it1, dum]
+    bg = jax.tree_util.tree_map(lambda *xs: jnp.stack(xs, axis=0), *(c[0] for c in chunk))
+    by_on = jnp.stack([c[1] for c in chunk], axis=0)
+    by_off = jnp.stack([c[2] for c in chunk], axis=0)
+    bw = jnp.array([1.0, 1.0, 0.0], dtype=jnp.float64)
+
+    jit_batch_loss = eqx.filter_jit(
+        lambda m, g, yon, yoff, w: batched_hamiltonian_loss(
+            m, g, yon, yoff, w, gauge_align_overlap=True
+        )
+    )
+    b_loss, _ = jit_batch_loss(m_c, bg, by_on, by_off, bw)
+    np.testing.assert_allclose(float(b_loss), 0.5 * (float(u0) + float(u1)), atol=1e-13)
+    g_attached = attach_reciprocal_grid(s0.graph, 2.2)
+    assert (
+        g_attached.k_miller is not None
+        and g_attached.k_mask is not None
+        and int(jnp.sum(g_attached.k_mask)) > 0
+    )
