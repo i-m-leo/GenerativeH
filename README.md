@@ -13,7 +13,7 @@
 
 **GenerativeH**（*Generative Construction of First-Principles Hamiltonians*）是一个面向**三维周期性非磁、磁性与强自旋轨道耦合（SOC）晶体体系**的现代化开源机器学习密度泛函理论（DFT）哈密顿量框架。项目有机融合了以下前沿架构的核心精华：
 
-1. **局部 $O(2) \times \mathbb{Z}_2^{\mathcal{T}}$ 满宇称标架理论（EquivariantX / mTACE，[arXiv:2608.16592](https://arxiv.org/abs/2608.16592)）与可变通道 eSCN（[arXiv:2302.03655](https://arxiv.org/abs/2302.03655)）**：通过将正交反射基变换 $J = \begin{pmatrix}0 & -1 \\ 1 & 0\end{pmatrix}$ 吸收进局部 Wigner-$D$ 旋转矩阵，使局部 $O(2)$ 线性层对每个 $m > 0$ 彻底退化为**单次稠密实矩阵乘法（Single Real GEMM）**，并支持按角动量阶次灵活分配通道数（`channels_by_l`）；结合切比雪夫磁矩径向基与正则实心球谐函数 $\mathcal{R}^{(\ell)}(\mathbf{m}_i)$，彻底消除 $\mathbf{m}_i = \mathbf{0}$ 处的梯度奇点。
+1. **局部 $O(2) \times \mathbb{Z}_2^{\mathcal{T}}$ 满宇称标架理论（EquivariantX / mTACE，[arXiv:2608.16592](https://arxiv.org/abs/2608.16592)）与零填充可变通道 eSCN（[arXiv:2302.03655](https://arxiv.org/abs/2302.03655)）**：通过将正交反射基变换 $J = \begin{pmatrix}0 & -1 \\ 1 & 0\end{pmatrix}$ 吸收进局部 Wigner-$D$ 旋转矩阵，使局部 $O(2)$ 线性层对每个 $m > 0$ 彻底退化为**单次稠密实矩阵乘法（Single Real GEMM）**，并采用按阶次零填充的 `IrrepTuple` 支持灵活通道分配（`channels_by_l`）；结合切比雪夫磁矩径向基与正则实心球谐函数 $\mathcal{R}^{(\ell)}(\mathbf{m}_i)$，彻底消除 $\mathbf{m}_i = \mathbf{0}$ 处的梯度奇点。
 2. **EquiformerV3（[arXiv:2604.09130](https://arxiv.org/abs/2604.09130)）**：跨阶次合并等变归一化（`EquivariantMergeLayerNorm`）、平滑多项式截断包络与 `strict` / `SwiGLU-S²` 双非线性激活。
 3. **DeepH-2（[arXiv:2401.17015](https://arxiv.org/abs/2401.17015)）**：节点-边双流局部坐标等变 Transformer（`ELCTBlock`），并通过 `jax.lax.scan` 纵向折叠多层编译图，配合多桶 `jax.vmap` 并行微批训练大幅缩短 XLA 编译与训练耗时。
 4. **DeepH-E3（[arXiv:2210.13955](https://arxiv.org/abs/2210.13955)）**：自旋 $\frac{1}{2} \otimes \frac{1}{2}^* = 0e \oplus 1e$ 旋量 Wigner-Eckart 轨道张量重构与缓存化单次 GEMM Clebsch-Gordan 合成。
@@ -25,7 +25,7 @@
 
 ## 动手学教程（Dive into GenerativeH）
 
-仓库 [`notebooks/tutorials/`](notebooks/tutorials/README.md) 提供了 **5 章从零开始的预执行交互式学习教程**（只需基础神经网络知识，涵盖图神经网络、消息传递、周期多重图、群论、球谐函数、局部 $O(2)$ 标架、等变 LayerNorm、平滑截断注意力、Wigner-Eckart 轨道重构、SOC 与磁性，以及完整的 **3D Tetris 手性与 8 项物理对称性实测**）。
+仓库 [`notebooks/tutorials/`](notebooks/tutorials/README.md) 提供了 **6 章从零开始的预执行交互式学习教程**（只需基础神经网络知识，涵盖数值原子轨道基与 Kohn-Sham 哈密顿量、图神经网络与周期多重图、群论与 **3D Tetris 手性测试**、局部 $O(2)$ 标架与零填充 `IrrepTuple`、等变 LayerNorm、Transformer / GATv2 / 局部 $O(2)$ 图注意力机制、Wigner-Eckart 轨道重构、SOC 与磁性 **8 项物理对称性实测**，以及对照架构图 `(a)`–`(e)` 逐行精读真实源码的扩展章）。
 
 ## 四象限物理对称性支持矩阵
 
@@ -51,14 +51,14 @@ GenerativeH/
 │   └── abacus_and_dft_ecosystem.md        # ABACUS (nspin=1,2,4) / OpenMX 实球谐约定与 Bloch 能带求解
 ├── notebooks/
 │   ├── GenerativeH_Colab_GPU_Train.ipynb  # Google Colab 一键 GPU 训练与石墨烯狄拉克锥能带绘图 Notebook
-│   └── tutorials/                         # 5 章《动手学 GenerativeH》预执行交互式教程与 3D Tetris 对称性检验
+│   └── tutorials/                         # 6 章《动手学 GenerativeH》预执行交互式教程与架构图源码导读
 ├── examples/
 │   └── train_graphene_abacus.py           # 端到端命令行训练与能带验证脚本
 ├── src/generative_h/
 │   ├── symmetry.py                        # 物理实球谐对齐、多项式 Wigner-D、ABACUS/OpenMX 变换与旋量算子
 │   ├── graph.py                           # 周期晶体多重图（含原子磁矩）、共轭边配对与 JAX 静态桶填充
 │   ├── magnetic.py                        # 切比雪夫磁矩径向基、正则实心球谐与无 SOC 自旋交换不变量注入器
-│   ├── so2_ops.py                         # J-基吸收局部标架、channels_by_l 可变通道 O(2)xZ2T 线性层
+│   ├── so2_ops.py                         # J-基吸收局部标架、零填充 IrrepTuple 可变通道 O(2)xZ2T 线性层
 │   ├── norm.py                            # 2/4 扇区跨阶次合并等变归一化 EquivariantMergeLayerNorm
 │   ├── activation.py                      # 满阶局部 m=0 奇偶门控、XOR 双线性宇称积与 strict / SwiGLU-S² 激活
 │   ├── elct.py                            # 局部坐标多头平滑截断注意力 + O(|E|) 边更新模块
@@ -68,7 +68,7 @@ GenerativeH/
 │   ├── cli.py                             # 支持 nspin=1/2/4 自动识别与迁移学习的命令行训练入口
 │   ├── io/abacus.py                       # ABACUS (nspin=1,2,4) CSR/log 原生解析器与 DeepH HDF5 双向读写
 │   └── physics/band.py                    # 周期 Bloch 傅里叶变换、可微 Cholesky 广义本征求解与双面板出图
-└── tests/                                 # 19 项机器精度旋转/反演/时间反演/磁性/可变通道单元测试套件
+└── tests/                                 # 机器精度旋转/反演/时间反演/磁性/可变通道/3D Tetris 手性单元测试套件
 ```
 
 ## 快速开始
