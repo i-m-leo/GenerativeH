@@ -25,12 +25,10 @@ from generative_h.graph import PeriodicCrystalGraph
 from generative_h.heads import Mapping_or_Array, WignerEckartHamiltonianHead
 from generative_h.magnetic import MagneticNodeEdgeInjector
 from generative_h.so2_ops import (
-    _active_cl_mask,
-    _degree_index_map,
+    IrrepTuple,
     _is_uniform_channels,
     _resolve_channels_tuple,
-    _scalar_00_mask,
-    compute_bond_wigner_d,
+    compute_bond_wigner_d_per_l,
 )
 from generative_h.symmetry import physical_spherical_harmonics
 
@@ -227,18 +225,25 @@ class GenerativeHModel(eqx.Module):
         """Predict Hermitian `(H_onsite, H_offsite)` blocks in eV for a `PeriodicCrystalGraph`."""
         cfg = self.config
         dtype = self.node_species_emb.dtype
-        d_sh = (cfg.lmax + 1) ** 2
         n_sectors = cfg.n_sectors
+        c_by_l = cfg.resolved_channels_by_l
+        n_nodes = graph.species_idx.shape[0]
+        n_edges = graph.edge_src.shape[0]
 
-        # 1. Vectorized scatter-free vertex initialization in (sector=0 [0ee], l=0, m=0)
+        # 1. Zero-padding scatter-free per-l vertex initialization in (sector=0 [0ee], l=0, m=0)
         v0 = self.node_species_emb[graph.species_idx] * graph.node_mask[:, None].astype(dtype)
-        mask_00 = jnp.asarray(_scalar_00_mask(d_sh, n_sectors), dtype=dtype)
-        v = v0[:, :, None, None] * mask_00  # (N, C, n_sectors, D)
+        v_0_full = jnp.zeros((n_nodes, c_by_l[0], n_sectors, 1), dtype=dtype).at[:, :, 0, 0].set(
+            v0[:, : c_by_l[0]]
+        )
+        v: IrrepTuple = (v_0_full,) + tuple(
+            jnp.zeros((n_nodes, c_l, n_sectors, 2 * l + 1), dtype=dtype)
+            for l, c_l in enumerate(c_by_l[1:], start=1)
+        )
 
         # 2. Radial basis + optional smooth magnetic node/edge injection (mTACE + xDeepH)
         radial_emb = self.radial_mlp(graph.edge_dist) * graph.edge_mask[:, None].astype(dtype)
         if self.mag_injector is not None:
-            v, radial_emb = self.mag_injector(
+            v_inj, radial_emb = self.mag_injector(
                 v_init=v,
                 radial_emb=radial_emb,
                 mag_moments=graph.magnetic_moments.astype(dtype),
@@ -248,8 +253,10 @@ class GenerativeHModel(eqx.Module):
                 node_mask=graph.node_mask,
                 edge_mask=graph.edge_mask,
             )
+            assert isinstance(v_inj, tuple)
+            v = v_inj
 
-        # 3. Vectorized loop-free edge initialization: radial basis * Y_l(r_hat) in sector 0
+        # 3. Zero-padding per-l edge initialization: radial basis * Y_l(r_hat) in sector 0
         sh_edge = physical_spherical_harmonics(cfg.lmax, graph.edge_vec, normalize=True)
         if self.edge_radial_to_l.shape[0] == 1:
             rad_weights = jnp.einsum("er,rcl->ecl", radial_emb, self.edge_radial_to_l[0])
@@ -259,30 +266,27 @@ class GenerativeHModel(eqx.Module):
                 + graph.species_idx[graph.edge_dst]
             )
             all_rad = jnp.einsum("er,prcl->epcl", radial_emb, self.edge_radial_to_l)
-            rad_weights = all_rad[jnp.arange(graph.edge_src.shape[0], dtype=jnp.int32), pair_idx]
-        l_map = _degree_index_map(cfg.lmax)
-        e_pos = (rad_weights[:, :, l_map] * sh_edge[:, None, :]) * graph.edge_mask[
-            :, None, None
-        ].astype(dtype)
-        z_sec = jnp.zeros_like(e_pos)
-        e = (
-            jnp.stack([e_pos, z_sec], axis=2)
-            if n_sectors == 2
-            else jnp.stack([e_pos, z_sec, z_sec, z_sec], axis=2)
-        )
-        c_by_l = cfg.resolved_channels_by_l
-        if not _is_uniform_channels(c_by_l, max(c_by_l)):
-            e = e * jnp.asarray(_active_cl_mask(c_by_l, cfg.lmax), dtype=dtype)
+            rad_weights = all_rad[jnp.arange(n_edges, dtype=jnp.int32), pair_idx]
 
-        # 4. Precompute J-absorbed bond-frame O(2) x Z_2^T Wigner-D matrices once
-        bond_wigner_d = compute_bond_wigner_d(graph.edge_vec, cfg.lmax, n_sectors=n_sectors)
+        e_mask_f = graph.edge_mask[:, None, None].astype(dtype)
+        e_list: list[Array] = []
+        for l, c_l in enumerate(c_by_l):
+            sh_l = sh_edge[:, l * l : (l + 1) * (l + 1)]
+            e_pos_l = (rad_weights[:, :c_l, l : l + 1] * sh_l[:, None, :]) * e_mask_f
+            e_l = jnp.zeros((n_edges, c_l, n_sectors, 2 * l + 1), dtype=dtype)
+            e_l = e_l.at[:, :, 0, :].set(e_pos_l)
+            e_list.append(e_l)
+        e: IrrepTuple = tuple(e_list)
+
+        # 4. Precompute per-degree J-absorbed bond-frame O(2) x Z_2^T Wigner-D blocks (zero padding!)
+        bond_wigner_d = compute_bond_wigner_d_per_l(graph.edge_vec, cfg.lmax, n_sectors=n_sectors)
 
         # 5. Execute stacked ELCT blocks via `jax.lax.scan` (single-layer XLA compilation!)
         dyn_blocks, static_block = eqx.partition(self.stacked_blocks, eqx.is_array)
 
         def _scan_step(
-            carry: tuple[Array, Array], dyn_blk: ELCTBlock
-        ) -> tuple[tuple[Array, Array], None]:
+            carry: tuple[IrrepTuple, IrrepTuple], dyn_blk: ELCTBlock
+        ) -> tuple[tuple[IrrepTuple, IrrepTuple], None]:
             v_curr, e_curr = carry
             blk = eqx.combine(dyn_blk, static_block)
             v_next, e_next = blk(
@@ -296,6 +300,7 @@ class GenerativeHModel(eqx.Module):
                 node_mask=graph.node_mask,
                 edge_mask=graph.edge_mask,
             )
+            assert isinstance(v_next, tuple) and isinstance(e_next, tuple)
             return (v_next, e_next), None
 
         (v, e), _ = jax.lax.scan(_scan_step, (v, e), dyn_blocks)

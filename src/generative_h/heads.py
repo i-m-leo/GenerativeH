@@ -32,6 +32,7 @@ from jax import Array
 from generative_h.activation import PolynomialEnvelope
 from generative_h.magnetic import cartesian_moment_to_pauli_order
 from generative_h.norm import EquivariantMergeLayerNorm
+from generative_h.so2_ops import IrrepRep
 from generative_h.symmetry import SpinorSOCConverter
 
 Mapping_or_Array = Array | np.ndarray
@@ -241,10 +242,12 @@ class OrbitalTensorProjection(eqx.Module):
         new_bias = jnp.einsum("mij,tij->tm", cg_00, h_mean)
         return eqx.tree_at(lambda m: m.bias_0e, self, new_bias)
 
-    def __call__(self, x: Array, pair_type_idx: Array) -> Array:
-        """Project `(B, C, 2, D)` features + `(B,)` integer type indices -> orbital blocks."""
+    def __call__(self, x: IrrepRep, pair_type_idx: Array) -> Array:
+        """Project `(B, C, 2, D)` or per-`l` `tuple` features + `(B,)` type indices -> orbital blocks."""
         x_n = self.norm(x)
-        b_size = x_n.shape[0]
+        is_tup = isinstance(x_n, tuple)
+        b_size = x_n[0].shape[0] if is_tup else x_n.shape[0]
+        dtype = x_n[0].dtype if is_tup else x_n.dtype
         _, _, cg_flat_np, _ = _cached_flat_cg_spec(
             self.shell_ls_row, self.shell_ls_col, self.lmax, self.n_orb, self.is_vector_spin
         )
@@ -252,9 +255,13 @@ class OrbitalTensorProjection(eqx.Module):
         coeff_chunks: list[Array] = []
         arange_b = jnp.arange(b_size, dtype=jnp.int32)
         for idx, (sigma_idx, L) in enumerate(self.active_keys):
-            sl = slice(L * L, (L + 1) * (L + 1))
-            feat_l = x_n[:, :, sigma_idx, sl]
-            w_arr = self.weights[idx]
+            if is_tup:
+                feat_l = x_n[L][:, :, sigma_idx, :]
+                w_arr = self.weights[idx][:, : feat_l.shape[1], :]
+            else:
+                sl = slice(L * L, (L + 1) * (L + 1))
+                feat_l = x_n[:, :, sigma_idx, sl]
+                w_arr = self.weights[idx]
             if w_arr.shape[0] == 1:
                 coeffs = jnp.einsum("bck,cm->bmk", feat_l, w_arr[0])
             else:
@@ -269,7 +276,7 @@ class OrbitalTensorProjection(eqx.Module):
             coeff_chunks.append(coeffs.reshape(b_size, -1))
 
         coeffs_flat = jnp.concatenate(coeff_chunks, axis=-1)
-        cg_flat = jnp.asarray(cg_flat_np, dtype=x.dtype)
+        cg_flat = jnp.asarray(cg_flat_np, dtype=dtype)
         out_flat = coeffs_flat @ cg_flat
         if not self.is_vector_spin:
             return out_flat.reshape(b_size, self.n_orb, self.n_orb)
@@ -329,18 +336,20 @@ class HeterogeneousOrbitalProjection(eqx.Module):
         )
         return eqx.tree_at(lambda m: m.projections, self, new_projs)
 
-    def __call__(self, x: Array, pair_type_idx: Array) -> Array:
-        b_size = x.shape[0]
+    def __call__(self, x: IrrepRep, pair_type_idx: Array) -> Array:
+        is_tup = isinstance(x, tuple)
+        b_size = x[0].shape[0] if is_tup else x.shape[0]
+        dt = x[0].dtype if is_tup else x.dtype
         zeros_idx = jnp.zeros((b_size,), dtype=jnp.int32)
         if not self.is_vector_spin:
-            out = jnp.zeros((b_size, self.n_orb, self.n_orb), dtype=x.dtype)
+            out = jnp.zeros((b_size, self.n_orb, self.n_orb), dtype=dt)
             for t, proj in enumerate(self.projections):
-                mask = (pair_type_idx == t).astype(x.dtype)[:, None, None]
+                mask = (pair_type_idx == t).astype(dt)[:, None, None]
                 out = out + proj(x, zeros_idx) * mask
             return out
-        out = jnp.zeros((b_size, 3, self.n_orb, self.n_orb), dtype=x.dtype)
+        out = jnp.zeros((b_size, 3, self.n_orb, self.n_orb), dtype=dt)
         for t, proj in enumerate(self.projections):
-            mask = (pair_type_idx == t).astype(x.dtype)[:, None, None, None]
+            mask = (pair_type_idx == t).astype(dt)[:, None, None, None]
             out = out + proj(x, zeros_idx) * mask
         return out
 
@@ -530,8 +539,8 @@ class WignerEckartHamiltonianHead(eqx.Module):
 
     def __call__(
         self,
-        v: Array,
-        e: Array,
+        v: IrrepRep,
+        e: IrrepRep,
         species_idx: Array,
         edge_src: Array,
         edge_dst: Array,
@@ -542,14 +551,25 @@ class WignerEckartHamiltonianHead(eqx.Module):
         magnetic_moments: Array | None = None,
     ) -> tuple[Array, Array]:
         """Reconstruct Hermitian `(H_onsite, H_offsite)` blocks across all 4 spin/magnetic regimes."""
+        is_tup = isinstance(v, tuple)
+        dtype = v[0].dtype if is_tup else v.dtype
+        n_nodes = v[0].shape[0] if is_tup else v.shape[0]
+        n_sec = v[0].shape[2] if is_tup else v.shape[2]
+
         pair_idx = species_idx[edge_src] * self.num_species + species_idx[edge_dst]
-        env_1d = self.envelope(edge_dist) * edge_mask.astype(v.dtype)
+        env_1d = self.envelope(edge_dist) * edge_mask.astype(dtype)
         env = env_1d[:, None, None]
-        n_mask_f = node_mask.astype(v.dtype)
+        n_mask_f = node_mask.astype(dtype)
         n_mask = n_mask_f[:, None, None]
 
-        v_te = v[:, :, :2, :]
-        e_te = e[:, :, :2, :]
+        if is_tup:
+            assert isinstance(e, tuple)
+            v_te: IrrepRep = tuple(vl[:, :, :2, :] for vl in v)
+            e_te: IrrepRep = tuple(el[:, :, :2, :] for el in e)
+        else:
+            assert not isinstance(e, tuple)
+            v_te = v[:, :, :2, :]
+            e_te = e[:, :, :2, :]
 
         # Regime 1: Spinless non-magnetic
         if not self.spinful_soc and not self.magnetic:
@@ -571,17 +591,18 @@ class WignerEckartHamiltonianHead(eqx.Module):
                 and self.offsite_ex_cross is not None
             )
             mag = (
-                jnp.zeros((v.shape[0], 3), dtype=v.dtype)
+                jnp.zeros((n_nodes, 3), dtype=dtype)
                 if magnetic_moments is None
-                else magnetic_moments.astype(v.dtype) * n_mask_f[:, None]
+                else magnetic_moments.astype(dtype) * n_mask_f[:, None]
             )
             m_pauli = cartesian_moment_to_pauli_order(mag)  # (N, 3) in (y, z, x) order
 
             # Neighbor-transferred Weiss field (allows proximity exchange on ligand atoms with m_i = 0)
-            w_edge = (e_te[:, :, 0, 0] @ self.weiss_edge_weights) * env_1d  # (E,) 0ee scalar
+            e_te_00 = e_te[0][:, :, 0, 0] if isinstance(e_te, tuple) else e_te[:, :, 0, 0]
+            w_edge = (e_te_00 @ self.weiss_edge_weights[: e_te_00.shape[1]]) * env_1d
             m_weiss = (
                 jax.ops.segment_sum(
-                    w_edge[:, None] * m_pauli[edge_dst], edge_src, num_segments=v.shape[0]
+                    w_edge[:, None] * m_pauli[edge_dst], edge_src, num_segments=n_nodes
                 )
                 * n_mask_f[:, None]
             )
@@ -644,9 +665,15 @@ class WignerEckartHamiltonianHead(eqx.Module):
         off_0e = self.offsite_ls0_even(e_te, pair_idx)
         off_1e = self.offsite_ls1_even(e_te, pair_idx)
 
-        if self.magnetic and v.shape[2] == 4:
-            v_to = v[:, :, 2:4, :]
-            e_to = e[:, :, 2:4, :]
+        if self.magnetic and n_sec == 4:
+            if is_tup:
+                assert isinstance(e, tuple)
+                v_to: IrrepRep = tuple(vl[:, :, 2:4, :] for vl in v)
+                e_to: IrrepRep = tuple(el[:, :, 2:4, :] for el in e)
+            else:
+                assert not isinstance(e, tuple)
+                v_to = v[:, :, 2:4, :]
+                e_to = e[:, :, 2:4, :]
             on_0o = (
                 self.onsite_ls0_odd(v_to, species_idx) if self.onsite_ls0_odd is not None else None
             )

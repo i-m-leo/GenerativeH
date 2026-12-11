@@ -22,6 +22,8 @@ from jax import Array
 
 from generative_h.so2_ops import (
     EquivariantChannelLinear,
+    IrrepRep,
+    IrrepTuple,
     O2Linear,
     _active_cl_mask,
     _build_j_basis_matrix,
@@ -236,7 +238,86 @@ class EquivariantSwiGLUCore(eqx.Module):
         m0_to_d = jnp.asarray(m0_to_d_np, dtype=x1.dtype)
         return jnp.einsum("...csl,ld->...csd", m0_out, m0_to_d)
 
-    def __call__(self, x_two: Array, extra_scalars: Array) -> Array:
+    def _call_tuple_strict(self, x_two: IrrepTuple, extra_scalars: Array) -> IrrepTuple:
+        c = self.c_hidden
+        n_l = self.lmax + 1
+        dtype = x_two[0].dtype
+        c0 = self.c_hidden_by_l[0]
+        s1 = extra_scalars[..., :c0]
+        s2 = extra_scalars[..., c : c + c0]
+        gate_raw = extra_scalars[..., 2 * c :].reshape(*x_two[0].shape[:-3], c, self.n_sectors, n_l)
+        scalar_swiglu = jax.nn.silu(s1) * s2
+        scale_rt2 = jnp.asarray(1.0 / math.sqrt(2.0), dtype=dtype)
+        xor_t = (
+            jnp.asarray(_xor_coupling_tensor(self.n_sectors), dtype=dtype)
+            if (self.is_local_frame and self.local_m0_scale is not None)
+            else None
+        )
+        s_0eo = (
+            jnp.tanh(x_two[0][..., c0:, 2, 0]) * self.time_cross_scale[:c0]
+            if (self.n_sectors == 4 and self.time_cross_scale is not None)
+            else None
+        )
+        t_perm = jnp.array([2, 3, 0, 1]) if self.n_sectors == 4 else None
+
+        y_list: list[Array] = []
+        for l, c_l in enumerate(self.c_hidden_by_l):
+            x1_l = x_two[l][..., :c_l, :, :]
+            x2_l = x_two[l][..., c_l:, :, :]
+            inv_0ee_l = jnp.sum(x1_l * x2_l, axis=-1)  # (..., c_l, n_sectors)
+            if self.n_sectors == 4:
+                t_shared = 0.5 * (inv_0ee_l[..., :2] + inv_0ee_l[..., 2:4])
+                inv_eff_l = inv_0ee_l + jnp.concatenate([t_shared, t_shared], axis=-1)
+            else:
+                inv_eff_l = inv_0ee_l
+
+            gates_l = jax.nn.sigmoid(
+                gate_raw[..., :c_l, :, l] + self.gate_proj[:c_l, :, l] * inv_eff_l
+            )
+            y_l = x1_l * gates_l[..., None]
+
+            if xor_t is not None and self.local_m0_scale is not None:
+                m0_1 = x1_l[..., :, :, l]
+                m0_2 = x2_l[..., :, :, l]
+                even_act = jax.nn.silu(m0_1[..., 0:1]) * m0_2[..., 0:1]
+                gate_0ee = jax.nn.sigmoid(m0_2[..., 0:1])
+                odd_act = jnp.tanh(m0_1[..., 1:]) * gate_0ee
+                label_pres = jnp.concatenate([even_act, odd_act], axis=-1)
+                bilinear = jnp.einsum("...ca,...cb,abs->...cs", m0_1, m0_2, xor_t)
+                m0_add = (label_pres + bilinear) * self.local_m0_scale[:c_l, :, l]
+                y_l = y_l.at[..., :, :, l].add(m0_add)
+
+            if s_0eo is not None and t_perm is not None:
+                y_l = y_l + s_0eo[..., :c_l, None, None] * x1_l[..., t_perm, :]
+
+            if l == 0:
+                merged_0e = (y_l[..., :, 0, 0] + scalar_swiglu) * scale_rt2
+                y_l = y_l.at[..., :, 0, 0].set(merged_0e)
+
+            y_list.append(y_l)
+        return tuple(y_list)
+
+    def __call__(self, x_two: IrrepRep, extra_scalars: Array) -> IrrepRep:
+        if isinstance(x_two, tuple):
+            if self.mode == "strict":
+                return self._call_tuple_strict(x_two, extra_scalars)
+            # S^2 quadrature fallback for tuple inputs
+            d_sh = (self.lmax + 1) ** 2
+            batch_shape = x_two[0].shape[:-3]
+            packed = jnp.zeros((*batch_shape, 2 * self.c_hidden, self.n_sectors, d_sh), dtype=x_two[0].dtype)
+            for l, c_l in enumerate(self.c_hidden_by_l):
+                s0, s1 = l * l, (l + 1) * (l + 1)
+                packed = packed.at[..., :c_l, :, s0:s1].set(x_two[l][..., :c_l, :, :])
+                packed = packed.at[..., self.c_hidden : self.c_hidden + c_l, :, s0:s1].set(
+                    x_two[l][..., c_l:, :, :]
+                )
+            y_arr = self.__call__(packed, extra_scalars)
+            assert not isinstance(y_arr, tuple)
+            return tuple(
+                y_arr[..., :c_l, :, l * l : (l + 1) * (l + 1)]
+                for l, c_l in enumerate(self.c_hidden_by_l)
+            )
+
         c = self.c_hidden
         n_l = self.lmax + 1
         d_sh = n_l * n_l
@@ -407,7 +488,7 @@ class GlobalVertexFFN(eqx.Module):
             key=k2,
         )
 
-    def __call__(self, v: Array) -> Array:
+    def __call__(self, v: IrrepRep) -> IrrepRep:
         x_two, extra = self.fc1(v)
         h = self.act(x_two, extra)
         return self.fc2(h)
@@ -478,7 +559,7 @@ class LocalBondFFN(eqx.Module):
             key=k3,
         )
 
-    def __call__(self, x_local: Array, radial_emb: Array) -> Array:
+    def __call__(self, x_local: IrrepRep, radial_emb: Array) -> IrrepRep:
         x_two, extra = self.fc1(x_local)
         extra = extra + (radial_emb @ self.rad_proj.weight.T + self.rad_proj.bias)
         h = self.act(x_two, extra)

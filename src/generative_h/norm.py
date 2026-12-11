@@ -11,6 +11,7 @@ import numpy as np
 from jax import Array
 
 from generative_h.so2_ops import (
+    IrrepRep,
     _active_cl_mask,
     _degree_index_map,
     _is_uniform_channels,
@@ -84,7 +85,31 @@ class EquivariantMergeLayerNorm(eqx.Module):
         self.affine_weight = jnp.ones((self.channels, n_sectors, lmax + 1), dtype=dtype)
         self.affine_bias_0e = jnp.zeros((self.channels,), dtype=dtype) if centering else None
 
-    def __call__(self, x: Array) -> Array:
+    def __call__(self, x: IrrepRep) -> IrrepRep:
+        if isinstance(x, tuple):
+            x_list = list(x)
+            if self.centering:
+                mean_0e = jnp.mean(x_list[0][..., :, 0, 0], axis=-1, keepdims=True)
+                x_list[0] = x_list[0].at[..., :, 0, 0].add(-mean_0e)
+
+            shared_var = jnp.zeros(x_list[0].shape[:-3], dtype=x_list[0].dtype)
+            for l, x_l in enumerate(x_list):
+                denom = float(self.n_sectors * (self.lmax + 1) * (2 * l + 1))
+                shared_var = shared_var + jnp.mean(jnp.sum(x_l * x_l, axis=(-2, -1)), axis=-1) / denom
+
+            inv_rms = jax.lax.rsqrt(shared_var + jnp.asarray(self.eps, dtype=x_list[0].dtype))[
+                ..., None, None, None
+            ]
+            y_list = []
+            for l, x_l in enumerate(x_list):
+                c_l = x_l.shape[-3]
+                gamma_l = self.affine_weight[:c_l, :, l][:, :, None]
+                y_l = (x_l * inv_rms) * gamma_l
+                if l == 0 and self.affine_bias_0e is not None:
+                    y_l = y_l.at[..., :, 0, 0].add(self.affine_bias_0e[:c_l])
+                y_list.append(y_l)
+            return tuple(y_list)
+
         d_sh = (self.lmax + 1) ** 2
         mask_00 = jnp.asarray(_scalar_00_mask(d_sh, self.n_sectors), dtype=x.dtype)
         c0 = self.channels_by_l[0]

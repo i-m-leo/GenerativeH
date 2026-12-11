@@ -20,6 +20,8 @@ from generative_h.activation import (
 from generative_h.norm import EquivariantMergeLayerNorm
 from generative_h.so2_ops import (
     EquivariantChannelLinear,
+    IrrepRep,
+    IrrepTuple,
     O2Linear,
     _is_uniform_channels,
     _resolve_channels_tuple,
@@ -145,21 +147,31 @@ class SO2MultiHeadVertexAttention(eqx.Module):
 
     def __call__(
         self,
-        v_norm: Array,
-        e_norm: Array,
+        v_norm: IrrepRep,
+        e_norm: IrrepRep,
         edge_src: Array,
         edge_dst: Array,
         edge_dist: Array,
         radial_emb: Array,
-        bond_wigner_d: Array,
+        bond_wigner_d: Array | IrrepTuple,
         node_mask: Array,
         edge_mask: Array,
-    ) -> Array:
-        n_nodes = v_norm.shape[0]
+    ) -> IrrepRep:
+        is_tup = isinstance(v_norm, tuple)
+        dtype = v_norm[0].dtype if is_tup else v_norm.dtype
+        n_nodes = v_norm[0].shape[0] if is_tup else v_norm.shape[0]
         n_edges = edge_src.shape[0]
         d_sh = (self.lmax + 1) ** 2
 
-        x_cat_global = jnp.concatenate([v_norm[edge_src], v_norm[edge_dst], e_norm], axis=1)
+        if is_tup:
+            assert isinstance(e_norm, tuple)
+            x_cat_global: IrrepRep = tuple(
+                jnp.concatenate([v_l[edge_src], v_l[edge_dst], e_l], axis=1)
+                for v_l, e_l in zip(v_norm, e_norm, strict=True)
+            )
+        else:
+            assert not isinstance(e_norm, tuple)
+            x_cat_global = jnp.concatenate([v_norm[edge_src], v_norm[edge_dst], e_norm], axis=1)
         x_cat_local = rotate_to_local(bond_wigner_d, x_cat_global)
 
         x_two, extra_all = self.msg_in(x_cat_local)
@@ -173,11 +185,18 @@ class SO2MultiHeadVertexAttention(eqx.Module):
 
         # In magnetic 4-sector mode, also inject 0ee magnetic dot-product scalar into attention logits
         if self.n_sectors == 4:
-            mag_dot = jnp.mean(
-                jnp.sum(x_cat_local[:, :, 2:4, :] * x_cat_local[:, :, 2:4, :], axis=(-2, -1)),
-                axis=-1,
-                keepdims=True,
-            )
+            if isinstance(x_cat_local, tuple):
+                mag_dot = jnp.mean(
+                    jnp.sum(x_cat_local[0][:, :, 2:4, :] * x_cat_local[0][:, :, 2:4, :], axis=(-2, -1)),
+                    axis=-1,
+                    keepdims=True,
+                )
+            else:
+                mag_dot = jnp.mean(
+                    jnp.sum(x_cat_local[:, :, 2:4, :] * x_cat_local[:, :, 2:4, :], axis=(-2, -1)),
+                    axis=-1,
+                    keepdims=True,
+                )
             alpha_raw = alpha_raw + 0.1 * mag_dot
 
         msg_hidden = self.msg_act(x_two, extra_act)
@@ -186,7 +205,7 @@ class SO2MultiHeadVertexAttention(eqx.Module):
         alpha_heads = alpha_raw.reshape(n_edges, self.num_heads, self.alpha_dim)
         a_mean = jnp.mean(alpha_heads, axis=-1, keepdims=True)
         a_var = jnp.var(alpha_heads, axis=-1, keepdims=True)
-        eps = jnp.asarray(self.alpha_norm.eps, dtype=v_norm.dtype)
+        eps = jnp.asarray(self.alpha_norm.eps, dtype=dtype)
         alpha_normed = (alpha_heads - a_mean) * jax.lax.rsqrt(a_var + eps)
         if self.alpha_norm.weight is not None:
             alpha_normed = alpha_normed * self.alpha_norm.weight
@@ -196,34 +215,54 @@ class SO2MultiHeadVertexAttention(eqx.Module):
         alpha_act = smooth_leaky_relu(alpha_normed, negative_slope=0.2)
         logits = jnp.einsum("eha,ha->eh", alpha_act, self.alpha_vec)
 
-        valid_env = self.envelope(edge_dist) * edge_mask.astype(v_norm.dtype)
+        valid_env = self.envelope(edge_dist) * edge_mask.astype(dtype)
         masked_logits = jnp.where(
-            edge_mask[:, None], logits, jnp.asarray(-1e30, dtype=v_norm.dtype)
+            edge_mask[:, None], logits, jnp.asarray(-1e30, dtype=dtype)
         )
         max_per_node = jax.ops.segment_max(masked_logits, edge_src, num_segments=n_nodes)
         exp_weights = valid_env[:, None] * jnp.exp(
             jnp.clip(logits - max_per_node[edge_src], -60.0, 0.0)
         )
         denom = jax.ops.segment_sum(exp_weights, edge_src, num_segments=n_nodes) + jnp.asarray(
-            1e-12, dtype=v_norm.dtype
+            1e-12, dtype=dtype
         )
         attn = exp_weights / denom[edge_src]
+
+        if isinstance(val_local, tuple):
+            weighted_local: IrrepRep = tuple(
+                val_l.reshape(n_edges, self.num_heads, c_l // self.num_heads, self.n_sectors, 2 * l + 1)
+                * attn[:, :, None, None, None]
+                for l, (val_l, c_l) in enumerate(zip(val_local, self.channels_by_l, strict=True))
+            )
+            weighted_local = tuple(
+                w_l.reshape(n_edges, c_l, self.n_sectors, 2 * l + 1)
+                for l, (w_l, c_l) in enumerate(zip(weighted_local, self.channels_by_l, strict=True))
+            )
+            weighted_global = rotate_to_global(bond_wigner_d, weighted_local)
+            assert isinstance(weighted_global, tuple)
+            agg_nodes: IrrepRep = tuple(
+                jax.ops.segment_sum(wg_l, edge_src, num_segments=n_nodes) for wg_l in weighted_global
+            )
+            out = self.out_proj(agg_nodes)
+            assert isinstance(out, tuple)
+            n_mask = node_mask[:, None, None, None].astype(dtype)
+            return tuple(o_l * n_mask for o_l in out)
 
         if self.is_uniform:
             val_heads = val_local.reshape(
                 n_edges, self.num_heads, self.head_dim, self.n_sectors, d_sh
             )
-            weighted_local = (val_heads * attn[:, :, None, None, None]).reshape(
+            weighted_local_arr = (val_heads * attn[:, :, None, None, None]).reshape(
                 n_edges, self.c_model, self.n_sectors, d_sh
             )
         else:
             head_idx = jnp.arange(self.c_model, dtype=jnp.int32) % self.num_heads
-            weighted_local = val_local * attn[:, head_idx, None, None]
-        weighted_global = rotate_to_global(bond_wigner_d, weighted_local)
+            weighted_local_arr = val_local * attn[:, head_idx, None, None]
+        weighted_global_arr = rotate_to_global(bond_wigner_d, weighted_local_arr)
 
-        agg_nodes = jax.ops.segment_sum(weighted_global, edge_src, num_segments=n_nodes)
-        out = self.out_proj(agg_nodes)
-        return out * node_mask[:, None, None, None].astype(v_norm.dtype)
+        agg_nodes_arr = jax.ops.segment_sum(weighted_global_arr, edge_src, num_segments=n_nodes)
+        out_arr = self.out_proj(agg_nodes_arr)
+        return out_arr * node_mask[:, None, None, None].astype(dtype)
 
 
 class ELCTBlock(eqx.Module):
@@ -319,16 +358,16 @@ class ELCTBlock(eqx.Module):
 
     def __call__(
         self,
-        v: Array,
-        e: Array,
+        v: IrrepRep,
+        e: IrrepRep,
         edge_src: Array,
         edge_dst: Array,
         edge_dist: Array,
         radial_emb: Array,
-        bond_wigner_d: Array,
+        bond_wigner_d: Array | IrrepTuple,
         node_mask: Array,
         edge_mask: Array,
-    ) -> tuple[Array, Array]:
+    ) -> tuple[IrrepRep, IrrepRep]:
         dv = self.attn(
             self.v_norm1(v),
             self.e_norm1(e),
@@ -340,6 +379,31 @@ class ELCTBlock(eqx.Module):
             node_mask,
             edge_mask,
         )
+        if isinstance(v, tuple):
+            assert isinstance(e, tuple) and isinstance(dv, tuple)
+            dtype = v[0].dtype
+            v = tuple(vl + dvl for vl, dvl in zip(v, dv, strict=True))
+            v_mask_f = node_mask[:, None, None, None].astype(dtype)
+            dv_ffn = self.v_ffn(self.v_norm2(v))
+            assert isinstance(dv_ffn, tuple)
+            v = tuple(vl + dfl * v_mask_f for vl, dfl in zip(v, dv_ffn, strict=True))
+
+            v_n3 = self.v_norm3(v)
+            e_n2 = self.e_norm2(e)
+            assert isinstance(v_n3, tuple) and isinstance(e_n2, tuple)
+            edge_cat_global: IrrepRep = tuple(
+                jnp.concatenate([vn_l[edge_src], vn_l[edge_dst], en_l], axis=1)
+                for vn_l, en_l in zip(v_n3, e_n2, strict=True)
+            )
+            edge_cat_local = rotate_to_local(bond_wigner_d, edge_cat_global)
+            de_local = self.e_ffn(edge_cat_local, radial_emb)
+            de_global = rotate_to_global(bond_wigner_d, de_local)
+            assert isinstance(de_global, tuple)
+            valid_env = (self.envelope(edge_dist) * edge_mask.astype(dtype))[:, None, None, None]
+            e = tuple(el + del_l * valid_env for el, del_l in zip(e, de_global, strict=True))
+            return v, e
+
+        assert not isinstance(e, tuple) and not isinstance(dv, tuple)
         v = v + dv
 
         v_mask_f = node_mask[:, None, None, None].astype(v.dtype)
@@ -347,11 +411,11 @@ class ELCTBlock(eqx.Module):
 
         v_n3 = self.v_norm3(v)
         e_n2 = self.e_norm2(e)
-        edge_cat_global = jnp.concatenate([v_n3[edge_src], v_n3[edge_dst], e_n2], axis=1)
-        edge_cat_local = rotate_to_local(bond_wigner_d, edge_cat_global)
+        edge_cat_global_arr = jnp.concatenate([v_n3[edge_src], v_n3[edge_dst], e_n2], axis=1)
+        edge_cat_local_arr = rotate_to_local(bond_wigner_d, edge_cat_global_arr)
 
-        de_local = self.e_ffn(edge_cat_local, radial_emb)
-        de_global = rotate_to_global(bond_wigner_d, de_local)
+        de_local_arr = self.e_ffn(edge_cat_local_arr, radial_emb)
+        de_global_arr = rotate_to_global(bond_wigner_d, de_local_arr)
         valid_env = (self.envelope(edge_dist) * edge_mask.astype(v.dtype))[:, None, None, None]
-        e = e + de_global * valid_env
+        e = e + de_global_arr * valid_env
         return v, e

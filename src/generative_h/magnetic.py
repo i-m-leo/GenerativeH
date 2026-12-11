@@ -30,6 +30,7 @@ import jax
 import jax.numpy as jnp
 from jax import Array
 
+from generative_h.so2_ops import IrrepRep
 from generative_h.symmetry import PHYS_TO_E3NN
 
 
@@ -184,7 +185,7 @@ class MagneticNodeEdgeInjector(eqx.Module):
 
     def __call__(
         self,
-        v_init: Array,
+        v_init: IrrepRep,
         radial_emb: Array,
         mag_moments: Array,
         species_idx: Array,
@@ -192,9 +193,10 @@ class MagneticNodeEdgeInjector(eqx.Module):
         edge_dst: Array,
         node_mask: Array,
         edge_mask: Array,
-    ) -> tuple[Array, Array]:
+    ) -> tuple[IrrepRep, Array]:
         """Inject smooth magnetic features into `(v_init, radial_emb)`."""
-        dt = v_init.dtype
+        is_tup = isinstance(v_init, tuple)
+        dt = v_init[0].dtype if is_tup else v_init.dtype
         n_mask_f = node_mask.astype(dt)
         e_mask_f = edge_mask.astype(dt)
         masked_m = mag_moments * n_mask_f[:, None]
@@ -203,17 +205,37 @@ class MagneticNodeEdgeInjector(eqx.Module):
         cheb_n = self.cheb_basis(masked_m) * n_mask_f[:, None]  # (N, N_mag)
         v_mag_0ee = (cheb_n @ self.node_rad_lin.weight.T) * n_mask_f[:, None]  # (N, C)
 
+        # Multiplicative + additive source-target radial modulation (Eq. 17 of arXiv:2608.16592v2)
+        m_src_rad = cheb_n[edge_src] @ self.edge_src_lin.weight.T
+        m_dst_rad = cheb_n[edge_dst] @ self.edge_dst_lin.weight.T
+        rad_delta = (m_src_rad + m_dst_rad + m_src_rad * m_dst_rad) * e_mask_f[:, None]
+
+        if is_tup:
+            v_out = list(v_init)
+            c0 = v_out[0].shape[1]
+            v_out[0] = v_out[0].at[:, :, 0, 0].add(v_mag_0ee[:, :c0])
+            if self.spinful_soc and self.rsh_weights is not None:
+                rsh = magnetic_regular_solid_harmonics(self.lmax_mag, masked_m)
+                w_sp = self.rsh_weights[species_idx]
+                for l in range(1, self.lmax_mag + 1):
+                    sl = slice(l * l, (l + 1) * (l + 1))
+                    target_sector = 0 if (l % 2 == 0) else 3
+                    c_l = v_out[l].shape[1]
+                    rsh_l = rsh[:, None, sl] * w_sp[:, l - 1, :c_l, None]
+                    v_out[l] = v_out[l].at[:, :, target_sector, :].add(
+                        rsh_l * n_mask_f[:, None, None]
+                    )
+            elif self.nonsoc_edge_lin is not None:
+                ex_inv = non_soc_exchange_edge_invariants(self.lmax_mag, masked_m, edge_src, edge_dst)
+                rad_delta = rad_delta + (ex_inv @ self.nonsoc_edge_lin.weight.T) * e_mask_f[:, None]
+            return tuple(v_out), radial_emb + rad_delta * radial_emb
+
         d_sh = (self.lmax + 1) ** 2
         n_sectors = v_init.shape[2]
         v_delta = jnp.zeros_like(v_init)
         # Add onto (sector=0 [0ee], l=0, m=0)
         mask_s0_0 = jnp.zeros((1, 1, n_sectors, d_sh), dtype=dt).at[0, 0, 0, 0].set(1.0)
         v_delta = v_delta + v_mag_0ee[:, :, None, None] * mask_s0_0
-
-        # Multiplicative + additive source-target radial modulation (Eq. 17 of arXiv:2608.16592v2)
-        m_src_rad = cheb_n[edge_src] @ self.edge_src_lin.weight.T
-        m_dst_rad = cheb_n[edge_dst] @ self.edge_dst_lin.weight.T
-        rad_delta = (m_src_rad + m_dst_rad + m_src_rad * m_dst_rad) * e_mask_f[:, None]
 
         if self.spinful_soc and self.rsh_weights is not None:
             rsh = magnetic_regular_solid_harmonics(self.lmax_mag, masked_m)  # (N, (L_mag+1)^2)

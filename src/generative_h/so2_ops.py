@@ -20,7 +20,10 @@ import jax.numpy as jnp
 import numpy as np
 from jax import Array
 
-from generative_h.symmetry import physical_wigner_d_per_degree
+from generative_h.symmetry import _so3_wigner_d_blocks, physical_wigner_d_per_degree
+
+IrrepTuple = tuple[Array, ...]
+IrrepRep = Array | IrrepTuple
 
 
 @functools.cache
@@ -197,15 +200,50 @@ def compute_bond_wigner_d(edge_vec: Array, lmax: int, n_sectors: int = 2) -> Arr
     raise ValueError(f"Unsupported n_sectors={n_sectors}; expected 2 or 4.")
 
 
-def rotate_to_local(wigner_d: Array, x_global: Array) -> Array:
-    """Transform `(E, ..., C, n_sectors, D)` global features into J-aligned local O(2) frames."""
+def compute_bond_wigner_d_per_l(
+    edge_vec: Array, lmax: int, n_sectors: int = 2
+) -> tuple[Array, ...]:
+    """Compute per-degree `(E, n_sectors, 2l+1, 2l+1)` J-absorbed Wigner-D blocks (zero padding)."""
+    r_loc = build_local_bond_frames(edge_vec)
+    blocks_pos = jax.vmap(lambda r: _so3_wigner_d_blocks(lmax, r))(r_loc)
+    b_j_full = _build_j_basis_matrix(lmax)
+    out: list[Array] = []
+    for l, d_pos in enumerate(blocks_pos):
+        s0, s1 = l * l, (l + 1) * (l + 1)
+        b_j_l = jnp.asarray(b_j_full[s0:s1, s0:s1], dtype=edge_vec.dtype)
+        d_neg = jnp.einsum("ij,ejk->eik", b_j_l, d_pos)
+        if n_sectors == 2:
+            out.append(jnp.stack([d_pos, d_neg], axis=1))
+        elif n_sectors == 4:
+            out.append(jnp.stack([d_pos, d_neg, d_pos, d_neg], axis=1))
+        else:
+            raise ValueError(f"Unsupported n_sectors={n_sectors}; expected 2 or 4.")
+    return tuple(out)
+
+
+def rotate_to_local(wigner_d: Array | tuple[Array, ...], x_global: IrrepRep) -> IrrepRep:
+    """Transform global features (`Array` or per-`l` `tuple`) into J-aligned local O(2) frames."""
+    if isinstance(x_global, tuple):
+        assert isinstance(wigner_d, tuple)
+        out = [x_global[0]]  # l=0 scalar is rotation-invariant (D^(0) = [[1]])
+        for d_l, x_l in zip(wigner_d[1:], x_global[1:], strict=True):
+            out.append(jnp.einsum("esij,e...csj->e...csi", d_l, x_l))
+        return tuple(out)
+    assert not isinstance(wigner_d, tuple)
     if wigner_d.ndim == 4:
         return jnp.einsum("esij,e...csj->e...csi", wigner_d, x_global)
     return jnp.einsum("eij,e...csj->e...csi", wigner_d, x_global)
 
 
-def rotate_to_global(wigner_d: Array, x_local: Array) -> Array:
-    """Inverse-transform `(E, ..., C, n_sectors, D)` local O(2) features to the global frame."""
+def rotate_to_global(wigner_d: Array | tuple[Array, ...], x_local: IrrepRep) -> IrrepRep:
+    """Inverse-transform local O(2) features (`Array` or per-`l` `tuple`) to global frame."""
+    if isinstance(x_local, tuple):
+        assert isinstance(wigner_d, tuple)
+        out = [x_local[0]]
+        for d_l, x_l in zip(wigner_d[1:], x_local[1:], strict=True):
+            out.append(jnp.einsum("esji,e...csj->e...csi", d_l, x_l))
+        return tuple(out)
+    assert not isinstance(wigner_d, tuple)
     if wigner_d.ndim == 4:
         return jnp.einsum("esji,e...csj->e...csi", wigner_d, x_local)
     return jnp.einsum("eji,e...csj->e...csi", wigner_d, x_local)
@@ -288,6 +326,82 @@ def _apply_two_sector_o2_flex(
 
     y_out = y_flat.reshape(*batch_shape, c_out_max, 2, d_sh)
     return y_out, out_m0_p[..., main_m0_dim:]
+
+
+def _apply_two_sector_o2_tuple(
+    x_2sec: IrrepTuple,
+    lmax: int,
+    c_in_by_l: tuple[int, ...],
+    c_out_by_l: tuple[int, ...],
+    w_m0_pos: Array,
+    b_m0_pos: Array | None,
+    w_m0_neg: Array,
+    w_m: tuple[Array, ...],
+) -> tuple[IrrepTuple, Array]:
+    """Zero-padding, scatter-free per-`l` O(2) linear map on `tuple[(..., C_in_l, 2, 2l+1)]`."""
+    # m = 0 (sectors 0 and 1 decouple)
+    x_m0_p = jnp.concatenate([x_2sec[l][..., :, 0, l] for l in range(lmax + 1)], axis=-1)
+    out_m0_p = x_m0_p @ w_m0_pos
+    if b_m0_pos is not None:
+        out_m0_p = out_m0_p + b_m0_pos
+
+    main_m0_dim = sum(c_out_by_l)
+    m0_offsets = np.cumsum(c_out_by_l[:-1]).tolist()
+    y_m0_p_list = jnp.split(out_m0_p[..., :main_m0_dim], m0_offsets, axis=-1)
+
+    x_m0_n = jnp.concatenate([x_2sec[l][..., :, 1, l] for l in range(lmax + 1)], axis=-1)
+    out_m0_n = x_m0_n @ w_m0_neg
+    y_m0_n_list = jnp.split(out_m0_n, m0_offsets, axis=-1)
+
+    # Store per-(l, s, m) outputs: comp[l][s][m_idx_from_-l_to_+l]
+    comp: list[list[list[Array]]] = [
+        [[None] * (2 * l + 1), [None] * (2 * l + 1)] for l in range(lmax + 1)  # type: ignore[list-item]
+    ]
+    for l in range(lmax + 1):
+        comp[l][0][l] = y_m0_p_list[l]
+        comp[l][1][l] = y_m0_n_list[l]
+
+    # m = 1..lmax: single GEMM per m across all (s in {0,1}, l >= m)
+    for m in range(1, lmax + 1):
+        pos_s0 = jnp.concatenate([x_2sec[l][..., :, 0, l + m] for l in range(m, lmax + 1)], axis=-1)
+        pos_s1 = jnp.concatenate([x_2sec[l][..., :, 1, l + m] for l in range(m, lmax + 1)], axis=-1)
+        neg_s0 = jnp.concatenate([x_2sec[l][..., :, 0, l - m] for l in range(m, lmax + 1)], axis=-1)
+        neg_s1 = jnp.concatenate([x_2sec[l][..., :, 1, l - m] for l in range(m, lmax + 1)], axis=-1)
+        xm = jnp.stack(
+            [jnp.concatenate([pos_s0, pos_s1], axis=-1), jnp.concatenate([neg_s0, neg_s1], axis=-1)],
+            axis=-2,
+        )  # (..., 2, 2 * sum_{l>=m} c_in_l)
+        ym = xm @ w_m[m - 1]  # (..., 2, 2 * sum_{l>=m} c_out_l)
+
+        half_out = sum(c_out_by_l[m:])
+        splits_m: list[int] = []
+        acc = 0
+        for s in (0, 1):
+            for l in range(m, lmax + 1):
+                if s > 0 or l > m:
+                    splits_m.append(acc)
+                acc += c_out_by_l[l]
+        # Build cumulative split points for all (s, l >= m) blocks
+        block_sizes = [c_out_by_l[l] for _ in (0, 1) for l in range(m, lmax + 1)]
+        split_pts = np.cumsum(block_sizes[:-1]).tolist()
+        pos_chunks = jnp.split(ym[..., 0, :], split_pts, axis=-1)
+        neg_chunks = jnp.split(ym[..., 1, :], split_pts, axis=-1)
+        _ = half_out
+        idx = 0
+        for s in (0, 1):
+            for l in range(m, lmax + 1):
+                comp[l][s][l + m] = pos_chunks[idx]
+                comp[l][s][l - m] = neg_chunks[idx]
+                idx += 1
+
+    y_tuple = tuple(
+        jnp.stack(
+            [jnp.stack(comp[l][0], axis=-1), jnp.stack(comp[l][1], axis=-1)],
+            axis=-2,
+        )
+        for l in range(lmax + 1)
+    )
+    return y_tuple, out_m0_p[..., main_m0_dim:]
 
 
 class O2Linear(eqx.Module):
@@ -389,8 +503,42 @@ class O2Linear(eqx.Module):
             self.w_m0_neg_to = None
             self.w_m_to = ()
 
-    def __call__(self, x_local: Array) -> Array | tuple[Array, Array]:
-        """Apply `O(2) x Z_2^T`-equivariant linear projection on `(..., C_in, n_sectors, D)`."""
+    def __call__(self, x_local: IrrepRep) -> IrrepRep | tuple[IrrepRep, Array]:
+        """Apply `O(2) x Z_2^T`-equivariant linear projection on `Array` or per-`l` `tuple`."""
+        if isinstance(x_local, tuple):
+            x_te = tuple(x_l[..., :2, :] for x_l in x_local)
+            y_te, extra = _apply_two_sector_o2_tuple(
+                x_te,
+                self.lmax,
+                self.c_in_by_l,
+                self.c_out_by_l,
+                self.w_m0_pos,
+                self.b_m0_pos,
+                self.w_m0_neg,
+                self.w_m,
+            )
+            if self.n_sectors == 4:
+                assert self.w_m0_pos_to is not None and self.w_m0_neg_to is not None
+                x_to = tuple(x_l[..., 2:4, :] for x_l in x_local)
+                y_to, _ = _apply_two_sector_o2_tuple(
+                    x_to,
+                    self.lmax,
+                    self.c_in_by_l,
+                    self.c_out_by_l,
+                    self.w_m0_pos_to,
+                    None,
+                    self.w_m0_neg_to,
+                    self.w_m_to,
+                )
+                y_out: IrrepRep = tuple(
+                    jnp.concatenate([a, b], axis=-2) for a, b in zip(y_te, y_to, strict=True)
+                )
+            else:
+                y_out = y_te
+            if self.extra_m0_out > 0:
+                return y_out, extra
+            return y_out
+
         if self.is_uniform:
             y_te, extra = _apply_two_sector_o2(
                 x_local[..., :2, :],
@@ -531,7 +679,24 @@ class EquivariantChannelLinear(eqx.Module):
             self.w_extra = None
             self.b_extra = None
 
-    def __call__(self, x: Array) -> Array | tuple[Array, Array]:
+    def __call__(self, x: IrrepRep) -> IrrepRep | tuple[IrrepRep, Array]:
+        if isinstance(x, tuple):
+            y_list = []
+            for l in range(self.lmax + 1):
+                w_l = self.weight[:, l, :, :] if self.is_uniform else self.weight_per_l[l]
+                y_l = jnp.einsum("...csd,sco->...osd", x[l], w_l)
+                if l == 0 and self.bias_0e is not None:
+                    y_l = y_l.at[..., :, 0, 0].add(self.bias_0e)
+                y_list.append(y_l)
+            y_tup: IrrepRep = tuple(y_list)
+            if self.extra_scalar_out > 0 and self.w_extra is not None:
+                s_in = x[0][..., :, 0, 0]
+                extra = s_in @ self.w_extra
+                if self.b_extra is not None:
+                    extra = extra + self.b_extra
+                return y_tup, extra
+            return y_tup
+
         d_sh = (self.lmax + 1) ** 2
         if self.is_uniform:
             l_map = _degree_index_map(self.lmax)
