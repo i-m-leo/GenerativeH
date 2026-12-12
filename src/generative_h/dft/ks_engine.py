@@ -3,16 +3,17 @@
 Evaluates the exact periodic Kohn-Sham energy functional:
     `E_KS[rho] = Tr(rho (T + V_NL)) + E_loc[n] + E_Hartree[n] + E_xc[n] + E_II`
 and obtains the reconstructed sparse real-space Kohn-Sham Hamiltonian blocks
-`H_tilde[rho] = dE_KS / d(rho)` directly via `jax.value_and_grad`, guaranteeing machine-precision
-variational consistency and second-order differentiability (`d H_tilde / d rho`) for end-to-end
-self-consistency residual backpropagation.
+`H_tilde[rho] = dE_KS / d(rho)` directly via `jax.value_and_grad`, supporting both:
+  1. `"dense"` precomputed orbital grid contexts (`PeriodicKSContext`) for small reference cells, and
+  2. `"otf"` block-wise On-The-Fly orbital evaluation (`PeriodicOTFContext`) eliminating the
+     `(N_img * D, N_act)` dense orbital tensor in preparation, forward, and backward passes (`R1-R3`).
 """
 
 from __future__ import annotations
 
 import math
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 
 import equinox as eqx
@@ -30,13 +31,26 @@ from generative_h.dft.density_matrix import (
     make_monkhorst_pack_kmesh,
     solve_bloch_density_matrix_jax,
 )
+from generative_h.dft.geometry_io import DFTBackend, validate_dft_backend_options
 from generative_h.dft.integrals import (
     compute_ewald_ion_energy_ev,
     compute_one_electron_matrices,
     real_ylm_quantum,
 )
 from generative_h.dft.orb_upf import NormConservingUPF, NumericalOrbitalBasis
-from generative_h.dft.xc import XCFunctionalName, lda_pw92_exc_density, pbe_exc_density
+from generative_h.dft.otf_blocks import (
+    _JIT_OTF_FOCK_TENSORS,
+    EnergyBreakdown,
+    OTFBlockConfig,
+    PeriodicOTFContext,
+    RunSharedCache,
+    build_single_otf_ks_context,
+    evaluate_otf_energy_and_fock_tensors,
+    evaluate_otf_grid_density_jax,
+    ks_grid_potential_terms_ev,
+    ks_hartree_and_xc_ev,
+)
+from generative_h.dft.xc import XCFunctionalName
 from generative_h.graph import (
     CrystalStructure,
     PeriodicCrystalGraph,
@@ -46,7 +60,7 @@ from generative_h.io.abacus import BOHR_TO_ANGSTROM, HARTREE_TO_EV
 
 
 class PeriodicKSContext(eqx.Module):
-    """Precomputed JAX PyTree tensors for a periodic crystal structure enabling single-JIT XLA execution."""
+    """Precomputed dense-grid JAX PyTree tensors for a periodic crystal structure (`backend='dense'`)."""
 
     name: str = eqx.field(static=True)
     atomic_numbers_tuple: tuple[int, ...] = eqx.field(static=True)
@@ -90,6 +104,9 @@ class PeriodicKSContext(eqx.Module):
             cart_coords=np.asarray(self.cart_coords_angstrom, dtype=np.float64),
             fermi_energy_ev=self.fermi_energy_ref_ev,
         )
+
+
+AnyKSContext = PeriodicKSContext | PeriodicOTFContext
 
 
 @dataclass
@@ -249,6 +266,76 @@ def _compute_local_pseudopotential_grid_ha(
     return vloc_r, g_cart_masked, coulomb_kernel, sph_mask
 
 
+def _build_dense_psi_grid_blocks(
+    structure: CrystalStructure,
+    basis_map: Mapping[int, NumericalOrbitalBasis],
+    splines_by_z: Mapping[int, list[CubicSpline]],
+    frac_grid: np.ndarray,
+    d_max: int,
+) -> tuple[np.ndarray, list[tuple[int, int, int, int]], list[np.ndarray]]:
+    """Construct full active-grid NAO blocks for `backend='dense'` (never called in `backend='otf'`)."""
+    n_real = len(structure.atomic_numbers)
+    lat_bohr = structure.lattice / BOHR_TO_ANGSTROM
+    coords_bohr = structure.cart_coords / BOHR_TO_ANGSTROM
+    cart_grid = frac_grid @ lat_bohr
+
+    max_rc = max(basis_map[int(z)].rcut_bohr for z in structure.atomic_numbers)
+    inv_lat_bohr = np.linalg.inv(lat_bohr)
+    atom_frac = (coords_bohr @ inv_lat_bohr) % 1.0
+    perp_heights = 1.0 / np.linalg.norm(inv_lat_bohr, axis=0)
+    active_bool = np.ones((len(frac_grid),), dtype=bool)
+    for ax_i in range(3):
+        if perp_heights[ax_i] > 2.0 * max_rc + 0.5:
+            df = np.abs(
+                ((frac_grid[:, ax_i : ax_i + 1] - atom_frac[None, :, ax_i] + 0.5) % 1.0) - 0.5
+            )
+            min_perp_d = np.min(df, axis=1) * perp_heights[ax_i]
+            active_bool &= min_perp_d <= (max_rc + 0.05)
+    act_idx = np.where(active_bool)[0]
+    act_pts = cart_grid[act_idx]
+    act_min = act_pts.min(axis=0)
+    act_max = act_pts.max(axis=0)
+
+    cell_diag = float(np.linalg.norm(np.abs(lat_bohr).sum(axis=0)))
+    img_shifts = enumerate_lattice_translations(lat_bohr, max_rc + cell_diag + 0.5)
+    img_atoms: list[tuple[int, int, int, int]] = []
+    psi_blocks: list[np.ndarray] = []
+
+    for sh in img_shifts:
+        sh_cart = sh @ lat_bohr
+        for ia in range(n_real):
+            z_ia = int(structure.atomic_numbers[ia])
+            bas = basis_map[z_ia]
+            rc_ia = bas.rcut_bohr
+            center = coords_bohr[ia] + sh_cart
+            if np.any(center < act_min - rc_ia) or np.any(center > act_max + rc_ia):
+                continue
+            disp = act_pts - center[None, :]
+            dists = np.linalg.norm(disp, axis=-1)
+            if float(np.min(dists)) >= rc_ia:
+                continue
+            inside = dists < rc_ia
+            psi_img = np.zeros((d_max, len(act_pts)), dtype=np.float64)
+            d_in = dists[inside]
+            ylm_in = real_ylm_quantum(bas.lmax, disp[inside])
+            offs = bas.shell_offsets
+            for ish, sh_rad in enumerate(bas.shells):
+                s0, s1 = offs[ish], offs[ish + 1]
+                l_s = sh_rad.l
+                r_val = np.where(
+                    d_in < 1e-12,
+                    sh_rad.values[0] if l_s == 0 else 0.0,
+                    splines_by_z[z_ia][ish](d_in),
+                )
+                psi_img[s0:s1, inside] = (
+                    r_val[:, None] * ylm_in[:, l_s * l_s : (l_s + 1) * (l_s + 1)]
+                ).T
+            img_atoms.append((ia, int(sh[0]), int(sh[1]), int(sh[2])))
+            psi_blocks.append(psi_img)
+
+    return act_idx, img_atoms, psi_blocks
+
+
 def build_periodic_ks_contexts(
     items: Sequence[tuple[str, CrystalStructure, PeriodicCrystalGraph]],
     basis_map: Mapping[int, NumericalOrbitalBasis],
@@ -258,8 +345,13 @@ def build_periodic_ks_contexts(
     ecut_rho_ry: float = 135.0,
     base_kmesh: tuple[int, int, int] = (9, 9, 1),
     reference_lattice_norms_angstrom: tuple[float, float, float] | None = None,
-) -> list[PeriodicKSContext]:
-    """Precompute bucket-aligned `PeriodicKSContext`s for a dataset of periodic crystal structures."""
+    backend: DFTBackend = "dense",
+    otf_block_config: OTFBlockConfig | None = None,
+    species_table: Sequence[int] | None = None,
+    shared_cache: RunSharedCache | None = None,
+) -> list[AnyKSContext]:
+    """Precompute bucket-aligned periodic Kohn-Sham contexts (`backend='dense'` or `'otf'`)."""
+    resolved_backend = validate_dft_backend_options(backend, xc_functional="PBE", dtype=jnp.float64)
     if not items:
         return []
 
@@ -276,6 +368,86 @@ def build_periodic_ks_contexts(
         by_n_atoms.setdefault(len(st.atomic_numbers), []).append(idx)
 
     uniq_z_all = sorted({int(z) for _, st, _ in items for z in st.atomic_numbers})
+    sp_tuple = tuple(uniq_z_all) if species_table is None else tuple(int(z) for z in species_table)
+
+    if resolved_backend == "otf":
+        otf_results: list[PeriodicOTFContext | None] = [None] * len(items)
+        base_bcfg = OTFBlockConfig() if otf_block_config is None else otf_block_config
+        for n_real, group_indices in sorted(by_n_atoms.items()):
+            max_nodes_pad = n_real + 1
+            max_edges_pad = (
+                max(int(np.sum(np.asarray(items[i][2].edge_mask))) for i in group_indices) + 1
+            )
+            max_lat_bohr = np.zeros((3, 3), dtype=np.float64)
+            for ax in range(3):
+                max_len = max(
+                    float(np.linalg.norm(items[i][1].lattice[ax])) for i in group_indices
+                )
+                max_lat_bohr[ax, ax] = max_len / BOHR_TO_ANGSTROM
+            grid_shape = _choose_fft_grid_shape(max_lat_bohr, ecut_rho_ry)
+
+            rep_lat = items[group_indices[0]][1].lattice
+            scale_1 = max(1, int(round(float(np.linalg.norm(rep_lat[0])) / ref_norms[0])))
+            scale_2 = max(1, int(round(float(np.linalg.norm(rep_lat[1])) / ref_norms[1])))
+            scale_3 = max(1, int(round(float(np.linalg.norm(rep_lat[2])) / ref_norms[2])))
+            nk1 = max(1, int(math.ceil(base_kmesh[0] / scale_1)))
+            nk2 = max(1, int(math.ceil(base_kmesh[1] / scale_2)))
+            nk3 = max(1, int(math.ceil(base_kmesh[2] / scale_3)))
+
+            # Build per-structure OTF contexts directly without ever touching dense psi_grid
+            group_ctxs = [
+                build_single_otf_ks_context(
+                    items[i][0],
+                    items[i][1],
+                    basis_map,
+                    upf_map,
+                    raw_graph=items[i][2],
+                    species_table=sp_tuple,
+                    cutoff_angstrom=cutoff_angstrom,
+                    ecut_rho_ry=ecut_rho_ry,
+                    kmesh=(nk1, nk2, nk3),
+                    max_nodes_pad=max_nodes_pad,
+                    max_edges_pad=max_edges_pad,
+                    grid_shape_override=grid_shape,
+                    block_cfg=base_bcfg,
+                    shared_cache=shared_cache,
+                )
+                for i in group_indices
+            ]
+            # Align block count across the group if multiple structures share the bucket
+            if len(group_ctxs) > 1 and len({c.n_blocks_pad for c in group_ctxs}) > 1:
+                max_b = max(c.n_blocks_pad for c in group_ctxs)
+                max_pts_c = max(c.pts_cap for c in group_ctxs)
+                max_img_c = max(c.img_cap for c in group_ctxs)
+                aligned_cfg = replace(
+                    base_bcfg,
+                    point_bucket_caps=(max_pts_c,),
+                    image_bucket_caps=(max_img_c,),
+                    block_count_buckets=(max_b,),
+                )
+                group_ctxs = [
+                    build_single_otf_ks_context(
+                        items[i][0],
+                        items[i][1],
+                        basis_map,
+                        upf_map,
+                        raw_graph=items[i][2],
+                        species_table=sp_tuple,
+                        cutoff_angstrom=cutoff_angstrom,
+                        ecut_rho_ry=ecut_rho_ry,
+                        kmesh=(nk1, nk2, nk3),
+                        max_nodes_pad=max_nodes_pad,
+                        max_edges_pad=max_edges_pad,
+                        grid_shape_override=grid_shape,
+                        block_cfg=aligned_cfg,
+                        shared_cache=shared_cache,
+                    )
+                    for i in group_indices
+                ]
+            for pos, i in enumerate(group_indices):
+                otf_results[i] = group_ctxs[pos]
+        return [r for r in otf_results if r is not None]
+
     d_max = max(basis_map[z].num_orbitals for z in uniq_z_all)
     splines_by_z = {
         z: [
@@ -328,66 +500,12 @@ def build_periodic_ks_contexts(
             e_ewald = compute_ewald_ion_energy_ev(st, upf_map)
 
             lat_bohr = st.lattice / BOHR_TO_ANGSTROM
-            coords_bohr = st.cart_coords / BOHR_TO_ANGSTROM
             omega = abs(float(np.linalg.det(lat_bohr)))
             dv = omega / (n1 * n2 * n3)
-            cart_grid = frac_grid @ lat_bohr
 
-            max_rc = max(basis_map[int(z)].rcut_bohr for z in st.atomic_numbers)
-            # SO(3)- and PBC-wrap-invariant Cauchy-Schwarz active grid mask via reciprocal normals
-            inv_lat_bohr = np.linalg.inv(lat_bohr)
-            atom_frac = (coords_bohr @ inv_lat_bohr) % 1.0
-            perp_heights = 1.0 / np.linalg.norm(inv_lat_bohr, axis=0)
-            active_bool = np.ones((len(frac_grid),), dtype=bool)
-            for ax_i in range(3):
-                if perp_heights[ax_i] > 2.0 * max_rc + 0.5:
-                    df = np.abs(
-                        ((frac_grid[:, ax_i : ax_i + 1] - atom_frac[None, :, ax_i] + 0.5) % 1.0)
-                        - 0.5
-                    )
-                    min_perp_d = np.min(df, axis=1) * perp_heights[ax_i]
-                    active_bool &= min_perp_d <= (max_rc + 0.05)
-            act_idx = np.where(active_bool)[0]
-            act_pts = cart_grid[act_idx]
-            act_min = act_pts.min(axis=0)
-            act_max = act_pts.max(axis=0)
-
-            cell_diag = float(np.linalg.norm(np.abs(lat_bohr).sum(axis=0)))
-            img_shifts = enumerate_lattice_translations(lat_bohr, max_rc + cell_diag + 0.5)
-            img_atoms: list[tuple[int, int, int, int]] = []
-            psi_blocks: list[np.ndarray] = []
-
-            for sh in img_shifts:
-                sh_cart = sh @ lat_bohr
-                for ia in range(n_real):
-                    z_ia = int(st.atomic_numbers[ia])
-                    bas = basis_map[z_ia]
-                    rc_ia = bas.rcut_bohr
-                    center = coords_bohr[ia] + sh_cart
-                    if np.any(center < act_min - rc_ia) or np.any(center > act_max + rc_ia):
-                        continue
-                    disp = act_pts - center[None, :]
-                    dists = np.linalg.norm(disp, axis=-1)
-                    if float(np.min(dists)) >= rc_ia:
-                        continue
-                    inside = dists < rc_ia
-                    psi_img = np.zeros((d_max, len(act_pts)), dtype=np.float64)
-                    d_in = dists[inside]
-                    ylm_in = real_ylm_quantum(bas.lmax, disp[inside])
-                    offs = bas.shell_offsets
-                    for ish, sh_rad in enumerate(bas.shells):
-                        s0, s1 = offs[ish], offs[ish + 1]
-                        l_s = sh_rad.l
-                        r_val = np.where(
-                            d_in < 1e-12,
-                            sh_rad.values[0] if l_s == 0 else 0.0,
-                            splines_by_z[z_ia][ish](d_in),
-                        )
-                        psi_img[s0:s1, inside] = (
-                            r_val[:, None] * ylm_in[:, l_s * l_s : (l_s + 1) * (l_s + 1)]
-                        ).T
-                    img_atoms.append((ia, int(sh[0]), int(sh[1]), int(sh[2])))
-                    psi_blocks.append(psi_img)
+            act_idx, img_atoms, psi_blocks = _build_dense_psi_grid_blocks(
+                st, basis_map, splines_by_z, frac_grid, d_max
+            )
 
             vloc_r, g_cart_m, coul_k, _ = _compute_local_pseudopotential_grid_ha(
                 st, upf_map, grid_shape
@@ -583,6 +701,146 @@ def build_periodic_ks_contexts(
     return [r for r in results if r is not None]
 
 
+def evaluate_dense_grid_density_jax(
+    rho_onsite: Array,
+    rho_offsite: Array,
+    psi_grid: Array,
+    active_grid_idx: Array,
+    active_point_mask: Array,
+    on_pair_img: Array,
+    on_pair_atom: Array,
+    off_pair_img1: Array,
+    off_pair_img2: Array,
+    off_pair_edge: Array,
+    n_img_pad: int,
+    d_orb: int,
+    grid_shape: tuple[int, int, int],
+) -> tuple[Array, Array]:
+    """Compute `(n_act, n_full)` for `backend='dense'`."""
+    n1, n2, n3 = grid_shape
+    n_grid_tot = n1 * n2 * n3
+
+    p_blocks = jnp.zeros((n_img_pad, n_img_pad, d_orb, d_orb), dtype=rho_onsite.dtype)
+    p_blocks = p_blocks.at[on_pair_img, on_pair_img].set(rho_onsite[on_pair_atom])
+    p_blocks = p_blocks.at[off_pair_img1, off_pair_img2].set(rho_offsite[off_pair_edge])
+    p_mat = p_blocks.transpose(0, 2, 1, 3).reshape(n_img_pad * d_orb, n_img_pad * d_orb)
+
+    n_act = jnp.sum(psi_grid * (p_mat @ psi_grid), axis=0) * active_point_mask
+    n_full = (
+        jnp.zeros((n_grid_tot,), dtype=rho_onsite.dtype)
+        .at[active_grid_idx]
+        .add(n_act)
+        .reshape(n1, n2, n3)
+    )
+    return n_act, n_full
+
+
+def evaluate_ks_grid_density(
+    ctx: AnyKSContext,
+    rho_onsite: Array,
+    rho_offsite: Array,
+) -> Array:
+    """Return 3D scalar electron density `n_full(r)` (`(N1, N2, N3)`) for either `dense` or `otf` context."""
+    if isinstance(ctx, PeriodicOTFContext):
+        validate_dft_backend_options("otf", xc_functional="PBE", dtype=rho_onsite.dtype)
+        return evaluate_otf_grid_density_jax(
+            rho_onsite,
+            rho_offsite,
+            ctx.lattice_bohr,
+            ctx.blk_grid_idx,
+            ctx.blk_point_mask,
+            ctx.blk_img_centers_bohr,
+            ctx.blk_img_sp_idx,
+            ctx.blk_img_valid,
+            ctx.blk_pair_is_onsite,
+            ctx.blk_pair_is_offsite,
+            ctx.blk_pair_idx,
+            ctx.basis_table,
+            ctx.grid_shape,
+        )
+
+    _, n_full = evaluate_dense_grid_density_jax(
+        rho_onsite,
+        rho_offsite,
+        ctx.psi_grid,
+        ctx.active_grid_idx,
+        ctx.active_point_mask,
+        ctx.on_pair_img,
+        ctx.on_pair_atom,
+        ctx.off_pair_img1,
+        ctx.off_pair_img2,
+        ctx.off_pair_edge,
+        ctx.n_img_pad,
+        ctx.d_orb,
+        ctx.grid_shape,
+    )
+    return n_full
+
+
+def evaluate_ks_energy_breakdown(
+    ctx: AnyKSContext,
+    rho_onsite: Array,
+    rho_offsite: Array,
+    *,
+    xc_functional: XCFunctionalName = "PBE",
+) -> EnergyBreakdown:
+    """Compute diagnostic term-by-term Kohn-Sham energy breakdown in eV (`1e`, `loc`, `Hartree`, `XC`, `Ewald`)."""
+    if isinstance(ctx, PeriodicOTFContext):
+        validate_dft_backend_options("otf", xc_functional=xc_functional, dtype=rho_onsite.dtype)
+        e_1e = float(jnp.sum(rho_onsite * ctx.h1e_onsite_ev) + jnp.sum(rho_offsite * ctx.h1e_offsite_ev))
+        n_full = evaluate_ks_grid_density(ctx, rho_onsite, rho_offsite)
+        e_loc, e_h, e_xc = ks_grid_potential_terms_ev(
+            n_full,
+            ctx.vloc_full_ha,
+            ctx.g_cart_masked,
+            ctx.coulomb_kernel,
+            jnp.asarray(ctx.omega_bohr3, dtype=jnp.float64),
+            jnp.asarray(ctx.dv_bohr3, dtype=jnp.float64),
+            xc_functional,
+        )
+        e_loc_f, e_h_f, e_xc_f = float(e_loc), float(e_h), float(e_xc)
+    else:
+        validate_dft_backend_options("dense", xc_functional=xc_functional, dtype=rho_onsite.dtype)
+        e_1e = float(jnp.sum(rho_onsite * ctx.h1e_onsite_ev) + jnp.sum(rho_offsite * ctx.h1e_offsite_ev))
+        n_act, n_full = evaluate_dense_grid_density_jax(
+            rho_onsite,
+            rho_offsite,
+            ctx.psi_grid,
+            ctx.active_grid_idx,
+            ctx.active_point_mask,
+            ctx.on_pair_img,
+            ctx.on_pair_atom,
+            ctx.off_pair_img1,
+            ctx.off_pair_img2,
+            ctx.off_pair_edge,
+            ctx.n_img_pad,
+            ctx.d_orb,
+            ctx.grid_shape,
+        )
+        e_loc_f = float(ctx.dv_bohr3 * jnp.sum(n_act * ctx.vloc_active_ha) * HARTREE_TO_EV)
+        e_h, e_xc = ks_hartree_and_xc_ev(
+            n_full,
+            ctx.g_cart_masked,
+            ctx.coulomb_kernel,
+            jnp.asarray(ctx.omega_bohr3, dtype=jnp.float64),
+            jnp.asarray(ctx.dv_bohr3, dtype=jnp.float64),
+            xc_functional,
+        )
+        e_h_f, e_xc_f = float(e_h), float(e_xc)
+
+    e_ew = float(ctx.e_ewald_ev)
+    e_el = e_1e + e_loc_f + e_h_f + e_xc_f
+    return EnergyBreakdown(
+        e_1e_ev=e_1e,
+        e_loc_ev=e_loc_f,
+        e_hartree_ev=e_h_f,
+        e_xc_ev=e_xc_f,
+        e_ewald_ev=e_ew,
+        e_electronic_ev=e_el,
+        e_total_ev=e_el + e_ew,
+    )
+
+
 def ks_electronic_energy_ev_core(
     rho_pair: tuple[Array, Array],
     psi_grid: Array,
@@ -605,42 +863,30 @@ def ks_electronic_energy_ev_core(
     grid_shape: tuple[int, int, int],
     xc_functional: XCFunctionalName = "PBE",
 ) -> Array:
-    """Pure-JAX electronic Kohn-Sham energy `E_elec[rho]` in eV (excluding ion-ion `E_II`)."""
+    """Pure-JAX electronic Kohn-Sham energy `E_elec[rho]` in eV (`backend='dense'`, excluding `E_II`)."""
     rho_on, rho_off = rho_pair
-    n1, n2, n3 = grid_shape
-    n_grid_tot = n1 * n2 * n3
-
     e_1e_ev = jnp.sum(rho_on * h1e_onsite_ev) + jnp.sum(rho_off * h1e_offsite_ev)
 
-    p_blocks = jnp.zeros((n_img_pad, n_img_pad, d_orb, d_orb), dtype=rho_on.dtype)
-    p_blocks = p_blocks.at[on_pair_img, on_pair_img].set(rho_on[on_pair_atom])
-    p_blocks = p_blocks.at[off_pair_img1, off_pair_img2].set(rho_off[off_pair_edge])
-    p_mat = p_blocks.transpose(0, 2, 1, 3).reshape(n_img_pad * d_orb, n_img_pad * d_orb)
-
-    n_act = jnp.sum(psi_grid * (p_mat @ psi_grid), axis=0) * active_point_mask
-    n_full = (
-        jnp.zeros((n_grid_tot,), dtype=rho_on.dtype)
-        .at[active_grid_idx]
-        .add(n_act)
-        .reshape(n1, n2, n3)
+    n_act, n_full = evaluate_dense_grid_density_jax(
+        rho_on,
+        rho_off,
+        psi_grid,
+        active_grid_idx,
+        active_point_mask,
+        on_pair_img,
+        on_pair_atom,
+        off_pair_img1,
+        off_pair_img2,
+        off_pair_edge,
+        n_img_pad,
+        d_orb,
+        grid_shape,
     )
-
-    e_loc_ha = dv_bohr3 * jnp.sum(n_act * vloc_active_ha)
-
-    fft_n = jnp.fft.fftn(n_full)
-    n_g = fft_n / n_grid_tot
-    e_hartree_ha = 0.5 * omega_bohr3 * jnp.sum(coulomb_kernel * (jnp.abs(n_g) ** 2))
-
-    if xc_functional == "PBE":
-        gnx = jnp.real(jnp.fft.ifftn(1.0j * g_cart_masked[..., 0] * fft_n))
-        gny = jnp.real(jnp.fft.ifftn(1.0j * g_cart_masked[..., 1] * fft_n))
-        gnz = jnp.real(jnp.fft.ifftn(1.0j * g_cart_masked[..., 2] * fft_n))
-        sigma = (gnx**2) + (gny**2) + (gnz**2)
-        e_xc_ha = dv_bohr3 * jnp.sum(pbe_exc_density(n_full, sigma))
-    else:
-        e_xc_ha = dv_bohr3 * jnp.sum(lda_pw92_exc_density(n_full))
-
-    return e_1e_ev + (e_loc_ha + e_hartree_ha + e_xc_ha) * HARTREE_TO_EV
+    e_loc_ev = dv_bohr3 * jnp.sum(n_act * vloc_active_ha) * HARTREE_TO_EV
+    e_hartree_ev, e_xc_ev = ks_hartree_and_xc_ev(
+        n_full, g_cart_masked, coulomb_kernel, omega_bohr3, dv_bohr3, xc_functional
+    )
+    return e_1e_ev + e_loc_ev + e_hartree_ev + e_xc_ev
 
 
 _KS_VAL_AND_GRAD = jax.value_and_grad(ks_electronic_energy_ev_core, argnums=0)
@@ -712,13 +958,44 @@ _JIT_FOCK_TENSORS = jax.jit(
 
 
 def evaluate_ks_energy_and_fock_jax(
-    ctx: PeriodicKSContext,
+    ctx: AnyKSContext,
     rho_onsite: Array,
     rho_offsite: Array,
     *,
     xc_functional: XCFunctionalName = "PBE",
 ) -> tuple[Array, Array, Array]:
-    """Return `(e_total_ev, h_tilde_onsite_ev, h_tilde_offsite_ev)` for `ctx`."""
+    """Return `(e_total_ev, h_tilde_onsite_ev, h_tilde_offsite_ev)` for `dense` or `otf` `ctx`."""
+    if isinstance(ctx, PeriodicOTFContext):
+        validate_dft_backend_options("otf", xc_functional=xc_functional, dtype=rho_onsite.dtype)
+        return evaluate_otf_energy_and_fock_tensors(
+            rho_onsite,
+            rho_offsite,
+            ctx.lattice_bohr,
+            ctx.h1e_onsite_ev,
+            ctx.h1e_offsite_ev,
+            ctx.vloc_full_ha,
+            ctx.g_cart_masked,
+            ctx.coulomb_kernel,
+            ctx.blk_grid_idx,
+            ctx.blk_point_mask,
+            ctx.blk_img_centers_bohr,
+            ctx.blk_img_sp_idx,
+            ctx.blk_img_valid,
+            ctx.blk_pair_is_onsite,
+            ctx.blk_pair_is_offsite,
+            ctx.blk_pair_idx,
+            ctx.basis_table,
+            ctx.graph.node_mask,
+            ctx.graph.edge_mask,
+            ctx.graph.conj_edge_index,
+            jnp.asarray(ctx.omega_bohr3, dtype=jnp.float64),
+            jnp.asarray(ctx.dv_bohr3, dtype=jnp.float64),
+            jnp.asarray(ctx.e_ewald_ev, dtype=jnp.float64),
+            ctx.grid_shape,
+            xc_functional,
+        )
+
+    validate_dft_backend_options("dense", xc_functional=xc_functional, dtype=rho_onsite.dtype)
     return evaluate_ks_energy_and_fock_tensors(
         rho_onsite,
         rho_offsite,
@@ -749,13 +1026,44 @@ def evaluate_ks_energy_and_fock_jax(
 
 
 def evaluate_ks_energy_and_fock_jit(
-    ctx: PeriodicKSContext,
+    ctx: AnyKSContext,
     rho_onsite: Array,
     rho_offsite: Array,
     *,
     xc_functional: XCFunctionalName = "PBE",
 ) -> tuple[Array, Array, Array]:
-    """Single-compiled XLA execution of `evaluate_ks_energy_and_fock_jax`."""
+    """Single-compiled XLA execution of `evaluate_ks_energy_and_fock_jax` for `dense` or `otf` `ctx`."""
+    if isinstance(ctx, PeriodicOTFContext):
+        validate_dft_backend_options("otf", xc_functional=xc_functional, dtype=rho_onsite.dtype)
+        return _JIT_OTF_FOCK_TENSORS(
+            rho_onsite,
+            rho_offsite,
+            ctx.lattice_bohr,
+            ctx.h1e_onsite_ev,
+            ctx.h1e_offsite_ev,
+            ctx.vloc_full_ha,
+            ctx.g_cart_masked,
+            ctx.coulomb_kernel,
+            ctx.blk_grid_idx,
+            ctx.blk_point_mask,
+            ctx.blk_img_centers_bohr,
+            ctx.blk_img_sp_idx,
+            ctx.blk_img_valid,
+            ctx.blk_pair_is_onsite,
+            ctx.blk_pair_is_offsite,
+            ctx.blk_pair_idx,
+            ctx.basis_table,
+            ctx.graph.node_mask,
+            ctx.graph.edge_mask,
+            ctx.graph.conj_edge_index,
+            jnp.asarray(ctx.omega_bohr3, dtype=jnp.float64),
+            jnp.asarray(ctx.dv_bohr3, dtype=jnp.float64),
+            jnp.asarray(ctx.e_ewald_ev, dtype=jnp.float64),
+            ctx.grid_shape,
+            xc_functional,
+        )
+
+    validate_dft_backend_options("dense", xc_functional=xc_functional, dtype=rho_onsite.dtype)
     return _JIT_FOCK_TENSORS(
         rho_onsite,
         rho_offsite,
@@ -820,7 +1128,7 @@ def _jit_diag_density_step(
 
 
 def build_label_free_atomic_density(
-    ctx: PeriodicKSContext,
+    ctx: AnyKSContext,
     basis_map: Mapping[int, NumericalOrbitalBasis],
     upf_map: Mapping[int, NormConservingUPF],
 ) -> tuple[Array, Array]:
@@ -829,9 +1137,10 @@ def build_label_free_atomic_density(
     e_pad = int(ctx.s_offsite.shape[0])
     rho_on = np.zeros((n_pad, ctx.d_orb, ctx.d_orb), dtype=np.float64)
     rho_off = np.zeros((e_pad, ctx.d_orb, ctx.d_orb), dtype=np.float64)
+    z_tuple = ctx.atomic_numbers_tuple
 
     for ia in range(ctx.n_real_atoms):
-        z = int(ctx.structure.atomic_numbers[ia])
+        z = int(z_tuple[ia])
         bas = basis_map[z]
         zv = float(upf_map[z].z_valence)
         rem = zv
@@ -851,7 +1160,7 @@ def build_label_free_atomic_density(
 
 
 def run_nao_scf(
-    ctx: PeriodicKSContext,
+    ctx: AnyKSContext,
     basis_map: Mapping[int, NumericalOrbitalBasis],
     upf_map: Mapping[int, NormConservingUPF],
     *,
@@ -862,7 +1171,10 @@ def run_nao_scf(
     diis_history: int = 6,
     tol_fock_ev: float = 1e-4,
 ) -> SCFResult:
-    """Standalone Pulay-DIIS periodic NAO Kohn-Sham SCF solver powered by pure-JAX `E_KS` & `grad`."""
+    """Standalone Pulay-DIIS periodic NAO Kohn-Sham SCF solver supporting both `dense` and `otf` contexts."""
+    backend_name: DFTBackend = "otf" if isinstance(ctx, PeriodicOTFContext) else "dense"
+    validate_dft_backend_options(backend_name, xc_functional=xc_functional, dtype=jnp.float64)
+
     rho_on, rho_off = build_label_free_atomic_density(ctx, basis_map, upf_map)
     n_nodes_pad = int(ctx.s_onsite.shape[0])
 
