@@ -39,7 +39,10 @@ GenerativeH/
 ├── pyproject.toml                         # PEP 621 现代打包、依赖、Ruff 与 Pytest 配置
 ├── .github/workflows/ci.yml               # GitHub Actions 自动化代码检查与单元测试流水线
 ├── fig/
-│   └── generative_h_architecture.png      # GenerativeH 网络架构总览图
+│   ├── generative_h_architecture.png      # GenerativeH 网络架构总览图
+│   ├── bg_flagship_10bands_summary.png    # 旗舰模型 10 结构哈密顿量 / 能带误差汇总
+│   ├── bg_flagship_10bands_grid.png       # 旗舰模型 10 结构 DFT vs. GenerativeH 能带对比拼图
+│   └── bg_baseline_vs_flagship.png        # 基线 vs. 旗舰零样本扭角外推对比
 ├── data/graphene_abacus_16/               # 真实 ABACUS v3.10.1 周期性单层石墨烯 16 构型基准数据集 (2s2p1d)
 ├── docs/
 │   ├── architecture.md                    # 数学原理、局部坐标 O(2) 推导、SOC 接口与语言框架选型对比
@@ -128,3 +131,28 @@ generative-h-train \
 - **ABACUS**:
   - M. Chen, G.-C. Guo, and L. He, *Systematically improvable optimized atomic basis sets for ab initio calculations*, *J. Phys.: Condens. Matter* **22**, 445501 (2010), [DOI: 10.1088/0953-8984/22/44/445501](https://doi.org/10.1088/0953-8984/22/44/445501).
   - P. Li, X. Liu, M. Chen, P. Lin, X. Ren, L. Lin, C. Yang, and L. He, *Large-scale ab initio simulations based on systematically improvable atomic basis*, *Comput. Mater. Sci.* **112**, 503–517 (2016), [DOI: 10.1016/j.commatsci.2015.07.004](https://doi.org/10.1016/j.commatsci.2015.07.004) ([GitHub](https://github.com/deepmodeling/abacus-develop)).
+
+## 测试
+
+双层石墨烯与零样本扭角双层石墨烯（TBG）基准测试。数据集来自 Zenodo（[DOI: 10.5281/zenodo.7553640](https://doi.org/10.5281/zenodo.7553640)，OpenMX `C6.0-s2p2d1` 基组）：模型**只在非扭角双层石墨烯上训练**（180 训练 / 60 验证 / 60 测试），再零样本外推到 9 个从未见过的扭角超胞（28–1,084 原子）。所有训练均为 `float64`，单卡 NVIDIA H100 80GB。
+
+| 模型 | 配置 | 参数量 / 训练用时 | 测试集 (60) H MAE | `bg_20_5` 前沿 8 能带 MAE | 零样本 `t-4-3`（148 原子） | 零样本 `t-7-6`（508 原子） | 零样本 `t-10-9`（1,084 原子） |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| 基线¹ | Uniform `c=36`，3 层，300 epoch | 13.9M / 1h56m | 0.2572 meV | 2.83 meV | 0.2766 meV（能带 1.62 meV） | 0.2608 meV | 0.2594 meV（能带 1.70 meV） |
+| 高配¹ | Uniform `c=64`，4 层，600 epoch | 58.4M / ~8h | **0.0665 meV** | 1.10 meV | **0.1173 meV**（能带 1.25 meV） | **0.0888 meV** | —（单卡显存不足） |
+| **旗舰** | 可变通道 `(128,64,32,16,8)`，6 层，600 epoch | 34.4M / **4h03m** | 0.0674 meV | **0.64 meV** | 0.1356 meV（能带 **1.15 meV**） | 0.1134 meV | **0.1117 meV**（能带 **1.02 meV**） |
+
+> [!NOTE]
+> ¹ 基线与高配是 GenerativeH 1.0 的结果（统一通道宽度、带零填充的稠密张量布局）。当前版本已大幅优化：可变通道 eSCN（`--channels-by-l`）配合真正无零填充的逐阶 `IrrepTuple` 内核后，单 epoch 训练提速约 3 倍，1,084 原子超胞单卡推理不再爆显存（稳态单次前向约 0.5 s）。
+
+**旗舰模型 10 个结构的哈密顿量与能带误差汇总：**
+
+![Flagship 10-structure summary](fig/bg_flagship_10bands_summary.png)
+
+**旗舰模型 10 个结构的 DFT vs. GenerativeH 能带对比：**
+
+![Flagship 10-structure band comparison](fig/bg_flagship_10bands_grid.png)
+
+**零样本扭角外推：基线 vs. 旗舰（哈密顿量 MAE 随超胞原子数变化）：**
+
+![Baseline vs. Flagship](fig/bg_baseline_vs_flagship.png)
