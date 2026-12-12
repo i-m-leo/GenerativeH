@@ -198,6 +198,10 @@ def test_standalone_scf_and_both_unsupervised_training_modes() -> None:
         u_cfg = UnsupervisedDFTConfig(
             loss_mode=mode,  # type: ignore[arg-type]
             variational_weight=0.03,
+            ortho_kspace_weight=0.25,
+            lowdin_reg_eps=0.25,
+            inner_steps=2,
+            target_mix_beta=0.6,
             epochs=3,
             learning_rate=3.0e-3,
             warmup_epochs=1,

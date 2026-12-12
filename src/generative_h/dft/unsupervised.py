@@ -1,21 +1,22 @@
 """Switchable Physics-Informed Unsupervised Kohn-Sham DFT Training Engine for `GenerativeHModel`.
 
 Supports two switchable unsupervised loss modes via `UnsupervisedDFTConfig.loss_mode`:
-  1. `"generalized_variational"` (AI2DFT generalized Mermin variational functional):
-       `L(theta) = w_var * (Tr(sg(H_tilde) * rho(H_theta)) - T*S_ent(H_theta)) / N_atom`
-                   `+ w_fock * R_Huber_MAE(H_theta, sg(H_tilde))`
-     Combines the exact Mermin variational free-energy gradient `dF_Mermin / d(theta)` (which
-     filters high-energy occupied-manifold errors) with detached Fock reconstruction to uniquely
-     pin down the unoccupied conduction bands, without backpropagating second-order VJPs through
-     the 3D FFT Hartree-XC grid integrals.
+  1. `"generalized_variational"` (AI2DFT Mermin variational functional + damped outer Fock target
+     + Tikhonov-regularized Lowdin k-space Bloch residual):
+       `L(theta) = w_var * (Tr(sg(H_bar) * rho(H_theta)) - T*S_ent(H_theta)) / N_atom`
+                   `+ w_fock * R_real(H_theta, sg(H_bar))`
+                   `+ w_ortho * R_Lowdin(W_reg(k) (H_theta(k) - sg(H_bar(k))) W_reg(k))`
+     where `W_reg(k) = (S(k) + eps_S * I)^{-1/2}` (`eps_S = lowdin_reg_eps`, default `0.25`).
+     This directly penalizes coherent 180-edge Brillouin-zone lattice-sum errors (`Gamma`-point
+     phase addition) and enforces orthonormal band scaling on all physical valence/conduction bands
+     while capping the first-order Hessian condition number `(lambda_max / eps_S)^2` to prevent
+     narrow-canyon gradient zig-zagging on diffuse double-zeta `S(k)` near-nullspaces.
+     Decouples outer 3D-FFT Kohn-Sham target refreshes (damped by `target_mix_beta`) from
+     `inner_steps` fast Bloch-space network updates, cutting 3D-FFT overhead by `inner_steps`x.
   2. `"full_scf_residual"` (End-to-end differentiable SCF fixed-point residual):
-       `L(theta) = R_Huber_MAE(H_theta, H_tilde[rho(H_theta)])`
-     Differentiates end-to-end *through* `H_tilde[rho(H_theta)]` (`d H_tilde / d rho`), capturing
-     the dielectric screening / Hartree-XC response Jacobian against long-wavelength charge sloshing.
-
-Supports both **from-scratch 100% label-free training** (initializing on-site scalar trace biases
-from atomic initial densities `rho^(0)` with zero DFT `H` labels) and **unsupervised fine-tuning**
-from a pretrained `GenerativeHModel`.
+       `L(theta) = w_fock * R_real(H_theta, H_tilde[rho(H_theta)])`
+                   `+ w_ortho * R_Lowdin(W_reg(k) (H_theta(k) - H_tilde[rho](k)) W_reg(k))`
+     Differentiates end-to-end *through* `H_tilde[rho(H_theta)]` (`d H_tilde / d rho`).
 """
 
 from __future__ import annotations
@@ -40,6 +41,7 @@ from generative_h.dft.density_matrix import (
 )
 from generative_h.dft.ks_engine import (
     PeriodicKSContext,
+    _jit_diag_density_step,
     build_label_free_atomic_density,
     evaluate_ks_energy_and_fock_jit,
     evaluate_ks_energy_and_fock_tensors,
@@ -58,12 +60,17 @@ class UnsupervisedDFTConfig:
 
     loss_mode: UnsupervisedLossMode = "generalized_variational"
     xc_functional: XCFunctionalName = "PBE"
-    smearing_ev: float = 0.05
-    variational_weight: float = 0.25
+    smearing_ev: float = 0.03
+    variational_weight: float = 0.03
     fock_weight: float = 1.0
+    ortho_kspace_weight: float = 0.25
+    lowdin_reg_eps: float = 0.25
+    project_constant_shift: bool = False
+    inner_steps: int = 4
+    target_mix_beta: float = 0.6
     huber_delta: float = 0.05
     mae_loss_weight: float = 0.35
-    onsite_loss_weight: float = 0.25
+    onsite_loss_weight: float = 0.5
     epochs: int = 80
     learning_rate: float = 1.5e-3
     min_learning_rate: float = 2.0e-5
@@ -87,6 +94,7 @@ class UnsupervisedEpochMetrics:
     scf_offsite_mae_mev: float
     scf_overall_mae_mev: float
     oracle_val_mae_mev: float | None = None
+    ortho_kspace_mae_mev: float = 0.0
 
 
 def compute_label_free_species_onsite_init(
@@ -133,7 +141,7 @@ def _masked_huber_mae_residual(
     mae_weight: float,
     onsite_loss_weight: float,
 ) -> tuple[Array, Array, Array, Array]:
-    """Compute masked Huber+MAE Fock discrepancy `(res_loss, mae_on, mae_off, mae_all)` in eV."""
+    """Compute masked real-space Huber+MAE Fock discrepancy `(res_loss, mae_on, mae_off, mae_all)` in eV."""
     r_dt = jnp.real(pred_on).dtype
     n_mask = graph.node_mask[:, None, None].astype(r_dt)
     e_mask = graph.edge_mask[:, None, None].astype(r_dt)
@@ -189,9 +197,190 @@ def _masked_huber_mae_residual(
     return res_loss, mae_on, mae_off, mae_all
 
 
+@jax.jit
+def _compute_regularized_lowdin_metric(
+    chol_inv_sk: Array,
+    lowdin_reg_eps: Array,
+) -> Array:
+    """Compute `W_reg(k) = (S(k) + eps_S * I)^{-1/2}` from `chol_inv_sk = L(k)^{-1}`."""
+    eps_s = jnp.maximum(lowdin_reg_eps, 1e-4)
+    sinv = jnp.einsum("kji,kjl->kil", jnp.conj(chol_inv_sk), chol_inv_sk)
+    sinv = 0.5 * (sinv + jnp.conj(jnp.swapaxes(sinv, -1, -2)))
+    inv_lam, u_s = jax.vmap(jnp.linalg.eigh)(sinv)
+    lam_s = 1.0 / jnp.maximum(inv_lam, 1e-12)
+    reg_inv_sqrt = 1.0 / jnp.sqrt(lam_s + eps_s)
+    w_reg = jnp.einsum("kin,kn,kjn->kij", u_s, reg_inv_sqrt.astype(u_s.dtype), jnp.conj(u_s))
+    return 0.5 * (w_reg + jnp.conj(jnp.swapaxes(w_reg, -1, -2)))
+
+
+@jax.jit
+def _transform_bloch_with_metric(hk: Array, w_reg: Array) -> Array:
+    """Evaluate Hermitian `W_reg(k) @ H(k) @ W_reg(k)`."""
+    tmp = jnp.einsum("kij,kjl->kil", w_reg, hk)
+    h_reg = jnp.einsum("kil,klm->kim", tmp, w_reg)
+    return 0.5 * (h_reg + jnp.conj(jnp.swapaxes(h_reg, -1, -2)))
+
+
+def _lowdin_kspace_fock_residual(
+    hk_pred: Array,
+    ht_reg_target: Array,
+    w_reg: Array,
+    k_weights: Array,
+    *,
+    huber_delta: float,
+    mae_weight: float,
+    project_constant_shift: bool = False,
+) -> tuple[Array, Array]:
+    """Compute Tikhonov-regularized Lowdin Bloch residual `(ortho_loss, reg_band_rms_ev)`."""
+    r_dt = k_weights.dtype
+    hp_reg = _transform_bloch_with_metric(hk_pred, w_reg)
+    dh_reg = hp_reg - ht_reg_target
+    m_tot = int(dh_reg.shape[-1])
+
+    if project_constant_shift:
+        eye_m = jnp.eye(m_tot, dtype=dh_reg.dtype)[None, :, :]
+        c_shift = jnp.sum(
+            k_weights * jnp.real(jnp.trace(dh_reg, axis1=-2, axis2=-1))
+        ) / float(m_tot)
+        dh_reg = dh_reg - c_shift * eye_m
+
+    eps = 1e-12
+    abs_elem = jnp.sqrt(jnp.real(dh_reg) ** 2 + jnp.imag(dh_reg) ** 2 + eps * eps) - eps
+    scaled_elem = jnp.sqrt(float(m_tot)) * abs_elem
+
+    kw = k_weights[:, None, None]
+    delta_arr = jnp.asarray(huber_delta, dtype=r_dt)
+    w_mae = jnp.asarray(mae_weight, dtype=r_dt)
+    one = jnp.ones((), dtype=r_dt)
+
+    huber_k = optax.huber_loss(scaled_elem, delta=huber_delta) / delta_arr
+    loss_huber = jnp.sum(kw * jnp.mean(huber_k, axis=(-2, -1), keepdims=True))
+    loss_mae = jnp.sum(kw * jnp.mean(scaled_elem, axis=(-2, -1), keepdims=True))
+    ortho_loss = (one - w_mae) * loss_huber + w_mae * loss_mae
+
+    frob2_per_band = jnp.sum(jnp.real(dh_reg) ** 2 + jnp.imag(dh_reg) ** 2, axis=(-2, -1)) / float(
+        m_tot
+    )
+    band_rms_ev = jnp.sqrt(jnp.sum(k_weights * frob2_per_band) + 1e-24)
+    return ortho_loss, band_rms_ev
+
+
+def _variational_inner_loss_against_target(
+    model: GenerativeHModel,
+    graph: PeriodicCrystalGraph,
+    target_on_sg: Array,
+    target_off_sg: Array,
+    ht_reg_sg: Array,
+    w_reg_sg: Array,
+    s_onsite: Array,
+    s_offsite: Array,
+    phases_fwd: Array,
+    chol_inv_sk: Array,
+    k_weights: Array,
+    *,
+    n_real_atoms: int,
+    n_nodes_pad: int,
+    n_electrons: float,
+    smearing_ev: float,
+    variational_weight: float,
+    fock_weight: float,
+    ortho_kspace_weight: float,
+    project_constant_shift: bool,
+    huber_delta: float,
+    mae_loss_weight: float,
+    onsite_loss_weight: float,
+) -> tuple[Array, tuple[Array, Array, Array, Array]]:
+    """Fast inner loss against a stabilized/damped Fock target `H_bar` (zero 3D-FFT grid ops)."""
+    pred_on, pred_off = model(graph)
+
+    hk_pred = assemble_bloch_jax(
+        pred_on,
+        pred_off,
+        phases_fwd,
+        graph.edge_src,
+        graph.edge_dst,
+        n_real_atoms,
+        edge_mask=graph.edge_mask,
+    )
+    rho_k, minus_ts_ev, _ = solve_bloch_density_matrix_jax(
+        hk_pred,
+        chol_inv_sk,
+        k_weights,
+        n_electrons=n_electrons,
+        smearing_ev=smearing_ev,
+    )
+    rho_on, rho_off = bloch_to_real_space_density_jax(
+        rho_k,
+        k_weights,
+        phases_fwd,
+        graph.edge_src,
+        graph.edge_dst,
+        n_real_atoms,
+        n_nodes_pad,
+        edge_mask=graph.edge_mask,
+    )
+
+    mermin_surrogate_per_atom = (
+        jnp.sum(target_on_sg * rho_on) + jnp.sum(target_off_sg * rho_off) + minus_ts_ev
+    ) / float(n_real_atoms)
+
+    if project_constant_shift:
+        r_dt = jnp.real(pred_on).dtype
+        nm = graph.node_mask[:, None, None].astype(r_dt)
+        em = graph.edge_mask[:, None, None].astype(r_dt)
+        num_c = jnp.sum((pred_on - target_on_sg) * s_onsite * nm) + jnp.sum(
+            (pred_off - target_off_sg) * s_offsite * em
+        )
+        den_c = jnp.maximum(
+            jnp.sum(s_onsite * s_onsite * nm) + jnp.sum(s_offsite * s_offsite * em),
+            jnp.asarray(1e-12, dtype=r_dt),
+        )
+        c_real = num_c / den_c
+        pred_on_eff = pred_on - c_real * s_onsite
+        pred_off_eff = pred_off - c_real * s_offsite
+    else:
+        pred_on_eff = pred_on
+        pred_off_eff = pred_off
+
+    res_loss, mae_on, mae_off, mae_all = _masked_huber_mae_residual(
+        pred_on_eff,
+        pred_off_eff,
+        target_on_sg,
+        target_off_sg,
+        graph,
+        model,
+        huber_delta,
+        mae_loss_weight,
+        onsite_loss_weight,
+    )
+
+    if ortho_kspace_weight > 0.0:
+        ortho_loss, ortho_rms = _lowdin_kspace_fock_residual(
+            hk_pred,
+            ht_reg_sg,
+            w_reg_sg,
+            k_weights,
+            huber_delta=huber_delta,
+            mae_weight=mae_loss_weight,
+            project_constant_shift=project_constant_shift,
+        )
+    else:
+        ortho_loss = jnp.zeros_like(res_loss)
+        ortho_rms = jnp.zeros_like(res_loss)
+
+    total_loss = (
+        variational_weight * mermin_surrogate_per_atom
+        + fock_weight * res_loss
+        + ortho_kspace_weight * ortho_loss
+    )
+    return total_loss, (mae_on, mae_off, mae_all, ortho_rms)
+
+
 def unsupervised_dft_loss_tensors(
     model: GenerativeHModel,
     graph: PeriodicCrystalGraph,
+    s_onsite: Array,
+    s_offsite: Array,
     phases_fwd: Array,
     chol_inv_sk: Array,
     k_weights: Array,
@@ -220,14 +409,17 @@ def unsupervised_dft_loss_tensors(
     grid_shape: tuple[int, int, int],
     loss_mode: UnsupervisedLossMode = "generalized_variational",
     xc_functional: XCFunctionalName = "PBE",
-    smearing_ev: float = 0.05,
-    variational_weight: float = 0.25,
+    smearing_ev: float = 0.03,
+    variational_weight: float = 0.03,
     fock_weight: float = 1.0,
+    ortho_kspace_weight: float = 0.25,
+    lowdin_reg_eps: float = 0.25,
+    project_constant_shift: bool = False,
     huber_delta: float = 0.05,
     mae_loss_weight: float = 0.35,
-    onsite_loss_weight: float = 0.25,
+    onsite_loss_weight: float = 0.5,
 ) -> tuple[Array, tuple[Array, Array, Array, Array]]:
-    """Compute switchable unsupervised Kohn-Sham DFT loss & physical diagnostics."""
+    """Compute switchable single-step unsupervised Kohn-Sham DFT loss & physical diagnostics."""
     pred_on, pred_off = model(graph)
 
     hk = assemble_bloch_jax(
@@ -258,99 +450,100 @@ def unsupervised_dft_loss_tensors(
     )
 
     if loss_mode == "generalized_variational":
-        # Detach rho entering 3D FFT Hartree-XC rebuild: zero 2nd-order grid VJP overhead!
         rho_on_ks = jax.lax.stop_gradient(rho_on)
         rho_off_ks = jax.lax.stop_gradient(rho_off)
-        e_tot_ev, h_tilde_on, h_tilde_off = evaluate_ks_energy_and_fock_tensors(
-            rho_on_ks,
-            rho_off_ks,
-            psi_grid,
-            h1e_onsite_ev,
-            h1e_offsite_ev,
-            vloc_active_ha,
-            active_grid_idx,
-            active_point_mask,
-            g_cart_masked,
-            coulomb_kernel,
-            on_pair_img,
-            on_pair_atom,
-            off_pair_img1,
-            off_pair_img2,
-            off_pair_edge,
-            graph.node_mask,
-            graph.edge_mask,
-            graph.conj_edge_index,
-            omega_bohr3,
-            dv_bohr3,
-            e_ewald_ev,
-            n_img_pad,
-            d_orb,
-            grid_shape,
-            xc_functional,
-        )
-        h_tilde_on_sg = jax.lax.stop_gradient(h_tilde_on)
-        h_tilde_off_sg = jax.lax.stop_gradient(h_tilde_off)
-
-        # Exact Mermin variational surrogate: d/d(theta) [Tr(sg(H_tilde) * rho) - T*S_ent] == dF_Mermin / d(theta)!
-        mermin_surrogate_per_atom = (
-            jnp.sum(h_tilde_on_sg * rho_on) + jnp.sum(h_tilde_off_sg * rho_off) + minus_ts_ev
-        ) / float(n_real_atoms)
-
-        res_loss, mae_on, mae_off, mae_all = _masked_huber_mae_residual(
-            pred_on,
-            pred_off,
-            h_tilde_on_sg,
-            h_tilde_off_sg,
-            graph,
-            model,
-            huber_delta,
-            mae_loss_weight,
-            onsite_loss_weight,
-        )
-        total_loss = variational_weight * mermin_surrogate_per_atom + fock_weight * res_loss
     elif loss_mode == "full_scf_residual":
-        # End-to-end differentiable Fock reconstruction: gradients penetrate through H_tilde[rho(H_theta)]!
-        e_tot_ev, h_tilde_on, h_tilde_off = evaluate_ks_energy_and_fock_tensors(
-            rho_on,
-            rho_off,
-            psi_grid,
-            h1e_onsite_ev,
-            h1e_offsite_ev,
-            vloc_active_ha,
-            active_grid_idx,
-            active_point_mask,
-            g_cart_masked,
-            coulomb_kernel,
-            on_pair_img,
-            on_pair_atom,
-            off_pair_img1,
-            off_pair_img2,
-            off_pair_edge,
-            graph.node_mask,
-            graph.edge_mask,
-            graph.conj_edge_index,
-            omega_bohr3,
-            dv_bohr3,
-            e_ewald_ev,
-            n_img_pad,
-            d_orb,
-            grid_shape,
-            xc_functional,
-        )
-        res_loss, mae_on, mae_off, mae_all = _masked_huber_mae_residual(
-            pred_on,
-            pred_off,
-            h_tilde_on,
-            h_tilde_off,
-            graph,
-            model,
-            huber_delta,
-            mae_loss_weight,
-            onsite_loss_weight,
-        )
-        total_loss = res_loss
+        rho_on_ks = rho_on
+        rho_off_ks = rho_off
     else:
         raise ValueError(f"Unsupported unsupervised loss_mode: {loss_mode!r}")
+
+    e_tot_ev, h_tilde_on, h_tilde_off = evaluate_ks_energy_and_fock_tensors(
+        rho_on_ks,
+        rho_off_ks,
+        psi_grid,
+        h1e_onsite_ev,
+        h1e_offsite_ev,
+        vloc_active_ha,
+        active_grid_idx,
+        active_point_mask,
+        g_cart_masked,
+        coulomb_kernel,
+        on_pair_img,
+        on_pair_atom,
+        off_pair_img1,
+        off_pair_img2,
+        off_pair_edge,
+        graph.node_mask,
+        graph.edge_mask,
+        graph.conj_edge_index,
+        omega_bohr3,
+        dv_bohr3,
+        e_ewald_ev,
+        n_img_pad,
+        d_orb,
+        grid_shape,
+        xc_functional,
+    )
+
+    if loss_mode == "generalized_variational":
+        target_on = jax.lax.stop_gradient(h_tilde_on)
+        target_off = jax.lax.stop_gradient(h_tilde_off)
+    else:
+        target_on = h_tilde_on
+        target_off = h_tilde_off
+
+    res_loss, mae_on, mae_off, mae_all = _masked_huber_mae_residual(
+        pred_on,
+        pred_off,
+        target_on,
+        target_off,
+        graph,
+        model,
+        huber_delta,
+        mae_loss_weight,
+        onsite_loss_weight,
+    )
+
+    if ortho_kspace_weight > 0.0:
+        w_reg = jax.lax.stop_gradient(
+            _compute_regularized_lowdin_metric(
+                chol_inv_sk, jnp.asarray(lowdin_reg_eps, dtype=k_weights.dtype)
+            )
+        )
+        hk_target = assemble_bloch_jax(
+            target_on,
+            target_off,
+            phases_fwd,
+            graph.edge_src,
+            graph.edge_dst,
+            n_real_atoms,
+            edge_mask=graph.edge_mask,
+        )
+        ht_reg = _transform_bloch_with_metric(hk_target, w_reg)
+        ortho_loss, _ = _lowdin_kspace_fock_residual(
+            hk,
+            ht_reg,
+            w_reg,
+            k_weights,
+            huber_delta=huber_delta,
+            mae_weight=mae_loss_weight,
+            project_constant_shift=project_constant_shift,
+        )
+    else:
+        ortho_loss = jnp.zeros_like(res_loss)
+
+    if loss_mode == "generalized_variational":
+        mermin_surrogate_per_atom = (
+            jnp.sum(target_on * rho_on) + jnp.sum(target_off * rho_off) + minus_ts_ev
+        ) / float(n_real_atoms)
+        total_loss = (
+            variational_weight * mermin_surrogate_per_atom
+            + fock_weight * res_loss
+            + ortho_kspace_weight * ortho_loss
+        )
+    else:
+        total_loss = fock_weight * res_loss + ortho_kspace_weight * ortho_loss
 
     e_per_atom = jax.lax.stop_gradient(e_tot_ev + minus_ts_ev) / float(n_real_atoms)
     return total_loss, (e_per_atom, mae_on, mae_off, mae_all)
@@ -365,6 +558,8 @@ def compute_unsupervised_dft_loss(
     return unsupervised_dft_loss_tensors(
         model,
         ctx.graph,
+        ctx.s_onsite,
+        ctx.s_offsite,
         ctx.phases_fwd,
         ctx.chol_inv_sk,
         ctx.k_weights,
@@ -395,6 +590,9 @@ def compute_unsupervised_dft_loss(
         smearing_ev=config.smearing_ev,
         variational_weight=config.variational_weight,
         fock_weight=config.fock_weight,
+        ortho_kspace_weight=config.ortho_kspace_weight,
+        lowdin_reg_eps=config.lowdin_reg_eps,
+        project_constant_shift=config.project_constant_shift,
         huber_delta=config.huber_delta,
         mae_loss_weight=config.mae_loss_weight,
         onsite_loss_weight=config.onsite_loss_weight,
@@ -405,7 +603,9 @@ def evaluate_against_oracle_samples(
     model: GenerativeHModel,
     oracle_items: Sequence[tuple[PeriodicCrystalGraph, np.ndarray, np.ndarray]],
     *,
-    align_constant_potential_shift: tuple[np.ndarray, np.ndarray] | list[tuple[np.ndarray, np.ndarray]] | None = None,
+    align_constant_potential_shift: tuple[np.ndarray, np.ndarray]
+    | list[tuple[np.ndarray, np.ndarray]]
+    | None = None,
 ) -> tuple[float, float, float]:
     """Evaluate `(onsite_mae_mev, offsite_mae_mev, overall_mae_mev)` against untouched DFT oracle `H`."""
     on_errs: list[np.ndarray] = []
@@ -416,11 +616,18 @@ def evaluate_against_oracle_samples(
         p_on = np.asarray(pred_on)[: len(ref_on)]
         p_off = np.asarray(pred_off)[np.asarray(p_graph.edge_mask, dtype=bool)]
 
-        if isinstance(align_constant_potential_shift, list):
-            s_on_i, s_off_i = align_constant_potential_shift[idx]
-            c = float(np.sum((ref_on - p_on) * s_on_i) / np.sum(s_on_i * s_on_i))
-            p_on = p_on + c * s_on_i
-            p_off = p_off + c * s_off_i
+        if align_constant_potential_shift is not None:
+            if isinstance(align_constant_potential_shift, list):
+                s_on_i, s_off_i = align_constant_potential_shift[idx]
+            else:
+                s_on_i, s_off_i = align_constant_potential_shift
+            s_on_sub = s_on_i[: len(ref_on)]
+            s_off_sub = s_off_i[: len(ref_off)]
+            num = float(np.sum((p_on - ref_on) * s_on_sub) + np.sum((p_off - ref_off) * s_off_sub))
+            den = float(np.sum(s_on_sub * s_on_sub) + np.sum(s_off_sub * s_off_sub))
+            c = num / max(den, 1e-12)
+            p_on = p_on - c * s_on_sub
+            p_off = p_off - c * s_off_sub
 
         on_errs.append(np.abs(p_on - ref_on).ravel())
         off_errs.append(np.abs(p_off - ref_off).ravel())
@@ -441,11 +648,7 @@ def train_unsupervised_dft(
     val_oracle: Sequence[tuple[PeriodicCrystalGraph, np.ndarray, np.ndarray]] | None = None,
     verbose: bool = True,
 ) -> tuple[GenerativeHModel, list[UnsupervisedEpochMetrics]]:
-    """Train or fine-tune `GenerativeHModel` end-to-end via differentiable NAO Kohn-Sham DFT.
-
-    Requires **zero DFT Hamiltonian labels**: uses only crystal coordinates, `.orb` numerical
-    atomic orbitals, and `.upf` norm-conserving pseudopotentials.
-    """
+    """Train or fine-tune `GenerativeHModel` end-to-end via differentiable NAO Kohn-Sham DFT."""
     cfg = UnsupervisedDFTConfig() if config is None else config
     if not train_contexts:
         raise ValueError("train_contexts must be non-empty.")
@@ -460,9 +663,16 @@ def train_unsupervised_dft(
         )
         model = model.with_onsite_trace_init(init_blocks)
 
-    steps_per_epoch = len(train_contexts)
+    # Precompute static Tikhonov-Lowdin metric W_reg(k) = (S(k) + eps_S * I)^{-1/2} once per structure!
+    eps_arr = jnp.asarray(cfg.lowdin_reg_eps, dtype=jnp.float64)
+    w_reg_list = [
+        _compute_regularized_lowdin_metric(ctx.chol_inv_sk, eps_arr) for ctx in train_contexts
+    ]
+
+    n_inner = max(1, int(cfg.inner_steps)) if cfg.loss_mode == "generalized_variational" else 1
+    steps_per_epoch = len(train_contexts) * n_inner
     total_steps = max(1, cfg.epochs * steps_per_epoch)
-    warmup_steps = min(cfg.warmup_epochs * steps_per_epoch, max(1, total_steps // 2))
+    warmup_steps = min(cfg.warmup_epochs * steps_per_epoch, max(1, total_steps // 3))
     schedule = optax.warmup_cosine_decay_schedule(
         init_value=min(1e-4, cfg.learning_rate * 0.2),
         peak_value=cfg.learning_rate,
@@ -477,10 +687,82 @@ def train_unsupervised_dft(
     opt_state = optimizer.init(eqx.filter(model, eqx.is_inexact_array))
 
     @eqx.filter_jit
-    def _train_step(
+    def _predict_forward(m: GenerativeHModel, g: PeriodicCrystalGraph) -> tuple[Array, Array]:
+        return m(g)
+
+    @eqx.filter_jit
+    def _build_reg_target_bloch(
+        t_on: Array,
+        t_off: Array,
+        w_reg: Array,
+        phases_fwd: Array,
+        edge_src: Array,
+        edge_dst: Array,
+        edge_mask: Array,
+        n_real: int,
+    ) -> Array:
+        hk_t = assemble_bloch_jax(
+            t_on, t_off, phases_fwd, edge_src, edge_dst, n_real, edge_mask=edge_mask
+        )
+        return _transform_bloch_with_metric(hk_t, w_reg)
+
+    @eqx.filter_jit
+    def _inner_var_step(
         m: GenerativeHModel,
         o_state: optax.OptState,
         graph: PeriodicCrystalGraph,
+        target_on: Array,
+        target_off: Array,
+        ht_reg: Array,
+        w_reg: Array,
+        s_on: Array,
+        s_off: Array,
+        phases_fwd: Array,
+        chol_inv_sk: Array,
+        k_weights: Array,
+        n_real: int,
+        n_pad: int,
+        n_elec: float,
+    ):
+        (loss_val, aux), grads = eqx.filter_value_and_grad(
+            _variational_inner_loss_against_target, has_aux=True
+        )(
+            m,
+            graph,
+            target_on,
+            target_off,
+            ht_reg,
+            w_reg,
+            s_on,
+            s_off,
+            phases_fwd,
+            chol_inv_sk,
+            k_weights,
+            n_real_atoms=n_real,
+            n_nodes_pad=n_pad,
+            n_electrons=n_elec,
+            smearing_ev=cfg.smearing_ev,
+            variational_weight=cfg.variational_weight,
+            fock_weight=cfg.fock_weight,
+            ortho_kspace_weight=cfg.ortho_kspace_weight,
+            project_constant_shift=cfg.project_constant_shift,
+            huber_delta=cfg.huber_delta,
+            mae_loss_weight=cfg.mae_loss_weight,
+            onsite_loss_weight=cfg.onsite_loss_weight,
+        )
+        updates, new_o_state = optimizer.update(
+            grads, o_state, eqx.filter(m, eqx.is_inexact_array)
+        )
+        new_m = eqx.apply_updates(m, updates)
+        return new_m, new_o_state, loss_val, aux
+
+    @eqx.filter_jit
+    def _full_scf_step(
+        m: GenerativeHModel,
+        o_state: optax.OptState,
+        graph: PeriodicCrystalGraph,
+        s_on: Array,
+        s_off: Array,
         phases_fwd: Array,
         chol_inv_sk: Array,
         k_weights: Array,
@@ -512,6 +794,8 @@ def train_unsupervised_dft(
         )(
             m,
             graph,
+            s_on,
+            s_off,
             phases_fwd,
             chol_inv_sk,
             k_weights,
@@ -542,6 +826,9 @@ def train_unsupervised_dft(
             smearing_ev=cfg.smearing_ev,
             variational_weight=cfg.variational_weight,
             fock_weight=cfg.fock_weight,
+            ortho_kspace_weight=cfg.ortho_kspace_weight,
+            lowdin_reg_eps=cfg.lowdin_reg_eps,
+            project_constant_shift=cfg.project_constant_shift,
             huber_delta=cfg.huber_delta,
             mae_loss_weight=cfg.mae_loss_weight,
             onsite_loss_weight=cfg.onsite_loss_weight,
@@ -554,9 +841,12 @@ def train_unsupervised_dft(
 
     rng = np.random.default_rng(cfg.seed)
     history: list[UnsupervisedEpochMetrics] = []
-    best_scf_mae = float("inf")
+    best_metric = float("inf")
     best_model = model
     t_start = time.perf_counter()
+    damped_targets: list[tuple[Array, Array] | None] = [None] * len(train_contexts)
+    ht_reg_caches: list[Array | None] = [None] * len(train_contexts)
+    mix_beta = float(np.clip(cfg.target_mix_beta, 0.05, 1.0))
 
     for ep in range(1, cfg.epochs + 1):
         perm = rng.permutation(len(train_contexts))
@@ -565,48 +855,181 @@ def train_unsupervised_dft(
         ep_on_maes: list[float] = []
         ep_off_maes: list[float] = []
         ep_all_maes: list[float] = []
+        ep_ortho_maes: list[float] = []
 
-        for idx_c in perm:
-            ctx = train_contexts[int(idx_c)]
-            model, opt_state, l_val, (e_atom, m_on, m_off, m_all) = _train_step(
-                model,
-                opt_state,
-                ctx.graph,
-                ctx.phases_fwd,
-                ctx.chol_inv_sk,
-                ctx.k_weights,
-                ctx.psi_grid,
-                ctx.h1e_onsite_ev,
-                ctx.h1e_offsite_ev,
-                ctx.vloc_active_ha,
-                ctx.active_grid_idx,
-                ctx.active_point_mask,
-                ctx.g_cart_masked,
-                ctx.coulomb_kernel,
-                ctx.on_pair_img,
-                ctx.on_pair_atom,
-                ctx.off_pair_img1,
-                ctx.off_pair_img2,
-                ctx.off_pair_edge,
-                jnp.asarray(ctx.omega_bohr3, dtype=jnp.float64),
-                jnp.asarray(ctx.dv_bohr3, dtype=jnp.float64),
-                jnp.asarray(ctx.e_ewald_ev, dtype=jnp.float64),
-                ctx.n_real_atoms,
-                int(ctx.s_onsite.shape[0]),
-                ctx.n_electrons,
-                ctx.n_img_pad,
-                ctx.d_orb,
-                ctx.grid_shape,
-            )
-            ep_losses.append(float(l_val))
-            ep_energies.append(float(e_atom))
-            ep_on_maes.append(float(m_on) * 1e3)
-            ep_off_maes.append(float(m_off) * 1e3)
-            ep_all_maes.append(float(m_all) * 1e3)
+        if cfg.loss_mode == "generalized_variational":
+            raw_scf_on: list[float] = []
+            raw_scf_off: list[float] = []
+            raw_scf_all: list[float] = []
+
+            for ci, ctx in enumerate(train_contexts):
+                p_on, p_off = _predict_forward(model, ctx.graph)
+                n_pad = int(ctx.s_onsite.shape[0])
+                r_on, r_off, minus_ts, _ = _jit_diag_density_step(
+                    p_on,
+                    p_off,
+                    ctx.phases_fwd,
+                    ctx.chol_inv_sk,
+                    ctx.k_weights,
+                    ctx.graph.edge_src,
+                    ctx.graph.edge_dst,
+                    ctx.graph.edge_mask,
+                    ctx.n_real_atoms,
+                    n_pad,
+                    ctx.n_electrons,
+                    cfg.smearing_ev,
+                )
+                e_tot, ht_on, ht_off = evaluate_ks_energy_and_fock_jit(
+                    ctx, r_on, r_off, xc_functional=cfg.xc_functional
+                )
+                ep_energies.append(float(e_tot + minus_ts) / float(ctx.n_real_atoms))
+
+                nm_np = np.asarray(ctx.graph.node_mask, dtype=bool)
+                em_np = np.asarray(ctx.graph.edge_mask, dtype=bool)
+                don_np = np.abs(np.asarray(p_on)[nm_np] - np.asarray(ht_on)[nm_np]).ravel()
+                doff_np = np.abs(np.asarray(p_off)[em_np] - np.asarray(ht_off)[em_np]).ravel()
+                raw_scf_on.append(float(np.mean(don_np)) * 1e3)
+                raw_scf_off.append(float(np.mean(doff_np)) * 1e3)
+                raw_scf_all.append(float(np.mean(np.concatenate([don_np, doff_np]))) * 1e3)
+
+                prev_t = damped_targets[ci]
+                if prev_t is None or mix_beta >= 0.999:
+                    damped_targets[ci] = (ht_on, ht_off)
+                else:
+                    damped_targets[ci] = (
+                        jnp.asarray(
+                            (1.0 - mix_beta) * np.asarray(prev_t[0])
+                            + mix_beta * np.asarray(ht_on)
+                        ),
+                        jnp.asarray(
+                            (1.0 - mix_beta) * np.asarray(prev_t[1])
+                            + mix_beta * np.asarray(ht_off)
+                        ),
+                    )
+
+                t_cur = damped_targets[ci]
+                assert t_cur is not None
+                ht_reg_caches[ci] = _build_reg_target_bloch(
+                    t_cur[0],
+                    t_cur[1],
+                    w_reg_list[ci],
+                    ctx.phases_fwd,
+                    ctx.graph.edge_src,
+                    ctx.graph.edge_dst,
+                    ctx.graph.edge_mask,
+                    ctx.n_real_atoms,
+                )
+
+            for _ in range(n_inner):
+                inner_perm = rng.permutation(len(train_contexts))
+                for idx_c in inner_perm:
+                    ci = int(idx_c)
+                    ctx = train_contexts[ci]
+                    t_pair = damped_targets[ci]
+                    ht_reg_c = ht_reg_caches[ci]
+                    assert t_pair is not None and ht_reg_c is not None
+                    model, opt_state, l_val, (_, _, _, o_rms) = _inner_var_step(
+                        model,
+                        opt_state,
+                        ctx.graph,
+                        t_pair[0],
+                        t_pair[1],
+                        ht_reg_c,
+                        w_reg_list[ci],
+                        ctx.s_onsite,
+                        ctx.s_offsite,
+                        ctx.phases_fwd,
+                        ctx.chol_inv_sk,
+                        ctx.k_weights,
+                        ctx.n_real_atoms,
+                        int(ctx.s_onsite.shape[0]),
+                        ctx.n_electrons,
+                    )
+                    ep_losses.append(float(l_val))
+                    ep_ortho_maes.append(float(o_rms) * 1e3)
+
+            ep_on_maes = raw_scf_on
+            ep_off_maes = raw_scf_off
+            ep_all_maes = raw_scf_all
+        else:
+            for idx_c in perm:
+                ctx = train_contexts[int(idx_c)]
+                model, opt_state, l_val, (e_atom, m_on, m_off, m_all) = _full_scf_step(
+                    model,
+                    opt_state,
+                    ctx.graph,
+                    ctx.s_onsite,
+                    ctx.s_offsite,
+                    ctx.phases_fwd,
+                    ctx.chol_inv_sk,
+                    ctx.k_weights,
+                    ctx.psi_grid,
+                    ctx.h1e_onsite_ev,
+                    ctx.h1e_offsite_ev,
+                    ctx.vloc_active_ha,
+                    ctx.active_grid_idx,
+                    ctx.active_point_mask,
+                    ctx.g_cart_masked,
+                    ctx.coulomb_kernel,
+                    ctx.on_pair_img,
+                    ctx.on_pair_atom,
+                    ctx.off_pair_img1,
+                    ctx.off_pair_img2,
+                    ctx.off_pair_edge,
+                    jnp.asarray(ctx.omega_bohr3, dtype=jnp.float64),
+                    jnp.asarray(ctx.dv_bohr3, dtype=jnp.float64),
+                    jnp.asarray(ctx.e_ewald_ev, dtype=jnp.float64),
+                    ctx.n_real_atoms,
+                    int(ctx.s_onsite.shape[0]),
+                    ctx.n_electrons,
+                    ctx.n_img_pad,
+                    ctx.d_orb,
+                    ctx.grid_shape,
+                )
+                ep_losses.append(float(l_val))
+                ep_energies.append(float(e_atom))
+                ep_on_maes.append(float(m_on) * 1e3)
+                ep_off_maes.append(float(m_off) * 1e3)
+                ep_all_maes.append(float(m_all) * 1e3)
+
+        if cfg.loss_mode == "generalized_variational" and ep == cfg.epochs:
+            post_on, post_off, post_all, post_e = [], [], [], []
+            for ctx in train_contexts:
+                p_on, p_off = _predict_forward(model, ctx.graph)
+                r_on, r_off, minus_ts, _ = _jit_diag_density_step(
+                    p_on,
+                    p_off,
+                    ctx.phases_fwd,
+                    ctx.chol_inv_sk,
+                    ctx.k_weights,
+                    ctx.graph.edge_src,
+                    ctx.graph.edge_dst,
+                    ctx.graph.edge_mask,
+                    ctx.n_real_atoms,
+                    int(ctx.s_onsite.shape[0]),
+                    ctx.n_electrons,
+                    cfg.smearing_ev,
+                )
+                e_tot, ht_on, ht_off = evaluate_ks_energy_and_fock_jit(
+                    ctx, r_on, r_off, xc_functional=cfg.xc_functional
+                )
+                post_e.append(float(e_tot + minus_ts) / float(ctx.n_real_atoms))
+                nm_np = np.asarray(ctx.graph.node_mask, dtype=bool)
+                em_np = np.asarray(ctx.graph.edge_mask, dtype=bool)
+                don_np = np.abs(np.asarray(p_on)[nm_np] - np.asarray(ht_on)[nm_np]).ravel()
+                doff_np = np.abs(np.asarray(p_off)[em_np] - np.asarray(ht_off)[em_np]).ravel()
+                post_on.append(float(np.mean(don_np)) * 1e3)
+                post_off.append(float(np.mean(doff_np)) * 1e3)
+                post_all.append(float(np.mean(np.concatenate([don_np, doff_np]))) * 1e3)
+            ep_energies = post_e
+            ep_on_maes = post_on
+            ep_off_maes = post_off
+            ep_all_maes = post_all
 
         mean_scf_mae = float(np.mean(ep_all_maes))
-        if mean_scf_mae < best_scf_mae:
-            best_scf_mae = mean_scf_mae
+        select_metric = float(np.mean(ep_ortho_maes)) if ep_ortho_maes else mean_scf_mae
+        if select_metric < best_metric:
+            best_metric = select_metric
             best_model = model
             if cfg.checkpoint_path is not None:
                 ckpt = Path(cfg.checkpoint_path)
@@ -625,17 +1048,25 @@ def train_unsupervised_dft(
             scf_offsite_mae_mev=float(np.mean(ep_off_maes)),
             scf_overall_mae_mev=mean_scf_mae,
             oracle_val_mae_mev=oracle_mae,
+            ortho_kspace_mae_mev=float(np.mean(ep_ortho_maes)) if ep_ortho_maes else 0.0,
         )
         history.append(rec)
 
         if verbose and (ep == 1 or ep % cfg.log_every == 0 or ep == cfg.epochs):
             elapsed = time.perf_counter() - t_start
             orc_str = f" | ABACUS Val MAE: {oracle_mae:.3f} meV" if oracle_mae is not None else ""
+            ortho_str = (
+                f" | Lowdin-Bloch RMS: {rec.ortho_kspace_mae_mev:.2f} meV"
+                if rec.ortho_kspace_mae_mev > 0.0
+                else ""
+            )
             print(
                 f"[Epoch {ep:03d}/{cfg.epochs:03d} | {cfg.loss_mode} | {elapsed:5.1f}s] "
                 f"E_KS/atom: {rec.mean_total_energy_ev_per_atom:.6f} eV | "
                 f"SCF Residual MAE: {rec.scf_overall_mae_mev:.3f} meV "
-                f"(on={rec.scf_onsite_mae_mev:.2f}, off={rec.scf_offsite_mae_mev:.2f}){orc_str}"
+                f"(on={rec.scf_onsite_mae_mev:.2f}, off={rec.scf_offsite_mae_mev:.2f})"
+                f"{ortho_str}{orc_str}",
+                flush=True,
             )
 
     return best_model, history

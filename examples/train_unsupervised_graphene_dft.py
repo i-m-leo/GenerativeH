@@ -1,12 +1,14 @@
-"""Example & benchmark script: Physics-informed unsupervised Kohn-Sham DFT training of
+"""Example & HPC GPU benchmark script: Physics-informed unsupervised Kohn-Sham DFT training of
 `GenerativeHModel` on `data/graphene_abacus_16` using the pure-JAX periodic NAO DFT engine.
 
 Supports:
   1. Pure from-scratch 100% label-free training (`--regime scratch`, zero DFT `H` labels used!),
-  2. Unsupervised fine-tuning from a low-data supervised warm-start (`--regime finetune`), and
-  3. Side-by-side comparison of both switchable unsupervised losses (`--loss-mode both`):
-       - `generalized_variational` (AI2DFT Mermin variational energy + detached Fock penalty)
-       - `full_scf_residual` (End-to-end differentiable `||H_theta - H_tilde[rho(H_theta)]||`)
+  2. Unsupervised fine-tuning from a checkpoint or low-data warm-start (`--regime finetune`),
+  3. Variable-channel eSCN architectures (`--channels-by-l 64,32,16,8,4` or `128,64,32,16,8`) and
+     multi-bucket supercell training (`--include-supercells`), and
+  4. Switchable unsupervised losses (`--loss-mode generalized_variational | full_scf_residual | both`)
+     with Tikhonov-regularized Lowdin k-space Bloch loss (`--ortho-kspace-weight`, `--lowdin-reg-eps`)
+     and damped inner-outer target updates (`--inner-steps`, `--target-mix-beta`).
 """
 
 from __future__ import annotations
@@ -43,6 +45,9 @@ from generative_h.physics.band import (
 )
 from generative_h.train import TrainConfig, train_generative_h
 
+jax.config.update("jax_enable_x64", True)
+jax.config.update("jax_default_matmul_precision", "highest")
+
 
 def build_arg_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
@@ -54,7 +59,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--loss-mode",
         choices=("generalized_variational", "full_scf_residual", "both"),
-        default="both",
+        default="generalized_variational",
     )
     p.add_argument(
         "--regime",
@@ -62,22 +67,53 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default="both",
         help="Run from-scratch label-free training, pretrained fine-tuning, or both.",
     )
-    p.add_argument("--epochs", type=int, default=25)
-    p.add_argument("--finetune-epochs", type=int, default=15)
     p.add_argument(
-        "--pretrain-train-subset",
-        type=int,
-        default=2,
-        help="Number of labeled structures used for low-data supervised warm-start in finetune mode.",
+        "--include-supercells",
+        action="store_true",
+        help="Include 2x2 8-atom supercells (train_10/11) in addition to 2-atom deformed cells (recommended on GPU).",
     )
-    p.add_argument("--pretrain-epochs", type=int, default=50)
-    p.add_argument("--ecut-rho-ry", type=float, default=120.0)
-    p.add_argument("--kmesh", type=int, nargs=3, default=(6, 6, 1))
-    p.add_argument("--c-model", type=int, default=20)
-    p.add_argument("--num-layers", type=int, default=2)
-    p.add_argument("--learning-rate", type=float, default=2.5e-3)
+    p.add_argument("--epochs", type=int, default=200)
+    p.add_argument("--finetune-epochs", type=int, default=120)
+    p.add_argument(
+        "--init-checkpoint",
+        type=Path,
+        default=None,
+        help="Optional existing `.eqx` checkpoint for unsupervised fine-tuning (skips supervised pretrain if set).",
+    )
+    p.add_argument("--pretrain-train-subset", type=int, default=2)
+    p.add_argument("--pretrain-epochs", type=int, default=200)
+    p.add_argument("--ecut-rho-ry", type=float, default=140.0)
+    p.add_argument("--kmesh", type=int, nargs=3, default=(12, 12, 1))
+    p.add_argument("--smearing-ev", type=float, default=0.03)
+
+    # Model capacity (supports variable-channel eSCN `--channels-by-l` for HPC3 GPU!)
+    p.add_argument("--activation-mode", choices=("strict", "s2"), default="strict")
+    p.add_argument("--c-model", type=int, default=36)
+    p.add_argument(
+        "--channels-by-l",
+        type=str,
+        default=None,
+        help="Comma-separated channel widths for l=0..4 (e.g. '64,32,16,8,4' or '128,64,32,16,8').",
+    )
+    p.add_argument("--num-layers", type=int, default=3)
+    p.add_argument("--num-heads", type=int, default=4)
+    p.add_argument("--ffn-hidden", type=int, default=64)
+    p.add_argument("--radial-dim", type=int, default=48)
+    p.add_argument("--num-radial-basis", type=int, default=24)
+
+    # Physics-informed loss & inner-outer damped optimization hyperparameters
+    p.add_argument("--learning-rate", type=float, default=1.8e-3)
+    p.add_argument("--finetune-lr", type=float, default=3.5e-4)
     p.add_argument("--variational-weight", type=float, default=0.03)
-    p.add_argument("--output-dir", type=Path, default=Path("outputs/unsupervised_graphene"))
+    p.add_argument("--fock-weight", type=float, default=1.0)
+    p.add_argument("--ortho-kspace-weight", type=float, default=0.25)
+    p.add_argument("--lowdin-reg-eps", type=float, default=0.25)
+    p.add_argument("--project-constant-shift", action="store_true")
+    p.add_argument("--inner-steps", type=int, default=6)
+    p.add_argument("--target-mix-beta", type=float, default=0.6)
+    p.add_argument("--onsite-loss-weight", type=float, default=1.0)
+    p.add_argument("--log-every", type=int, default=10)
+    p.add_argument("--output-dir", type=Path, default=Path("outputs/unsupervised_graphene_hpc3"))
     return p
 
 
@@ -86,21 +122,24 @@ def _eval_band_and_dirac_metrics(
     test_ctx,
     test_eq,
     dft_band: BandPathResult,
-) -> tuple[BandPathResult, float, float]:
-    """Compute Fermi-aligned `BandPathResult`, low-energy band MAE (meV), and K-point Dirac gap (meV)."""
+) -> tuple[BandPathResult, float, float, float]:
+    """Return `(pred_band, valence4_band_mae_mev, low6_band_mae_mev, dirac_gap_mev)`."""
     pred_on_eq, pred_off_eq = model(test_ctx.graph)
-    p_on_np = np.asarray(pred_on_eq)[:2]
-    p_off_np = np.asarray(pred_off_eq)[:180]
-    s_on_np = np.asarray(test_ctx.s_onsite)[:2]
-    s_off_np = np.asarray(test_ctx.s_offsite)[:180]
+    n_at = test_eq.structure.num_atoms
+    n_ed = len(test_eq.h_offsite)
+    p_on_np = np.asarray(pred_on_eq)[:n_at]
+    p_off_np = np.asarray(pred_off_eq)[:n_ed]
+    s_on_np = np.asarray(test_ctx.s_onsite)[:n_at]
+    s_off_np = np.asarray(test_ctx.s_offsite)[:n_ed]
 
     k_dirac = np.array([[1.0 / 3.0, 1.0 / 3.0, 0.0]])
     hk_k, sk_k = assemble_bloch_matrices(
         k_dirac, test_eq.graph, p_on_np, p_off_np, s_on_np, s_off_np
     )
     ev_k = eigh(hk_k[0], sk_k[0], eigvals_only=True)
-    ef_pred = float(0.5 * (ev_k[3] + ev_k[4]))
-    dirac_gap_mev = float(abs(ev_k[4] - ev_k[3]) * 1e3)
+    occ_idx = 2 * n_at - 1
+    ef_pred = float(0.5 * (ev_k[occ_idx] + ev_k[occ_idx + 1]))
+    dirac_gap_mev = float(abs(ev_k[occ_idx + 1] - ev_k[occ_idx]) * 1e3)
 
     pred_band = compute_band_structure(
         test_eq.structure,
@@ -111,11 +150,20 @@ def _eval_band_and_dirac_metrics(
         s_off_np,
         fermi_energy_ev=ef_pred,
     )
-    # Valence + low-energy pi/pi* conduction bands (indices 0..5)
-    band_mae_mev = float(
-        np.mean(np.abs(pred_band.eigenvalues_ev[:, :6] - dft_band.eigenvalues_ev[:, :6])) * 1e3
+    n_val = 2 * n_at
+    val_mae_mev = float(
+        np.mean(np.abs(pred_band.eigenvalues_ev[:, :n_val] - dft_band.eigenvalues_ev[:, :n_val]))
+        * 1e3
     )
-    return pred_band, band_mae_mev, dirac_gap_mev
+    low6_mae_mev = float(
+        np.mean(
+            np.abs(
+                pred_band.eigenvalues_ev[:, : n_val + 2] - dft_band.eigenvalues_ev[:, : n_val + 2]
+            )
+        )
+        * 1e3
+    )
+    return pred_band, val_mae_mev, low6_mae_mev, dirac_gap_mev
 
 
 def _render_four_panel_summary(
@@ -127,7 +175,7 @@ def _render_four_panel_summary(
     summary_report: dict,
     out_path: Path,
 ) -> Path:
-    """Render a publication-grade 3-panel summary figure (Full Bands, Dirac Cone Zoom, Mode Comparison)."""
+    """Render a publication-grade 3-panel summary figure (Full Bands, Dirac Cone Zoom, Matrix vs Band MAE)."""
     plt.rcParams.update(
         {
             "font.family": "DejaVu Sans",
@@ -225,10 +273,14 @@ def _render_four_panel_summary(
         va="top",
         ha="left",
         fontsize=8.6,
-        bbox={"boxstyle": "round,pad=0.35", "facecolor": "#FFFFFF", "edgecolor": "#1B365D", "alpha": 0.94},
+        bbox={
+            "boxstyle": "round,pad=0.35",
+            "facecolor": "#FFFFFF",
+            "edgecolor": "#1B365D",
+            "alpha": 0.94,
+        },
     )
 
-    # Panel 3: Grouped Matrix MAE vs Low-Energy Band MAE (revealing ghost-state elimination!)
     ax_bar.set_facecolor("#FAFBFD")
     bar_specs = [
         ("Scratch\nGen-Var", "scratch_generalized_variational"),
@@ -272,12 +324,14 @@ def _render_four_panel_summary(
     ax_bar.set_ylabel("Error vs. ABACUS DFT (meV, log scale)", fontsize=10.0, fontweight="bold")
     ax_bar.set_title("Matrix vs. Band MAE (Ghost-State Filter)", fontsize=11.5, fontweight="bold", pad=8)
     ax_bar.grid(axis="y", linestyle="--", alpha=0.45, color="#B0BEC5")
-    ax_bar.legend(loc="upper left", frameon=True, facecolor="#FFFFFF", edgecolor="#D5DCE6", fontsize=8.2)
+    ax_bar.legend(
+        loc="upper left", frameon=True, facecolor="#FFFFFF", edgecolor="#D5DCE6", fontsize=8.2
+    )
     all_v = mat_vals + band_vals
     if all_v:
         ax_bar.set_ylim(min(all_v) * 0.45, max(all_v) * 4.5)
     for rect, v in [*zip(b1, mat_vals, strict=True), *zip(b2, band_vals, strict=True)]:
-        lbl_txt = f"{v/1e3:.0f}k" if v >= 9999.0 else (f"{v:.0f}" if v >= 100.0 else f"{v:.1f}")
+        lbl_txt = f"{v / 1e3:.0f}k" if v >= 9999.0 else (f"{v:.0f}" if v >= 100.0 else f"{v:.2f}")
         ax_bar.text(
             rect.get_x() + rect.get_width() / 2.0,
             v * 1.12,
@@ -305,6 +359,8 @@ def _render_four_panel_summary(
 def main() -> None:
     args = build_arg_parser().parse_args()
     args.output_dir.mkdir(parents=True, exist_ok=True)
+    print(f"JAX backend: {jax.default_backend()} | devices: {jax.devices()}", flush=True)
+
     summary_file = args.output_dir / "benchmark_summary.json"
     summary_report: dict[str, dict] = (
         json.loads(summary_file.read_text(encoding="utf-8")) if summary_file.exists() else {}
@@ -316,14 +372,26 @@ def main() -> None:
     upf_map = {6: upf}
 
     splits = json.loads((args.dataset_dir / "splits.json").read_text(encoding="utf-8"))
-    train_samples = [load_deeph_hdf5(args.dataset_dir / name, cutoff=8.7) for name in splits["train"]]
+    all_train = [load_deeph_hdf5(args.dataset_dir / name, cutoff=8.7) for name in splits["train"]]
     val_samples = [load_deeph_hdf5(args.dataset_dir / name, cutoff=8.7) for name in splits["val"]]
     test_eq = load_deeph_hdf5(args.dataset_dir / splits["test"][0], cutoff=8.7)
+    test_rot = load_deeph_hdf5(args.dataset_dir / splits["test"][1], cutoff=8.7)
 
-    train_2at = [s for s in train_samples if len(s.structure.atomic_numbers) == 2]
+    train_pool = (
+        all_train
+        if args.include_supercells
+        else [s for s in all_train if s.structure.num_atoms == 2]
+    )
 
-    print("=== 1. Building Pure-JAX Periodic NAO Kohn-Sham Contexts ===")
-    all_items = [(s.name, s.structure, s.graph) for s in [*train_2at, *val_samples, test_eq]]
+    print(
+        f"=== 1. Building Pure-JAX Periodic NAO KS Contexts (N_train={len(train_pool)}, "
+        f"ecut_rho={args.ecut_rho_ry} Ry, kmesh={tuple(args.kmesh)}) ===",
+        flush=True,
+    )
+    all_items = [
+        (s.name, s.structure, s.graph)
+        for s in [*train_pool, *val_samples, test_eq, test_rot]
+    ]
     all_ctxs = build_periodic_ks_contexts(
         all_items,
         basis_map,
@@ -331,12 +399,14 @@ def main() -> None:
         cutoff_angstrom=8.7,
         ecut_rho_ry=args.ecut_rho_ry,
         base_kmesh=(int(args.kmesh[0]), int(args.kmesh[1]), int(args.kmesh[2])),
+        reference_lattice_norms_angstrom=(2.46, 2.46, 15.0),
     )
-    n_tr = len(train_2at)
+    n_tr = len(train_pool)
     n_va = len(val_samples)
     train_ctxs = all_ctxs[:n_tr]
     val_ctxs = all_ctxs[n_tr : n_tr + n_va]
-    test_ctx = all_ctxs[-1]
+    test_ctx = all_ctxs[-2]
+    test_rot_ctx = all_ctxs[-1]
 
     scf_eq = run_nao_scf(test_ctx, basis_map, upf_map, smearing_ev=0.02, tol_fock_ev=1e-4)
     diff_on = np.abs(scf_eq.h_onsite_ev[:2] - test_eq.h_onsite).ravel()
@@ -347,7 +417,8 @@ def main() -> None:
     print(
         f"Standalone JAX-NAO-DFT SCF on {test_eq.name}: converged={scf_eq.converged} ({scf_eq.iterations} iters), "
         f"E_tot={scf_eq.total_energy_ev:.6f} eV | vs ABACUS Overall MAE={scf_all_mae:.3f} meV "
-        f"(Onsite={scf_on_mae:.3f} meV, Offsite={scf_off_mae:.3f} meV)"
+        f"(Onsite={scf_on_mae:.3f} meV, Offsite={scf_off_mae:.3f} meV)",
+        flush=True,
     )
     summary_report["standalone_jax_nao_scf"] = {
         "converged": scf_eq.converged,
@@ -369,18 +440,29 @@ def main() -> None:
         s_off_np,
     )
 
-    val_oracle = [(c.graph, s.h_onsite, s.h_offsite) for c, s in zip(val_ctxs, val_samples, strict=True)]
+    val_oracle = [
+        (c.graph, s.h_onsite, s.h_offsite) for c, s in zip(val_ctxs, val_samples, strict=True)
+    ]
     test_oracle = [(test_ctx.graph, test_eq.h_onsite, test_eq.h_offsite)]
+    test_rot_oracle = [(test_rot_ctx.graph, test_rot.h_onsite, test_rot.h_offsite)]
 
+    channels_tuple = (
+        tuple(int(x.strip()) for x in args.channels_by_l.split(",") if x.strip())
+        if args.channels_by_l
+        else None
+    )
     m_cfg = GenerativeHConfig(
         shell_ls=orb.shell_ls,
         species_table=(6,),
         lmax=4,
         c_model=args.c_model,
+        channels_by_l=channels_tuple,
         num_layers=args.num_layers,
-        num_heads=4,
-        ffn_hidden=max(32, int(args.c_model * 1.5)),
-        radial_dim=32,
+        num_heads=args.num_heads,
+        ffn_hidden=args.ffn_hidden,
+        radial_dim=args.radial_dim,
+        num_radial_basis=args.num_radial_basis,
+        activation_mode=args.activation_mode,
         cutoff=8.7,
     )
 
@@ -390,166 +472,170 @@ def main() -> None:
         else [args.loss_mode]  # type: ignore[list-item]
     )
 
+    def _record_eval(tag: str, model_eval: GenerativeHModel, hist_list=None) -> None:
+        on_m, off_m, all_m = evaluate_against_oracle_samples(model_eval, test_oracle)
+        _, _, aligned_m = evaluate_against_oracle_samples(
+            model_eval, test_oracle, align_constant_potential_shift=(s_on_np, s_off_np)
+        )
+        _, _, rot_m = evaluate_against_oracle_samples(model_eval, test_rot_oracle)
+        p_band, val4_mae, low6_mae, d_gap = _eval_band_and_dirac_metrics(
+            model_eval, test_ctx, test_eq, dft_band
+        )
+        plot_band_comparison(
+            dft_band,
+            p_band,
+            args.output_dir / f"bands_{tag}.png",
+            subtitle_metrics=(
+                f"{tag} | Matrix MAE: {all_m:.2f} meV (Aligned {aligned_m:.2f}) | "
+                f"Valence Band MAE: {val4_mae:.2f} meV | K-Dirac Gap: {d_gap:.4f} meV"
+            ),
+        )
+        print(
+            f"-> [{tag}] Test Equilibrium Matrix MAE = {all_m:.3f} meV (Aligned={aligned_m:.3f}, "
+            f"on={on_m:.2f}, off={off_m:.2f}) | Rotated3D MAE = {rot_m:.3f} meV | "
+            f"Valence4 Band MAE = {val4_mae:.2f} meV | Low6 Band MAE = {low6_mae:.2f} meV | "
+            f"Dirac gap = {d_gap:.4f} meV",
+            flush=True,
+        )
+        rec = {
+            "test_abacus_overall_mae_mev": all_m,
+            "test_abacus_aligned_mae_mev": aligned_m,
+            "test_abacus_onsite_mae_mev": on_m,
+            "test_abacus_offsite_mae_mev": off_m,
+            "test_rotated3d_overall_mae_mev": rot_m,
+            "test_valence4_band_mae_mev": val4_mae,
+            "test_low_energy_band_mae_mev": low6_mae,
+            "test_dirac_gap_mev": d_gap,
+        }
+        if hist_list:
+            rec["initial_scf_residual_mae_mev"] = hist_list[0].scf_overall_mae_mev
+            rec["final_scf_residual_mae_mev"] = hist_list[-1].scf_overall_mae_mev
+            rec["final_lowdin_bloch_rms_mev"] = hist_list[-1].ortho_kspace_mae_mev
+            rec["final_energy_ev_per_atom"] = hist_list[-1].mean_total_energy_ev_per_atom
+        summary_report[tag] = rec
+        summary_file.write_text(json.dumps(summary_report, indent=2), encoding="utf-8")
+
     if args.regime in ("scratch", "both"):
         for l_mode in modes:
-            print(f"\n=== 2A. From-Scratch 100% Label-Free Training ({l_mode}) ===")
+            print(f"\n=== 2A. From-Scratch 100% Label-Free Training ({l_mode}) ===", flush=True)
             init_m = GenerativeHModel(m_cfg, dtype=jnp.float64, key=jax.random.PRNGKey(42))
             ckpt_p = args.output_dir / f"scratch_{l_mode}.eqx"
             u_cfg = UnsupervisedDFTConfig(
                 loss_mode=l_mode,
-                smearing_ev=0.05,
+                smearing_ev=args.smearing_ev,
                 variational_weight=args.variational_weight,
+                fock_weight=args.fock_weight,
+                ortho_kspace_weight=args.ortho_kspace_weight,
+                lowdin_reg_eps=args.lowdin_reg_eps,
+                project_constant_shift=args.project_constant_shift,
+                inner_steps=args.inner_steps,
+                target_mix_beta=args.target_mix_beta,
+                onsite_loss_weight=args.onsite_loss_weight,
                 epochs=args.epochs,
                 learning_rate=args.learning_rate,
                 init_from_atomic_fock=True,
                 checkpoint_path=ckpt_p,
-                log_every=max(1, args.epochs // 5),
+                log_every=args.log_every,
             )
             trained_m, hist = train_unsupervised_dft(
                 init_m, train_ctxs, basis_map, upf_map, u_cfg, val_oracle=val_oracle
             )
-            on_m, off_m, all_m = evaluate_against_oracle_samples(trained_m, test_oracle)
-            p_band, b_mae, d_gap = _eval_band_and_dirac_metrics(trained_m, test_ctx, test_eq, dft_band)
-            plot_band_comparison(
-                dft_band,
-                p_band,
-                args.output_dir / f"bands_scratch_{l_mode}.png",
-                subtitle_metrics=(
-                    f"100% Label-Free Scratch ({l_mode}) | Matrix MAE: {all_m:.2f} meV | "
-                    f"Low-E Band MAE: {b_mae:.2f} meV | K-Dirac Gap: {d_gap:.4f} meV"
-                ),
-            )
-            print(
-                f"-> [Scratch | {l_mode}] Test vs ABACUS: Matrix MAE = {all_m:.3f} meV "
-                f"(on={on_m:.2f}, off={off_m:.2f}) | Band MAE = {b_mae:.2f} meV | Dirac gap = {d_gap:.4f} meV"
-            )
-            summary_report[f"scratch_{l_mode}"] = {
-                "initial_scf_residual_mae_mev": hist[0].scf_overall_mae_mev,
-                "final_scf_residual_mae_mev": hist[-1].scf_overall_mae_mev,
-                "final_energy_ev_per_atom": hist[-1].mean_total_energy_ev_per_atom,
-                "test_abacus_overall_mae_mev": all_m,
-                "test_abacus_onsite_mae_mev": on_m,
-                "test_abacus_offsite_mae_mev": off_m,
-                "test_low_energy_band_mae_mev": b_mae,
-                "test_dirac_gap_mev": d_gap,
-            }
-            summary_file.write_text(json.dumps(summary_report, indent=2), encoding="utf-8")
+            _record_eval(f"scratch_{l_mode}", trained_m, hist)
             gc.collect()
             jax.clear_caches()
 
     if args.regime in ("finetune", "both"):
-        print(
-            f"\n=== 2B. Few-Shot Supervised Pretraining ({args.pretrain_train_subset} structures) -> Unsupervised Fine-Tuning ==="
-        )
-        base_m = GenerativeHModel(m_cfg, dtype=jnp.float64, key=jax.random.PRNGKey(108))
-        sup_cfg = TrainConfig(
-            epochs=args.pretrain_epochs,
-            batch_size=min(2, args.pretrain_train_subset),
-            learning_rate=2.5e-3,
-            log_every=max(1, args.pretrain_epochs // 2),
-        )
-        pre_m, _ = train_generative_h(
-            base_m, train_2at[: args.pretrain_train_subset], val_samples, sup_cfg
-        )
-        pre_on, pre_off, pre_all = evaluate_against_oracle_samples(pre_m, test_oracle)
-        _, pre_b_mae, pre_d_gap = _eval_band_and_dirac_metrics(pre_m, test_ctx, test_eq, dft_band)
-        print(
-            f"-> [Few-Shot Supervised Baseline] Test ABACUS Matrix MAE = {pre_all:.3f} meV "
-            f"(on={pre_on:.2f}, off={pre_off:.2f}) | Band MAE = {pre_b_mae:.2f} meV"
-        )
-        summary_report["few_shot_supervised_baseline"] = {
-            "num_labeled_train_structures": args.pretrain_train_subset,
-            "test_abacus_overall_mae_mev": pre_all,
-            "test_abacus_onsite_mae_mev": pre_on,
-            "test_abacus_offsite_mae_mev": pre_off,
-            "test_low_energy_band_mae_mev": pre_b_mae,
-            "test_dirac_gap_mev": pre_d_gap,
-        }
+        tmpl = GenerativeHModel(m_cfg, dtype=jnp.float64, key=jax.random.PRNGKey(108))
+        if args.init_checkpoint is not None:
+            print(f"\n=== 2B. Loading Pretrained Checkpoint {args.init_checkpoint} ===", flush=True)
+            pre_m = eqx.tree_deserialise_leaves(args.init_checkpoint, tmpl)
+        else:
+            print(
+                f"\n=== 2B. Few-Shot Supervised Pretraining ({args.pretrain_train_subset} structures) -> Unsupervised Fine-Tuning ===",
+                flush=True,
+            )
+            train_2at_only = [s for s in all_train if s.structure.num_atoms == 2]
+            sup_cfg = TrainConfig(
+                epochs=args.pretrain_epochs,
+                batch_size=1,
+                learning_rate=2.8e-3,
+                onsite_loss_weight=1.0,
+                log_every=max(1, args.pretrain_epochs // 4),
+            )
+            pre_m, _ = train_generative_h(
+                tmpl, train_2at_only[: args.pretrain_train_subset], val_samples, sup_cfg
+            )
+            eqx.tree_serialise_leaves(args.output_dir / "pretrained_few_shot.eqx", pre_m)
+        _record_eval("few_shot_supervised_baseline", pre_m)
         gc.collect()
         jax.clear_caches()
 
         for l_mode in modes:
-            print(f"\n--- Unsupervised Fine-Tuning on All 10 Unlabeled Structures ({l_mode}) ---")
+            print(
+                f"\n--- Unsupervised Fine-Tuning on {len(train_ctxs)} Unlabeled Structures ({l_mode}) ---",
+                flush=True,
+            )
             ckpt_p = args.output_dir / f"finetune_{l_mode}.eqx"
             ft_cfg = UnsupervisedDFTConfig(
                 loss_mode=l_mode,
-                smearing_ev=0.05,
+                smearing_ev=args.smearing_ev,
                 variational_weight=args.variational_weight,
+                fock_weight=args.fock_weight,
+                ortho_kspace_weight=args.ortho_kspace_weight,
+                lowdin_reg_eps=args.lowdin_reg_eps,
+                project_constant_shift=args.project_constant_shift,
+                inner_steps=args.inner_steps,
+                target_mix_beta=args.target_mix_beta,
+                onsite_loss_weight=args.onsite_loss_weight,
                 epochs=args.finetune_epochs,
-                learning_rate=args.learning_rate * 0.35,
+                learning_rate=args.finetune_lr,
                 init_from_atomic_fock=False,
                 checkpoint_path=ckpt_p,
-                log_every=max(1, args.finetune_epochs // 3),
+                log_every=args.log_every,
             )
             ft_m, ft_hist = train_unsupervised_dft(
                 pre_m, train_ctxs, basis_map, upf_map, ft_cfg, val_oracle=val_oracle
             )
-            ft_on, ft_off, ft_all = evaluate_against_oracle_samples(ft_m, test_oracle)
-            ft_band, ft_b_mae, ft_d_gap = _eval_band_and_dirac_metrics(
-                ft_m, test_ctx, test_eq, dft_band
-            )
-            plot_band_comparison(
-                dft_band,
-                ft_band,
-                args.output_dir / f"bands_finetune_{l_mode}.png",
-                subtitle_metrics=(
-                    f"Unsupervised Fine-Tuned ({l_mode}) | Matrix MAE: {ft_all:.2f} meV | "
-                    f"Low-E Band MAE: {ft_b_mae:.2f} meV | K-Dirac Gap: {ft_d_gap:.4f} meV"
-                ),
-            )
-            print(
-                f"-> [Fine-Tuned | {l_mode}] Test vs ABACUS: Matrix MAE = {ft_all:.3f} meV "
-                f"(on={ft_on:.2f}, off={ft_off:.2f}) | Band MAE = {ft_b_mae:.2f} meV | Dirac gap = {ft_d_gap:.4f} meV"
-            )
-            summary_report[f"finetune_{l_mode}"] = {
-                "initial_scf_residual_mae_mev": ft_hist[0].scf_overall_mae_mev,
-                "final_scf_residual_mae_mev": ft_hist[-1].scf_overall_mae_mev,
-                "final_energy_ev_per_atom": ft_hist[-1].mean_total_energy_ev_per_atom,
-                "test_abacus_overall_mae_mev": ft_all,
-                "test_abacus_onsite_mae_mev": ft_on,
-                "test_abacus_offsite_mae_mev": ft_off,
-                "test_low_energy_band_mae_mev": ft_b_mae,
-                "test_dirac_gap_mev": ft_d_gap,
-            }
-            summary_file.write_text(json.dumps(summary_report, indent=2), encoding="utf-8")
+            _record_eval(f"finetune_{l_mode}", ft_m, ft_hist)
             gc.collect()
             jax.clear_caches()
 
-    # Load best scratch and best finetuned checkpoints (if present) for combined publication plot
     template_m = GenerativeHModel(m_cfg, dtype=jnp.float64, key=jax.random.PRNGKey(0))
     best_scr_band: BandPathResult | None = None
     best_scr_lbl = ""
-    best_scr_mae = float("inf")
+    best_scr_bmae = float("inf")
     for l_mode in ("generalized_variational", "full_scf_residual"):
         cp = args.output_dir / f"scratch_{l_mode}.eqx"
         key = f"scratch_{l_mode}"
         if cp.exists() and key in summary_report:
+            bmae = float(summary_report[key]["test_low_energy_band_mae_mev"])
             mae = float(summary_report[key]["test_abacus_overall_mae_mev"])
-            if mae < best_scr_mae:
-                best_scr_mae = mae
+            if bmae < best_scr_bmae:
+                best_scr_bmae = bmae
                 loaded_m = eqx.tree_deserialise_leaves(cp, template_m)
-                best_scr_band, _, _ = _eval_band_and_dirac_metrics(
+                best_scr_band, _, _, _ = _eval_band_and_dirac_metrics(
                     loaded_m, test_ctx, test_eq, dft_band
                 )
                 short_m = "Gen-Var" if l_mode == "generalized_variational" else "Full-SCF"
-                best_scr_lbl = f"Scratch 0-Label ({short_m}: {mae:.1f} meV)"
+                best_scr_lbl = f"Scratch 0-Label ({short_m}: {mae:.2f} meV)"
 
     best_ft_band: BandPathResult | None = None
     best_ft_lbl = ""
-    best_ft_mae = float("inf")
+    best_ft_bmae = float("inf")
     for l_mode in ("generalized_variational", "full_scf_residual"):
         cp = args.output_dir / f"finetune_{l_mode}.eqx"
         key = f"finetune_{l_mode}"
         if cp.exists() and key in summary_report:
+            bmae = float(summary_report[key]["test_low_energy_band_mae_mev"])
             mae = float(summary_report[key]["test_abacus_overall_mae_mev"])
-            if mae < best_ft_mae:
-                best_ft_mae = mae
+            if bmae < best_ft_bmae:
+                best_ft_bmae = bmae
                 loaded_m = eqx.tree_deserialise_leaves(cp, template_m)
-                best_ft_band, _, _ = _eval_band_and_dirac_metrics(
+                best_ft_band, _, _, _ = _eval_band_and_dirac_metrics(
                     loaded_m, test_ctx, test_eq, dft_band
                 )
                 short_m = "Gen-Var" if l_mode == "generalized_variational" else "Full-SCF"
-                best_ft_lbl = f"Fine-Tuned ({short_m}: {mae:.1f} meV)"
+                best_ft_lbl = f"Fine-Tuned ({short_m}: {mae:.2f} meV, Band {bmae:.1f} meV)"
 
     fig_p = _render_four_panel_summary(
         dft_band,
@@ -562,7 +648,7 @@ def main() -> None:
     )
     summary_report["band_figure"] = str(fig_p)
     summary_file.write_text(json.dumps(summary_report, indent=2), encoding="utf-8")
-    print(f"\nSaved benchmark summary & figure to {args.output_dir}")
+    print(f"\nSaved benchmark summary & figure to {args.output_dir}", flush=True)
 
 
 if __name__ == "__main__":
