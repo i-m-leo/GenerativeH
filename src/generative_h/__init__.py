@@ -1,4 +1,6 @@
-"""GenerativeH: Periodic DFT Hamiltonian Construction via O(2) x Z_2^T Local-Coordinate Transformers."""
+"""GenerativeH: Periodic DFT Hamiltonian Construction, Differentiable Lattice Dynamics &
+Moving-NAO Electron-Phonon Coupling via O(2) x Z_2^T Local-Coordinate Transformers.
+"""
 
 import jax
 
@@ -39,6 +41,43 @@ from generative_h.physics.band import (  # noqa: E402
     plot_band_comparison,
     solve_bloch_bands_jax,
 )
+from generative_h.physics.elements import (  # noqa: E402
+    ELEMENT_SYMBOLS,
+    PERIODIC_TABLE,
+    STANDARD_ATOMIC_MASSES_AMU,
+    resolve_atomic_masses_amu,
+)
+from generative_h.physics.epc import (  # noqa: E402
+    CarrierTransportResult,
+    ElectronSelfEnergyResult,
+    EPCMatrixResult,
+    RealSpaceEPCTensor,
+    SuperconductivityResult,
+    build_epc_tensor_from_ad_result,
+    build_epc_tensor_from_ml_model,
+    build_realspace_epc_tensor,
+    compute_carrier_mobility_serta,
+    compute_electron_self_energy,
+    compute_eliashberg_and_superconductivity,
+    compute_epc_matrix_elements,
+    plot_epc_summary,
+)
+from generative_h.physics.phonon import (  # noqa: E402
+    ForceConstantModel,
+    PhononBandResult,
+    PhononThermodynamicsResult,
+    PolarNACConfig,
+    SupercellMapping,
+    build_force_constant_model,
+    build_supercell,
+    compute_phonon_band_structure,
+    compute_phonon_dos_and_thermodynamics,
+    compute_potential_ad_ifc_jax,
+    enforce_acoustic_sum_rule,
+    export_phonopy_force_constants,
+    import_phonopy_force_constants,
+    plot_phonon_dispersion_and_dos,
+)
 from generative_h.symmetry import (  # noqa: E402
     SpinorSOCConverter,
     TimeReversalIrrep,
@@ -58,32 +97,60 @@ from generative_h.train import (  # noqa: E402
     train_generative_h,
 )
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 __all__ = [
     "AbacusSample",
     "BandPathResult",
+    "CarrierTransportResult",
     "ChebyshevMagneticRadialBasis",
     "CrystalStructure",
+    "ELEMENT_SYMBOLS",
+    "EPCMatrixResult",
+    "ElectronSelfEnergyResult",
     "EvaluationMetrics",
+    "ForceConstantModel",
     "GenerativeHConfig",
     "GenerativeHModel",
     "MagneticNodeEdgeInjector",
     "OrbitalBasisSpec",
+    "PERIODIC_TABLE",
     "PeriodicCrystalGraph",
+    "PhononBandResult",
+    "PhononThermodynamicsResult",
+    "PolarNACConfig",
+    "RealSpaceEPCTensor",
+    "STANDARD_ATOMIC_MASSES_AMU",
     "SpinorSOCConverter",
+    "SupercellMapping",
+    "SuperconductivityResult",
     "TimeReversalIrrep",
     "TimeReversalIrreps",
     "TrainConfig",
     "UniversalOrbitalProjection",
     "abacus_to_standard_block",
+    "build_epc_tensor_from_ad_result",
+    "build_epc_tensor_from_ml_model",
+    "build_force_constant_model",
     "build_periodic_graph",
+    "build_realspace_epc_tensor",
     "build_super_basis_slot_map",
+    "build_supercell",
     "compute_band_structure",
+    "compute_carrier_mobility_serta",
+    "compute_electron_self_energy",
+    "compute_eliashberg_and_superconductivity",
+    "compute_epc_matrix_elements",
+    "compute_phonon_band_structure",
+    "compute_phonon_dos_and_thermodynamics",
+    "compute_potential_ad_ifc_jax",
     "compute_super_basis_shells",
+    "enforce_acoustic_sum_rule",
     "evaluate_samples",
     "evaluate_species_pairs",
     "export_deeph_hdf5",
+    "export_phonopy_force_constants",
+    "import_phonopy_force_constants",
     "load_abacus_directory",
     "load_deeph_hdf5",
     "load_sample_auto",
@@ -96,6 +163,9 @@ __all__ = [
     "physical_spherical_harmonics",
     "physical_wigner_d",
     "plot_band_comparison",
+    "plot_epc_summary",
+    "plot_phonon_dispersion_and_dos",
+    "resolve_atomic_masses_amu",
     "solve_bloch_bands_jax",
     "standard_to_abacus_block",
     "train_generative_h",

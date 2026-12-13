@@ -115,7 +115,7 @@ _HANKEL_BETA_CACHE: dict[tuple, list[np.ndarray]] = {}
 
 def _hankel_transforms_orb(basis: NumericalOrbitalBasis, k_grid: np.ndarray) -> list[np.ndarray]:
     """Compute cached 1D spherical-Bessel radial transforms `F_{l,zeta}(k) = int r^2 R(r) j_l(kr) dr`."""
-    key = (basis.atomic_number, basis.rcut_bohr, basis.ecut_ry, len(k_grid), float(k_grid[-1]))
+    key = (basis.atomic_number, basis.shell_ls, basis.rcut_bohr, basis.ecut_ry, len(k_grid), float(k_grid[-1]))
     if key not in _HANKEL_ORB_CACHE:
         r = basis.r_grid_bohr
         kr = k_grid[:, None] * r[None, :]

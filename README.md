@@ -173,3 +173,23 @@ generative-h-train \
 **左：180 构型无监督 SCF 残差收敛曲线（ep 40 降至 `0.893 meV`）；中、右：零样本扭角双层石墨烯 `twisted_t-4-3`（148 原子）与 `twisted_t-7-6`（508 原子）莫尔能带对比：**
 
 ![Unsupervised DFT SCF convergence and zero-shot twisted bilayer graphene bands](fig/bg_unsupervised_dft_showcase.png)
+
+## 自动微分声子动力学与移动 NAO 基电声耦合（`feat/phonon-epc`）
+
+面向**全元素周期表（`Z = 1..118`）**、多元素异构基组、非线性芯修正（`NLCC`）与自旋轨道耦合（`SOC`），提供从**可微 Kohn-Sham DFT** 或**训练好的 `GenerativeHModel` 机器学习哈密顿量**直接计算力常数矩阵、声子谱及 EPW 级电声耦合（无需 Wannier90 局域化）的完整闭环：
+
+- **纯 JAX 二阶光滑（$C^2$）坐标自动微分引擎（`generative_h.dft.ad_forces`）**：
+  - 任意角动量（$s,p,d,f,g,\dots$）无奇点正则实心球谐函数 $\mathcal{R}_{lm}(\mathbf{r}) = r^l Y_{lm}(\hat{\mathbf{r}})$ 与约化径向三次样条，原点 $\mathbf{r}=\mathbf{0}$ 处梯度与 Hessian 精确无 `NaN`；仅需 3 次向量化 `jax.jvp` 即可获得全图重叠对梯度 $\partial S / \partial \mathbf{d}$。
+  - **三种力常数与 $\partial H / \partial \mathbf{R}$ 求解模式**（均利用平移对称性仅对中心原胞 $3 N_{\mathrm{prim}}$ 个自由度做前向 JVP）：
+    1. `dft_ad`：**无矩阵（Matrix-Free）解析 JAX-DFPT**（JVP + GMRES 求解介电线性响应 $(I - \mathcal{J}_H \mathcal{F}_{\mathrm{Fock}})\dot{H}^* = \partial_{\mathbf{R}}\mathcal{F}_{\mathrm{Fock}}\dot{\mathbf{R}}$ 与精确 Hellmann-Feynman + Pulay 力导数）；
+    2. `ml_variational`：**免 SCF 机器学习变分 Kohn-Sham 力常数**（将 $H_\theta(\mathbf{R})$ 代入可微 Kohn-Sham 泛函并含 Harris-Foulkes 残差修正做前向/反向自动微分）；
+    3. `ml_hybrid`：**无实空间网格超胞 JVP 提取 $\partial H_\theta / \partial \mathbf{R}$**，可与外部基础机器学习势（MLIP）或 Phonopy `FORCE_CONSTANTS` 无缝耦合。
+- **超胞晶格动力学与量子热力学（`generative_h.physics.phonon`）**：
+  - Wigner-Seitz 最小像多重度权重、声学求和规则（ASR）、3D Gonze-Charlier 与 2D Sohier 极性材料 LO-TO 非解析偶极修正（NAC）、解析声子群速度 $\mathbf{v}_{\mathbf{q}\nu}$、**声子角动量 / 手性** $\mathbf{s}_{\mathbf{q}\nu}$、原子参与率（APR）、元素分波态密度（PDOS）、零点能 $E_{\mathrm{ZPE}}$、谐振自由能/热容 $C_V(T)$、各向异性 Debye-Waller 热位移张量及 Phonopy `FORCE_CONSTANTS` 双向导入导出。
+- **移动非正交原子轨道（Moving-NAO）电声耦合与输运/超导（`generative_h.physics.epc`）**：
+  - 完整包含非对称 bra/ket **Pulay 重叠导数项**（$+\varepsilon_{n\mathbf{k}} P_\kappa \mathbf{D}^{(S)}(\mathbf{k}) - \varepsilon_{m,\mathbf{k}+\mathbf{q}} \mathbf{D}^{(S)}(\mathbf{k}+\mathbf{q}) P_\kappa$）、EPW 对称键中点三中心 Wigner-Seitz 展开（严格保持全布里渊区 $g^*_{mn\nu}(\mathbf{k},\mathbf{q}) = g_{nm\nu}(\mathbf{k}+\mathbf{q},-\mathbf{q})$）以及 3D Verdi-Giustino / 2D Sohier 长程极性 Fröhlich 电声耦合。
+  - 支持声子线宽 $\Gamma_{\mathbf{q}\nu}$、Eliashberg 谱函数 $\alpha^2 F(\omega)$、电声耦合常数 $\lambda$、McMillan-Allen-Dynes 超导临界温度 $T_c(\mu^*)$（含同位素效应）、动态 Fan-Migdal 电子自能 $\Sigma_{n\mathbf{k}}(\omega, T)$ 与准粒子权重 $Z_{n\mathbf{k}}$，以及非正交重叠速度修正下的 **SERTA / MRTA 玻尔兹曼本征载流子迁移率 $\mu_{\alpha\beta}(T)$**。
+
+```bash
+python examples/run_phonon_and_epc.py --mode dft_ad --supercell 2 2 1 --output-dir outputs/phonon_epc_demo
+```

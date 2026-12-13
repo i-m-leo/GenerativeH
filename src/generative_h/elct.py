@@ -219,10 +219,15 @@ class SO2MultiHeadVertexAttention(eqx.Module):
         masked_logits = jnp.where(
             edge_mask[:, None], logits, jnp.asarray(-1e30, dtype=dtype)
         )
-        max_per_node = jax.ops.segment_max(masked_logits, edge_src, num_segments=n_nodes)
-        exp_weights = valid_env[:, None] * jnp.exp(
-            jnp.clip(logits - max_per_node[edge_src], -60.0, 0.0)
+        max_per_node = jax.lax.stop_gradient(
+            jax.ops.segment_max(masked_logits, edge_src, num_segments=n_nodes)
         )
+        shifted_logits = jnp.where(
+            edge_mask[:, None],
+            jnp.maximum(logits - max_per_node[edge_src], jnp.asarray(-60.0, dtype=dtype)),
+            jnp.asarray(-60.0, dtype=dtype),
+        )
+        exp_weights = valid_env[:, None] * jnp.exp(shifted_logits)
         denom = jax.ops.segment_sum(exp_weights, edge_src, num_segments=n_nodes) + jnp.asarray(
             1e-12, dtype=dtype
         )
