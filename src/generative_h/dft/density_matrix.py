@@ -349,8 +349,12 @@ def bloch_to_real_space_density_jax(
     m_in = int(rho_k.shape[-1])
     if valid_orb_indices is not None and d_orb is not None and m_in != n_real_atoms * d_orb:
         m_full = n_real_atoms * int(d_orb)
+        # Separable 1D scatters with unique_indices=True avoid an O(m_in^2) 2D fancy-index
+        # scatter in XLA GPU (which otherwise serialized on H100 and took >12s vs <1ms).
+        tmp = jnp.zeros((n_k, m_full, m_in), dtype=rho_k.dtype)
+        tmp = tmp.at[:, valid_orb_indices, :].set(rho_k, unique_indices=True)
         rho_full = jnp.zeros((n_k, m_full, m_full), dtype=rho_k.dtype)
-        rho_full = rho_full.at[:, valid_orb_indices[:, None], valid_orb_indices[None, :]].set(rho_k)
+        rho_full = rho_full.at[:, :, valid_orb_indices].set(tmp, unique_indices=True)
         d_eff = int(d_orb)
         rho_blk = rho_full.reshape(n_k, n_real_atoms, d_eff, n_real_atoms, d_eff)
     else:

@@ -130,6 +130,8 @@ class CompiledOrbitalBasisTable(eqx.Module):
     orb_shell_idx: Array  # (N_sp, D_orb) int32
     orb_ylm_idx: Array  # (N_sp, D_orb) int32
     orb_valid_mask: Array  # (N_sp, D_orb) float64
+    is_uniform_grid: bool = eqx.field(static=True, default=False)
+    uniform_dr_by_sp: Array | None = None  # (N_sp,) float64 when is_uniform_grid=True
 
 
 class PeriodicOTFContext(eqx.Module):
@@ -397,6 +399,8 @@ def compile_orbital_basis_table(
     rcut_arr = np.zeros((n_sp,), dtype=np.float64)
     knots_arr = np.zeros((n_sp, max_knots), dtype=np.float64)
     n_int_arr = np.zeros((n_sp,), dtype=np.int32)
+    uniform_dr_arr = np.zeros((n_sp,), dtype=np.float64)
+    all_uniform = True
     c_arr = np.zeros((n_sp, max_shells, 4, max_int), dtype=np.float64)
     r0_arr = np.zeros((n_sp, max_shells), dtype=np.float64)
     sh_idx_arr = np.zeros((n_sp, d_orb), dtype=np.int32)
@@ -411,6 +415,15 @@ def compile_orbital_basis_table(
         if n_k < max_knots:
             knots_arr[sp_i, n_k:] = bas.r_grid_bohr[-1]
         n_int_arr[sp_i] = n_k - 1
+        if n_k >= 2 and abs(float(bas.r_grid_bohr[0])) < 1e-12:
+            dr = float(bas.r_grid_bohr[1] - bas.r_grid_bohr[0])
+            expected = np.arange(n_k, dtype=np.float64) * dr
+            if dr > 0.0 and float(np.max(np.abs(bas.r_grid_bohr - expected))) < 1e-11:
+                uniform_dr_arr[sp_i] = dr
+            else:
+                all_uniform = False
+        else:
+            all_uniform = False
 
         orb_cursor = 0
         for ish, sh in enumerate(bas.shells):
@@ -436,6 +449,8 @@ def compile_orbital_basis_table(
         orb_shell_idx=jnp.asarray(sh_idx_arr),
         orb_ylm_idx=jnp.asarray(ylm_idx_arr),
         orb_valid_mask=jnp.asarray(valid_arr),
+        is_uniform_grid=all_uniform,
+        uniform_dr_by_sp=jnp.asarray(uniform_dr_arr) if all_uniform else None,
     )
 
 
@@ -489,7 +504,11 @@ def evaluate_nao_orbitals_otf_jax(
     ) -> Array:
         knots = basis_table.knots_by_sp[sp]
         n_int = basis_table.n_intervals_by_sp[sp]
-        idx = jnp.clip(jnp.searchsorted(knots, r_k, side="right") - 1, 0, n_int - 1)
+        if basis_table.is_uniform_grid and basis_table.uniform_dr_by_sp is not None:
+            dr = basis_table.uniform_dr_by_sp[sp]
+            idx = jnp.clip(jnp.floor(r_k / dr).astype(jnp.int32), 0, n_int - 1)
+        else:
+            idx = jnp.clip(jnp.searchsorted(knots, r_k, side="right") - 1, 0, n_int - 1)
         dx = r_k - knots[idx]
         c_sp = jnp.take(basis_table.spline_c_by_sp[sp], idx, axis=-1)  # (MaxShells, 4, K_pad)
         poly = (
@@ -957,10 +976,12 @@ def evaluate_otf_grid_density_jax(
 
         phi_b = evaluate_nao_orbitals_otf_jax(disp_b, sp_b, valid_b, pt_mask_b, basis_table)
 
-        safe_on_idx = jnp.where(is_on_b, p_idx_b, 0)
-        safe_off_idx = jnp.where(is_off_b, p_idx_b, 0)
-        on_blk = jnp.where(is_on_b[:, :, None, None], r_on[safe_on_idx], 0.0)
-        off_blk = jnp.where(is_off_b[:, :, None, None], r_off[safe_off_idx], 0.0)
+        n_on_pad = r_on.shape[0]
+        n_off_pad = r_off.shape[0]
+        safe_on_idx = jnp.where(is_on_b, p_idx_b, n_on_pad)
+        safe_off_idx = jnp.where(is_off_b, p_idx_b, n_off_pad)
+        on_blk = r_on.at[safe_on_idx].get(mode="fill", fill_value=0.0)
+        off_blk = r_off.at[safe_off_idx].get(mode="fill", fill_value=0.0)
         m_pad = centers_b.shape[0]
         p_mat = (on_blk + off_blk).transpose(0, 2, 1, 3).reshape(m_pad * d_orb, m_pad * d_orb)
 
