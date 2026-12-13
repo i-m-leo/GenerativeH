@@ -102,6 +102,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--target-block-points", type=int, default=2048)
     p.add_argument("--max-image-cap", type=int, default=None)
     p.add_argument("--block-pad-multiple", type=int, default=1)
+    p.add_argument("--grid-multiple", type=int, default=4,
+                   help="FFT grid alignment. 2 matches the dense grid; 4 keeps streaming padding.")
     p.add_argument("--static-ram-entries", type=int, default=8)
     p.add_argument("--static-ram-mb", type=float, default=512.0)
     p.add_argument("--disk-cache-dir", type=Path, default=None)
@@ -126,17 +128,72 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
     # Two-loop damped unsupervised optimization
     p.add_argument("--epochs", type=int, default=120)
-    p.add_argument("--inner-steps", type=int, default=4)
-    p.add_argument("--target-mix-beta", type=float, default=0.6)
-    p.add_argument("--learning-rate", type=float, default=1.2e-3)
+    p.add_argument("--stop-after-epoch", type=int, default=None,
+                   help="Stop at this absolute epoch without changing the --epochs schedule. "
+                        "Intermediate stops require --save-resume.")
+    p.add_argument("--max-train-structures", type=int, default=None,
+                   help="Optional prefix cap on training structures for fast debug/ablation runs.")
+    p.add_argument("--inner-steps", type=int, default=2)
+    p.add_argument("--target-mix-beta", type=float, default=0.25)
+    p.add_argument(
+        "--target-mixing-mode",
+        choices=("prediction_anchored", "ema"),
+        default="prediction_anchored",
+        help="Outer target update: 'prediction_anchored' mixes (1-beta)*H_pred + beta*H_KS; "
+             "'ema' mixes (1-beta)*prev_target + beta*H_KS.",
+    )
+    p.add_argument(
+        "--bootstrap-atomic-fock",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Bootstrap initial epochs directly from geometry-only H_KS[rho^(0)] instead of diagonalizing H_off=0.",
+    )
+    p.add_argument(
+        "--bootstrap-epochs",
+        type=int,
+        default=1,
+        help="Number of initial epochs spent fitting geometry-only H_KS[rho^(0)] before outer SCF updates.",
+    )
+    p.add_argument(
+        "--select-best-by",
+        choices=("scf_residual", "ortho_kspace"),
+        default="scf_residual",
+        help="Metric used to save best_model.eqx ('scf_residual' uses energy-gated true outer SCF MAE).",
+    )
+    p.add_argument(
+        "--energy-gate-ev-per-atom",
+        type=float,
+        default=2.0,
+        help="Energy basin gate (eV/atom) preventing ghost-state elevated-energy models from beating physical models.",
+    )
+    p.add_argument(
+        "--divergence-factor",
+        type=float,
+        default=3.0,
+        help="Early-stop if outer SCF MAE exceeds this multiple of best after warmup (<=1 disables).",
+    )
+    p.add_argument("--learning-rate", type=float, default=1.0e-3)
     p.add_argument("--min-learning-rate", type=float, default=2.0e-5)
     p.add_argument("--weight-decay", type=float, default=1e-5)
     p.add_argument("--grad-clip-norm", type=float, default=1.0)
     p.add_argument("--warmup-epochs", type=int, default=4)
-    p.add_argument("--variational-weight", type=float, default=0.03)
+    p.add_argument("--variational-weight", type=float, default=0.0)
     p.add_argument("--fock-weight", type=float, default=1.0)
     p.add_argument("--ortho-kspace-weight", type=float, default=0.25)
+    p.add_argument(
+        "--spectral-band-weight",
+        type=float,
+        default=0.0,
+        help="Weight on low-energy generalized-eigenvalue loss (0:n_occ+extra + frontier-8 focus).",
+    )
+    p.add_argument("--spectral-extra-bands", type=int, default=8)
     p.add_argument("--lowdin-reg-eps", type=float, default=0.25)
+    p.add_argument(
+        "--cache-lowdin-reg-eps",
+        type=float,
+        default=None,
+        help="Optional lowdin_reg_eps matching existing static disk shards while computing W_reg in RAM with --lowdin-reg-eps.",
+    )
     p.add_argument("--onsite-loss-weight", type=float, default=1.0)
     p.add_argument("--project-constant-shift", action="store_true")
     p.add_argument("--no-atomic-fock-init", action="store_true")
@@ -173,6 +230,13 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_arg_parser().parse_args(argv)
+    if args.grid_multiple < 2 or args.grid_multiple % 2:
+        raise ValueError("--grid-multiple must be even and at least 2")
+    if args.stop_after_epoch is not None:
+        if not 1 <= args.stop_after_epoch <= args.epochs:
+            raise ValueError("--stop-after-epoch must be within the training schedule")
+        if args.stop_after_epoch < args.epochs and args.save_resume is None:
+            raise ValueError("Intermediate stops require --save-resume")
     target_dtype = jnp.float64 if args.precision == "float64" else jnp.float32
 
     # Fail fast before allocating any large arrays on invalid backend/mode/precision combinations (R1)
@@ -200,6 +264,7 @@ def main(argv: list[str] | None = None) -> int:
         max_disk_entries=args.static_disk_entries,
         max_disk_bytes=int(args.static_disk_mb * 1024 * 1024),
         prefetch_depth=args.prefetch_depth,
+        grid_multiple=args.grid_multiple,
     )
     kmesh_tuple = (int(args.kmesh[0]), int(args.kmesh[1]), int(args.kmesh[2]))
 
@@ -223,6 +288,14 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     dataset = load_geometry_dataset(args.dataset_dir, require_non_empty_train=True)
+    if args.max_train_structures is not None:
+        if args.max_train_structures < 1:
+            raise ValueError("--max-train-structures must be >= 1")
+        train_source = [dataset.get_record(sid) for sid in dataset.train_ids[: args.max_train_structures]]
+        active_train_ids = list(dataset.train_ids[: args.max_train_structures])
+    else:
+        train_source = dataset
+        active_train_ids = list(dataset.train_ids)
     args.output_dir.mkdir(parents=True, exist_ok=True)
     best_weights_path = (
         args.checkpoint_path
@@ -258,10 +331,18 @@ def main(argv: list[str] | None = None) -> int:
         variational_weight=args.variational_weight,
         fock_weight=args.fock_weight,
         ortho_kspace_weight=args.ortho_kspace_weight,
+        spectral_band_weight=args.spectral_band_weight,
+        spectral_extra_bands=args.spectral_extra_bands,
         lowdin_reg_eps=args.lowdin_reg_eps,
         project_constant_shift=args.project_constant_shift,
         inner_steps=args.inner_steps,
         target_mix_beta=args.target_mix_beta,
+        target_mixing_mode=args.target_mixing_mode,
+        bootstrap_from_atomic_fock=bool(args.bootstrap_atomic_fock),
+        bootstrap_epochs=max(1, int(args.bootstrap_epochs)),
+        select_best_by=args.select_best_by,
+        energy_gate_ev_per_atom=max(0.0, float(args.energy_gate_ev_per_atom)),
+        divergence_factor=(args.divergence_factor if args.divergence_factor and args.divergence_factor > 1.0 else None),
         onsite_loss_weight=args.onsite_loss_weight,
         epochs=args.epochs,
         learning_rate=args.learning_rate,
@@ -276,16 +357,19 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     print(
-        f"Starting streaming {resolved_backend.upper()} DFT training on {len(dataset.train_ids)} "
+        f"Starting streaming {resolved_backend.upper()} DFT training on {len(active_train_ids)} "
         f"train structures (val={len(dataset.val_ids)}, test={len(dataset.test_ids)}, "
         f"ecut_rho={args.ecut_rho_ry} Ry, cutoff={args.cutoff} A, kmesh={kmesh_tuple}, "
-        f"smearing={args.smearing_ev} eV) | devices={jax.devices()}",
+        f"smearing={args.smearing_ev} eV, mix={args.target_mixing_mode}:{args.target_mix_beta}, "
+        f"var_w={args.variational_weight}, spec_w={args.spectral_band_weight}, "
+        f"bootstrap={args.bootstrap_atomic_fock}, select={args.select_best_by}) | devices={jax.devices()}",
         flush=True,
     )
 
+    run_summary: dict[str, object] = {}
     _, history, static_cache = train_unsupervised_dft_streaming(
         init_model,
-        dataset,
+        train_source,
         basis_map,
         upf_map,
         u_cfg,
@@ -297,11 +381,28 @@ def main(argv: list[str] | None = None) -> int:
         static_cache_config=cache_cfg,
         resume_from=args.resume_from,
         save_resume_path=args.save_resume,
+        stop_after_epoch=args.stop_after_epoch,
+        cache_lowdin_reg_eps=args.cache_lowdin_reg_eps,
+        run_summary=run_summary,
     )
 
     metrics_out = {
         "backend": resolved_backend,
-        "train_ids": list(dataset.train_ids),
+        "arguments": {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()},
+        "device": jax.devices()[0].device_kind,
+        "device_memory_stats": jax.devices()[0].memory_stats(),
+        "completed_epochs": run_summary.get("completed_epoch", len(history)),
+        "last_resumable_epoch": run_summary.get("last_resumable_epoch"),
+        "optimizer_steps": run_summary.get(
+            "global_step", len(history) * len(active_train_ids) * max(1, args.inner_steps)
+        ),
+        "best_epoch": run_summary.get("best_epoch"),
+        "best_metric_mev": run_summary.get("best_metric"),
+        "best_energy_ev_per_atom": run_summary.get("best_energy_ev_per_atom"),
+        "best_selection_tag": run_summary.get("best_selection_tag"),
+        "termination_status": run_summary.get("termination_status"),
+        "early_stop_reason": run_summary.get("early_stop_reason"),
+        "train_ids": active_train_ids,
         "best_weights_path": str(best_weights_path),
         "resume_path": str(args.save_resume) if args.save_resume is not None else None,
         "cache_stats": {
@@ -312,7 +413,7 @@ def main(argv: list[str] | None = None) -> int:
         "history": [asdict(h) for h in history],
     }
     (args.output_dir / "training_metrics.json").write_text(
-        json.dumps(metrics_out, indent=2), encoding="utf-8"
+        json.dumps(metrics_out, indent=2, allow_nan=False) + "\n", encoding="utf-8"
     )
     return 0
 

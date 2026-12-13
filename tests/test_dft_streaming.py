@@ -346,12 +346,14 @@ def test_t3c_bounded_static_cache_hit_eviction_and_config_invalidation(
     # Checkout outer context on recs[0] updates its disk shard (`disk_lru` order becomes [recs[1], recs[0]])
     with cache.checkout_outer_context(recs[0]) as ctx0:
         assert ctx0.n_real_atoms == 2
+        ref_vloc = np.asarray(ctx0.vloc_full_ha)
         assert cache.tracker.live_count == 1
     assert cache.tracker.live_count == 0
     assert cache.stats.otf_block_builds == 1
     with cache.checkout_outer_context(recs[0]):
         pass
     assert cache.stats.otf_block_builds == 1
+    assert cache.stats.vloc_builds == 1
 
     # Touch recs[2] and recs[3] -> RAM retains [recs[2], recs[3]]; disk retains [recs[0], recs[2], recs[3]]
     _ = cache.get_inner_bundle(recs[2])
@@ -368,6 +370,10 @@ def test_t3c_bounded_static_cache_hit_eviction_and_config_invalidation(
     assert cache.stats.disk_hits == prev_disk_hits + 1
     assert cache.stats.bytes_read > 0
     assert build_calls["one_electron"] == 4
+
+    with cache.checkout_outer_context(recs[0]) as restored:
+        np.testing.assert_array_equal(np.asarray(restored.vloc_full_ha), ref_vloc)
+    assert cache.stats.vloc_builds == 1  # disk hit after RAM eviction
 
     # Changing configuration invalidates cache key (produces a miss against existing disk shards)
     cache_changed = BoundedStaticContextCache(
@@ -493,17 +499,6 @@ def test_t3d_resume_checkpoint_roundtrip_and_corruption_errors(
             rms = max(0.5, 20.0 - float(step))
             return new_m, new_o, abs(factor) * 100.0, rms
 
-        class _EarlyStopAfterEpoch1(Exception):
-            pass
-
-        orig_save = streaming_mod.save_streaming_resume_state
-
-        def _wrapped_save(*args, **kwargs):
-            res = orig_save(*args, **kwargs)
-            if stop_after_ep is not None and kwargs.get("completed_epoch") == stop_after_ep:
-                raise _EarlyStopAfterEpoch1()
-            return res
-
         u_c = UnsupervisedDFTConfig(
             epochs=total_epochs,
             inner_steps=2,
@@ -512,34 +507,31 @@ def test_t3d_resume_checkpoint_roundtrip_and_corruption_errors(
             checkpoint_path=best_weights_file,
             seed=123,
         )
-        old_fn = streaming_mod.save_streaming_resume_state
-        streaming_mod.save_streaming_resume_state = _wrapped_save
-        try:
-            return run_streaming_unsupervised_schedule(
-                train_source=train_subset,
-                initial_model=w0,
-                initial_opt_state=o0,
-                config=u_c,
-                species_table=(6,),
-                species_orbital_dims=sp_dims,
-                apply_onsite_init_fn=lambda m_in, b: m_in.with_onsite_trace_init(b),
-                atomic_init_fn=_a_init,
-                outer_fock_fn=_o_fock,
-                inner_step_fn=_i_step,
-                resume_from=resume_p,
-                save_resume_path=save_p,
-                save_best_weights_fn=lambda p, mb: eqx.tree_serialise_leaves(p, mb),
-                verbose=False,
-            )
-        except _EarlyStopAfterEpoch1:
-            return None, []
-        finally:
-            streaming_mod.save_streaming_resume_state = old_fn
+        return run_streaming_unsupervised_schedule(
+            train_source=train_subset,
+            initial_model=w0,
+            initial_opt_state=o0,
+            config=u_c,
+            species_table=(6,),
+            species_orbital_dims=sp_dims,
+            apply_onsite_init_fn=lambda m_in, b: m_in.with_onsite_trace_init(b),
+            atomic_init_fn=_a_init,
+            outer_fock_fn=_o_fock,
+            inner_step_fn=_i_step,
+            resume_from=resume_p,
+            save_resume_path=save_p,
+            stop_after_epoch=stop_after_ep,
+            save_best_weights_fn=lambda p, mb: eqx.tree_serialise_leaves(p, mb),
+            verbose=False,
+        )
 
     ref_best, ref_hist = _run_mocked_schedule(2, None, None, None)
     assert ref_best is not None and len(ref_hist) == 2
 
-    _run_mocked_schedule(2, 1, None, mid_resume_file)
+    with pytest.raises(ValueError, match="save_resume_path"):
+        _run_mocked_schedule(2, 1, None, None)
+    _, partial_hist = _run_mocked_schedule(2, 1, None, mid_resume_file)
+    assert len(partial_hist) == 1
     assert mid_resume_file.is_file()
     assert best_weights_file.is_file()
     assert mid_resume_file != best_weights_file

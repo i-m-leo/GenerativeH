@@ -187,6 +187,7 @@ class StaticCacheStats:
     disk_hits: int = 0
     misses: int = 0
     otf_block_builds: int = 0
+    vloc_builds: int = 0
     ram_evictions: int = 0
     disk_evictions: int = 0
     bytes_read: int = 0
@@ -613,6 +614,9 @@ class BoundedStaticContextCache:
                         "blk_pair_idx",
                     )
                 }
+                # Older shards have the mapping only. Fill the potential lazily on checkout.
+                if "otf_vloc_full_ha" in data:
+                    otf_arrays["vloc_full_ha"] = np.array(data["otf_vloc_full_ha"])
                 raw_st = meta["otf_bucket_stats"]
                 raw_st["selected_bucket"] = tuple(raw_st["selected_bucket"])
                 otf_stats = OTFBucketStats(**raw_st)
@@ -799,8 +803,6 @@ class BoundedStaticContextCache:
                     entry.otf_bucket_stats = b_stats
                     self.stats.otf_block_builds += 1
                     self.stats.total_build_time_sec += time.perf_counter() - t0
-                    self._put_ram(entry.cache_key, entry)
-                    self._write_disk_shard(entry.cache_key, entry)
 
                 lat_bohr = st.lattice / BOHR_TO_ANGSTROM
                 n1, n2, n3 = entry.grid_shape
@@ -809,11 +811,25 @@ class BoundedStaticContextCache:
                 basis_table = self.shared_cache.get_compiled_basis_table(
                     self.basis_map, self.upf_map, self.species_table
                 )
-                vloc_r, g_cart_m, coul_k = compute_vloc_full_from_shared_fft(
-                    st, self.upf_map, entry.grid_shape, shared_cache=self.shared_cache
-                )
                 oa = entry.otf_arrays
                 assert oa is not None and entry.otf_bucket_stats is not None
+                # The local pseudopotential is geometry-only. Keep it in the same
+                # bounded host/disk entry as the block map, never in a device list.
+                if "vloc_full_ha" not in oa:
+                    t0 = time.perf_counter()
+                    vloc_r, g_cart_m, coul_k = compute_vloc_full_from_shared_fft(
+                        st, self.upf_map, entry.grid_shape, shared_cache=self.shared_cache
+                    )
+                    oa["vloc_full_ha"] = np.ascontiguousarray(vloc_r)
+                    self.stats.vloc_builds += 1
+                    self.stats.total_build_time_sec += time.perf_counter() - t0
+                    self._put_ram(entry.cache_key, entry)
+                    self._write_disk_shard(entry.cache_key, entry)
+                else:
+                    vloc_r = oa["vloc_full_ha"]
+                    _, _, g_cart_m, coul_k, _ = self.shared_cache.get_iso_lattice_fft_constants(
+                        lat_bohr, entry.grid_shape, self.upf_map, sorted(set(map(int, st.atomic_numbers)))
+                    )
                 ctx: AnyKSContext = PeriodicOTFContext(
                     _meta=_NonTriggeringContextMeta(
                         name=record.structure_id, bucket_stats=entry.otf_bucket_stats
@@ -962,6 +978,27 @@ class DynamicTargetStore:
         mixed_off = (1.0 - beta) * prev_off + beta * off_np
         return self.set_target(structure_id, mixed_on, mixed_off)
 
+    def update_prediction_anchored_target(
+        self,
+        structure_id: str,
+        h_pred_on: np.ndarray | Array,
+        h_pred_off: np.ndarray | Array,
+        h_ks_on: np.ndarray | Array,
+        h_ks_off: np.ndarray | Array,
+        mix_beta: float,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Set `H_target = (1 - beta) * H_pred + beta * H_KS(H_pred)` (no stale-target lag)."""
+        pred_on_np = np.asarray(h_pred_on, dtype=np.float64)
+        pred_off_np = np.asarray(h_pred_off, dtype=np.float64)
+        ks_on_np = np.asarray(h_ks_on, dtype=np.float64)
+        ks_off_np = np.asarray(h_ks_off, dtype=np.float64)
+        beta = float(np.clip(mix_beta, 0.05, 1.0))
+        if beta >= 0.999:
+            return self.set_target(structure_id, ks_on_np, ks_off_np)
+        mixed_on = (1.0 - beta) * pred_on_np + beta * ks_on_np
+        mixed_off = (1.0 - beta) * pred_off_np + beta * ks_off_np
+        return self.set_target(structure_id, mixed_on, mixed_off)
+
     def snapshot_dict(self) -> dict[str, tuple[np.ndarray, np.ndarray]]:
         return {sid: self.get_target(sid) for sid in sorted(self._known_ids)}
 
@@ -982,6 +1019,8 @@ class OuterEvalOutput:
     scf_onsite_mae_mev: float
     scf_offsite_mae_mev: float
     scf_overall_mae_mev: float
+    h_pred_onsite_np: np.ndarray | None = None
+    h_pred_offsite_np: np.ndarray | None = None
 
 
 @dataclass(frozen=True)
@@ -999,6 +1038,11 @@ class StreamingResumeLoaded(Generic[ModelT, OptStateT]):
     history: list[UnsupervisedEpochMetrics]
     schedule_metadata: dict[str, Any]
     data_fingerprint: str
+    best_epoch: int | None = None
+    best_energy_ev_per_atom: float | None = None
+    best_selection_tag: str | None = None
+    early_stop_reason: str | None = None
+    bootstrap_mean_energy: float | None = None
 
 
 def _serialize_pytree_bytes(tree: Any) -> bytes:
@@ -1026,6 +1070,11 @@ def save_streaming_resume_state(
     history: Sequence[UnsupervisedEpochMetrics],
     schedule_metadata: Mapping[str, Any],
     data_fingerprint: str,
+    best_epoch: int | None = None,
+    best_energy_ev_per_atom: float | None = None,
+    best_selection_tag: str | None = None,
+    early_stop_reason: str | None = None,
+    bootstrap_mean_energy: float | None = None,
     serialize_fn: Callable[[Any], bytes] = _serialize_pytree_bytes,
 ) -> Path:
     """Atomically write a SHA-256-verified resume checkpoint archive (separate from inference weights)."""
@@ -1054,19 +1103,35 @@ def save_streaming_resume_state(
         "opt_state.eqx": hashlib.sha256(opt_bytes).hexdigest(),
         "targets.npz": hashlib.sha256(targets_bytes).hexdigest(),
     }
+    best_metric_json: float | None = float(best_metric) if math.isfinite(best_metric) else None
+    best_energy_json: float | None = (
+        float(best_energy_ev_per_atom)
+        if best_energy_ev_per_atom is not None and math.isfinite(best_energy_ev_per_atom)
+        else None
+    )
+    boot_e_json: float | None = (
+        float(bootstrap_mean_energy)
+        if bootstrap_mean_energy is not None and math.isfinite(bootstrap_mean_energy)
+        else None
+    )
     manifest = {
         "magic": RESUME_MAGIC,
         "schema_version": RESUME_SCHEMA_VERSION,
         "completed_epoch": int(completed_epoch),
         "global_step": int(global_step),
-        "best_metric": float(best_metric),
+        "best_metric": best_metric_json,
+        "best_epoch": int(best_epoch) if best_epoch is not None else None,
+        "best_energy_ev_per_atom": best_energy_json,
+        "best_selection_tag": best_selection_tag,
+        "early_stop_reason": early_stop_reason,
+        "bootstrap_mean_energy": boot_e_json,
         "data_fingerprint": str(data_fingerprint),
         "schedule_metadata": dict(schedule_metadata),
         "rng_state": dict(rng_state),
         "history": [asdict(m) for m in history],
         "checksums": checksums,
     }
-    manifest_bytes = json.dumps(manifest, indent=2).encode("utf-8")
+    manifest_bytes = json.dumps(manifest, indent=2, allow_nan=False).encode("utf-8")
 
     with zipfile.ZipFile(tmp_dest, mode="w", compression=zipfile.ZIP_STORED) as zf:
         zf.writestr("manifest.json", manifest_bytes)
@@ -1156,18 +1221,28 @@ def load_streaming_resume_state(
             f"Incompatible model/optimizer/target structure in resume checkpoint {src}: {exc}"
         ) from exc
 
+    raw_bm = manifest.get("best_metric")
+    loaded_bm = float("inf") if raw_bm is None else float(raw_bm)
+    raw_be = manifest.get("best_energy_ev_per_atom")
+    raw_bep = manifest.get("best_epoch")
+    raw_boot = manifest.get("bootstrap_mean_energy")
     return StreamingResumeLoaded(
         model=model,
         best_model=best_model,
         opt_state=opt_state,
         completed_epoch=int(manifest["completed_epoch"]),
         global_step=int(manifest["global_step"]),
-        best_metric=float(manifest["best_metric"]),
+        best_metric=loaded_bm,
         rng_state=dict(manifest["rng_state"]),
         targets=targets,
         history=history,
         schedule_metadata=dict(manifest["schedule_metadata"]),
         data_fingerprint=str(manifest["data_fingerprint"]),
+        best_epoch=int(raw_bep) if raw_bep is not None else None,
+        best_energy_ev_per_atom=float(raw_be) if raw_be is not None else None,
+        best_selection_tag=manifest.get("best_selection_tag"),
+        early_stop_reason=manifest.get("early_stop_reason"),
+        bootstrap_mean_energy=float(raw_boot) if raw_boot is not None else None,
     )
 
 
@@ -1199,7 +1274,7 @@ def run_streaming_unsupervised_schedule(
     species_table: Sequence[int],
     species_orbital_dims: Mapping[int, int],
     apply_onsite_init_fn: Callable[[ModelT, np.ndarray], ModelT],
-    atomic_init_fn: Callable[[GeometryRecord, ActiveContextTracker], tuple[np.ndarray, np.ndarray]],
+    atomic_init_fn: Callable[[GeometryRecord, ActiveContextTracker], tuple[Any, ...]],
     outer_fock_fn: Callable[[ModelT, GeometryRecord, ActiveContextTracker], OuterEvalOutput],
     inner_step_fn: Callable[
         [ModelT, OptStateT, GeometryRecord, np.ndarray, np.ndarray, int],
@@ -1209,10 +1284,12 @@ def run_streaming_unsupervised_schedule(
     target_store: DynamicTargetStore | None = None,
     resume_from: str | Path | None = None,
     save_resume_path: str | Path | None = None,
+    stop_after_epoch: int | None = None,
     save_best_weights_fn: Callable[[Path, ModelT], None] | None = None,
     serialize_state_fn: Callable[[Any], bytes] = _serialize_pytree_bytes,
     deserialize_state_fn: Callable[[bytes, Any], Any] = _deserialize_pytree_bytes,
     val_eval_fn: Callable[[ModelT], float] | None = None,
+    run_summary: dict[str, Any] | None = None,
     verbose: bool = True,
 ) -> tuple[ModelT, list[UnsupervisedEpochMetrics]]:
     """Execute the exact baseline-equivalent two-loop streaming DFT training schedule (`R4.1-R4.4`).
@@ -1265,12 +1342,27 @@ def run_streaming_unsupervised_schedule(
         "weight_decay": float(config.weight_decay),
         "grad_clip_norm": float(config.grad_clip_norm),
         "target_mix_beta": mix_beta,
+        "target_mixing_mode": config.target_mixing_mode,
+        "bootstrap_from_atomic_fock": bool(config.bootstrap_from_atomic_fock),
+        "bootstrap_epochs": int(max(1, config.bootstrap_epochs)) if config.bootstrap_from_atomic_fock else 0,
+        "select_best_by": config.select_best_by,
+        "energy_gate_ev_per_atom": float(config.energy_gate_ev_per_atom),
         "loss_mode": config.loss_mode,
         "xc_functional": config.xc_functional,
         "smearing_ev": float(config.smearing_ev),
         "lowdin_reg_eps": float(config.lowdin_reg_eps),
+        "spectral_band_weight": float(config.spectral_band_weight),
+        "spectral_extra_bands": int(config.spectral_extra_bands),
         "n_train": n_train,
     }
+
+    # Segment a long run without shortening warmup/decay or triggering the
+    # final SCF recomputation at every intermediate Slurm job boundary.
+    end_epoch = int(config.epochs) if stop_after_epoch is None else stop_after_epoch
+    if not 1 <= end_epoch <= config.epochs:
+        raise ValueError("stop_after_epoch must be in [1, epochs].")
+    if end_epoch < config.epochs and save_resume_path is None:
+        raise ValueError("An intermediate stop requires save_resume_path.")
 
     rng = np.random.default_rng(config.seed)
     model = initial_model
@@ -1279,7 +1371,62 @@ def run_streaming_unsupervised_schedule(
     start_epoch = 1
     global_step = 0
     best_metric = float("inf")
+    best_epoch: int | None = None
+    best_energy_ev_per_atom: float | None = None
+    best_selection_tag: str | None = None
+    early_stop_reason: str | None = None
     history: list[UnsupervisedEpochMetrics] = []
+    bootstrap_targets_ready = False
+    bootstrap_mean_energy: float | None = None
+    bootstrap_ep_end = max(1, int(config.bootstrap_epochs)) if config.bootstrap_from_atomic_fock else 0
+    energy_gate = max(0.0, float(config.energy_gate_ev_per_atom))
+
+    def _commit_best(
+        candidate: ModelT,
+        metric_val: float,
+        cand_epoch: int,
+        tag: str,
+        cand_energy: float | None = None,
+    ) -> bool:
+        nonlocal best_metric, best_model, best_epoch, best_energy_ev_per_atom, best_selection_tag
+        if not math.isfinite(metric_val):
+            return False
+        accept = False
+        reason = "lower_metric"
+        if best_epoch is None or not math.isfinite(best_metric):
+            accept = True
+            reason = "initial"
+        elif config.select_best_by == "scf_residual" and cand_energy is not None and best_energy_ev_per_atom is not None and energy_gate > 0.0:
+            if cand_energy < best_energy_ev_per_atom - energy_gate:
+                # Escaped a ghost-state / elevated-energy basin into a genuinely lower physical energy basin
+                accept = True
+                reason = "lower_energy_basin"
+            elif cand_energy > best_energy_ev_per_atom + energy_gate:
+                # Reject ghost-state or energy-blowup candidate even if raw SCF MAE looks smaller
+                accept = False
+            else:
+                accept = metric_val < best_metric
+        else:
+            accept = metric_val < best_metric
+
+        if accept:
+            best_metric = float(metric_val)
+            best_model = candidate
+            best_epoch = int(cand_epoch)
+            best_energy_ev_per_atom = float(cand_energy) if cand_energy is not None else best_energy_ev_per_atom
+            best_selection_tag = tag
+            if config.checkpoint_path is not None and save_best_weights_fn is not None:
+                ckpt_p = Path(config.checkpoint_path)
+                ckpt_p.parent.mkdir(parents=True, exist_ok=True)
+                save_best_weights_fn(ckpt_p, best_model)
+            if verbose:
+                e_str = f", E={cand_energy:.6f} eV/at" if cand_energy is not None else ""
+                print(
+                    f"Saved new best_model ({tag}, epoch={cand_epoch}, {reason}): "
+                    f"metric={metric_val:.4f} meV{e_str}",
+                    flush=True,
+                )
+        return accept
 
     if resume_from is not None:
         loaded = load_streaming_resume_state(
@@ -1296,21 +1443,55 @@ def run_streaming_unsupervised_schedule(
         start_epoch = loaded.completed_epoch + 1
         global_step = loaded.global_step
         best_metric = loaded.best_metric
+        best_epoch = loaded.best_epoch
+        best_energy_ev_per_atom = loaded.best_energy_ev_per_atom
+        best_selection_tag = loaded.best_selection_tag
+        early_stop_reason = None
+        bootstrap_mean_energy = loaded.bootstrap_mean_energy
         rng.bit_generator.state = loaded.rng_state
         dyn_targets.load_snapshot(loaded.targets)
         history = list(loaded.history)
-    elif config.init_from_atomic_fock:
+        # Materialize loaded best_model into the active checkpoint_path immediately so resuming
+        # into a new output directory always delivers weights matching best_epoch even if no
+        # subsequent epoch improves best_metric.
+        if config.checkpoint_path is not None and save_best_weights_fn is not None:
+            ckpt_p = Path(config.checkpoint_path)
+            ckpt_p.parent.mkdir(parents=True, exist_ok=True)
+            save_best_weights_fn(ckpt_p, best_model)
+        if config.bootstrap_from_atomic_fock and len(loaded.targets) == n_train:
+            bootstrap_targets_ready = True
+            if bootstrap_mean_energy is None and history:
+                bootstrap_mean_energy = float(history[0].mean_total_energy_ev_per_atom)
+        if start_epoch > end_epoch and stop_after_epoch is not None:
+            raise ValueError("stop_after_epoch must exceed the completed checkpoint epoch.")
+        if verbose:
+            print(
+                f"Resumed epoch {loaded.completed_epoch}, step {global_step}, "
+                f"{len(loaded.targets)} targets, best_epoch={best_epoch}, best_metric={best_metric}",
+                flush=True,
+            )
+    elif config.init_from_atomic_fock or config.bootstrap_from_atomic_fock:
         # Step 1: Stream weighted species atomic-Fock average once over `train` (weighted by atom count)
         sp_tuple = tuple(int(z) for z in species_table)
         z_to_sp = {z: i for i, z in enumerate(sp_tuple)}
         d_max = max(int(species_orbital_dims[z]) for z in sp_tuple)
         sums = np.zeros((len(sp_tuple), d_max, d_max), dtype=np.float64)
         counts = np.zeros((len(sp_tuple),), dtype=np.int64)
+        boot_e_list: list[float] = []
 
         seen_init = 0
         for rec in _iter_train():
             seen_init += 1
-            z_arr, h0_np = atomic_init_fn(rec, act_tracker)
+            init_out = atomic_init_fn(rec, act_tracker)
+            z_arr = init_out[0]
+            h0_np = init_out[1]
+            if config.bootstrap_from_atomic_fock and len(init_out) >= 4:
+                h0_off_np = init_out[2]
+                e0_per_atom = float(init_out[3])
+                dyn_targets.set_target(rec.structure_id, h0_np, h0_off_np)
+                boot_e_list.append(e0_per_atom)
+            if verbose and (seen_init == 1 or seen_init % 20 == 0 or seen_init == n_train):
+                print(f"Atomic init {seen_init}/{n_train} {rec.structure_id}", flush=True)
             for ia, z_val in enumerate(z_arr):
                 z_int = int(z_val)
                 sp_i = z_to_sp[z_int]
@@ -1322,15 +1503,26 @@ def run_streaming_unsupervised_schedule(
                 f"Multi-pass source exhausted or changed length during atomic init: "
                 f"got {seen_init}, expected {n_train}."
             )
-        for sp_i in range(len(sp_tuple)):
-            if counts[sp_i] > 0:
-                sums[sp_i] /= float(counts[sp_i])
-        model = apply_onsite_init_fn(model, sums)
-        best_model = model
+        if config.init_from_atomic_fock:
+            for sp_i in range(len(sp_tuple)):
+                if counts[sp_i] > 0:
+                    sums[sp_i] /= float(counts[sp_i])
+            model = apply_onsite_init_fn(model, sums)
+            best_model = model
+        if config.bootstrap_from_atomic_fock and len(boot_e_list) == n_train:
+            bootstrap_targets_ready = True
+            bootstrap_mean_energy = float(np.mean(boot_e_list))
+            if verbose:
+                print(
+                    f"Bootstrap targets initialized from H_KS[rho^(0)] for {n_train} structures "
+                    f"(bootstrap_epochs={bootstrap_ep_end}, mean E0/atom={bootstrap_mean_energy:.6f} eV)",
+                    flush=True,
+                )
 
     t_start = time.perf_counter()
+    last_completed_epoch = start_epoch - 1
 
-    for ep in range(start_epoch, int(config.epochs) + 1):
+    for ep in range(start_epoch, end_epoch + 1):
         # Preserve baseline epoch-start RNG draw (`unsupervised.py` line 852)
         _ = rng.permutation(n_train)
 
@@ -1340,23 +1532,82 @@ def run_streaming_unsupervised_schedule(
         ep_on_maes: list[float] = []
         ep_off_maes: list[float] = []
         ep_all_maes: list[float] = []
+        scf_after_ep: int | None = None
+        used_bootstrap_this_epoch = bootstrap_targets_ready and ep <= bootstrap_ep_end
 
-        refreshed_count = 0
-        for rec in _iter_train():
-            refreshed_count += 1
-            out_ev = outer_fock_fn(frozen_epoch_model, rec, act_tracker)
-            dyn_targets.update_mixed_target(
-                rec.structure_id, out_ev.h_ks_onsite_np, out_ev.h_ks_offsite_np, mix_beta
-            )
-            ep_energies.append(float(out_ev.e_free_per_atom_ev))
-            ep_on_maes.append(float(out_ev.scf_onsite_mae_mev))
-            ep_off_maes.append(float(out_ev.scf_offsite_mae_mev))
-            ep_all_maes.append(float(out_ev.scf_overall_mae_mev))
+        if used_bootstrap_this_epoch:
+            assert bootstrap_mean_energy is not None
+            ep_energies = [bootstrap_mean_energy]
+            if verbose:
+                print(
+                    f"Epoch {ep}/{bootstrap_ep_end} using H_KS[rho^(0)] bootstrap targets "
+                    f"(skipping untrained H_off=0 diag)",
+                    flush=True,
+                )
+        else:
+            refreshed_count = 0
+            for rec in _iter_train():
+                refreshed_count += 1
+                out_ev = outer_fock_fn(frozen_epoch_model, rec, act_tracker)
+                if not math.isfinite(out_ev.scf_overall_mae_mev) or not math.isfinite(out_ev.e_free_per_atom_ev):
+                    raise FloatingPointError(f"Non-finite outer result at epoch {ep}, {rec.structure_id}")
+                if verbose and (refreshed_count == 1 or refreshed_count % 20 == 0 or refreshed_count == n_train):
+                    print(f"Epoch {ep} refresh {refreshed_count}/{n_train} {rec.structure_id} "
+                          f"SCF={out_ev.scf_overall_mae_mev:.4f} meV", flush=True)
+                if (
+                    config.target_mixing_mode == "prediction_anchored"
+                    and out_ev.h_pred_onsite_np is not None
+                    and out_ev.h_pred_offsite_np is not None
+                ):
+                    dyn_targets.update_prediction_anchored_target(
+                        rec.structure_id,
+                        out_ev.h_pred_onsite_np,
+                        out_ev.h_pred_offsite_np,
+                        out_ev.h_ks_onsite_np,
+                        out_ev.h_ks_offsite_np,
+                        mix_beta,
+                    )
+                else:
+                    dyn_targets.update_mixed_target(
+                        rec.structure_id, out_ev.h_ks_onsite_np, out_ev.h_ks_offsite_np, mix_beta
+                    )
+                ep_energies.append(float(out_ev.e_free_per_atom_ev))
+                ep_on_maes.append(float(out_ev.scf_onsite_mae_mev))
+                ep_off_maes.append(float(out_ev.scf_offsite_mae_mev))
+                ep_all_maes.append(float(out_ev.scf_overall_mae_mev))
 
-        if refreshed_count != n_train:
-            raise RuntimeError(
-                f"Outer refresh traversed {refreshed_count} structures, expected {n_train}."
-            )
+            if refreshed_count != n_train:
+                raise RuntimeError(
+                    f"Outer refresh traversed {refreshed_count} structures, expected {n_train}."
+                )
+
+            scf_after_ep = ep - 1
+            pre_scf_mae = float(np.mean(ep_all_maes))
+            pre_energy = float(np.mean(ep_energies))
+            if config.select_best_by == "scf_residual" and ep >= 2:
+                _commit_best(
+                    frozen_epoch_model,
+                    pre_scf_mae,
+                    ep - 1,
+                    f"after_epoch_{ep - 1}_scf",
+                    cand_energy=pre_energy,
+                )
+            if (
+                config.divergence_factor is not None
+                and config.divergence_factor > 1.0
+                and config.select_best_by == "scf_residual"
+                and ep > max(bootstrap_ep_end + 1, int(config.warmup_epochs) + 1)
+                and best_epoch is not None
+                and math.isfinite(best_metric)
+                and pre_scf_mae > float(config.divergence_factor) * best_metric
+            ):
+                early_stop_reason = (
+                    f"divergence_guard before epoch {ep}: SCF={pre_scf_mae:.4f} meV > "
+                    f"{config.divergence_factor:.2f}x best={best_metric:.4f} meV (best_epoch={best_epoch})"
+                )
+                if verbose:
+                    print(f"Stopping cleanly ({early_stop_reason}); retaining best_model.", flush=True)
+                break
 
         # Step 3: Inner loop over `n_inner` RNG permutations (zero orbital grid loading!)
         ep_losses: list[float] = []
@@ -1370,7 +1621,11 @@ def run_streaming_unsupervised_schedule(
                 model, opt_state, loss_f, ortho_rms_mev = inner_step_fn(
                     model, opt_state, rec, t_on_np, t_off_np, global_step
                 )
+                if not math.isfinite(loss_f) or not math.isfinite(ortho_rms_mev):
+                    raise FloatingPointError(f"Non-finite inner result at step {global_step}, {sid}")
                 global_step += 1
+                if verbose and (global_step % 60 == 0 or global_step % steps_per_epoch == 0 or global_step == 1):
+                    print(f"Epoch {ep} step {global_step}/{total_steps} {sid} loss={loss_f:.6g}", flush=True)
                 ep_losses.append(float(loss_f))
                 ep_ortho_maes.append(float(ortho_rms_mev))
 
@@ -1383,22 +1638,37 @@ def run_streaming_unsupervised_schedule(
                 post_on.append(float(out_fin.scf_onsite_mae_mev))
                 post_off.append(float(out_fin.scf_offsite_mae_mev))
                 post_all.append(float(out_fin.scf_overall_mae_mev))
+            if not np.isfinite(post_e + post_all).all():
+                raise FloatingPointError(f"Non-finite final SCF result at epoch {ep}")
             ep_energies = post_e
             ep_on_maes = post_on
             ep_off_maes = post_off
             ep_all_maes = post_all
+            scf_after_ep = ep
 
-        # Step 4b: Model selection by training-phase Löwdin–Bloch RMS (falling back to SCF MAE if 0)
-        mean_scf_mae = float(np.mean(ep_all_maes))
+        # Step 4b: Model selection
+        mean_energy_ev = float(np.mean(ep_energies))
+        mean_on_mae: float | None = float(np.mean(ep_on_maes)) if ep_on_maes else None
+        mean_off_mae: float | None = float(np.mean(ep_off_maes)) if ep_off_maes else None
+        mean_scf_mae: float | None = float(np.mean(ep_all_maes)) if ep_all_maes else None
         mean_ortho_rms = float(np.mean(ep_ortho_maes)) if ep_ortho_maes else 0.0
-        select_metric = mean_ortho_rms if (config.ortho_kspace_weight > 0.0 and ep_ortho_maes) else mean_scf_mae
-        if select_metric < best_metric:
-            best_metric = select_metric
-            best_model = model
-            if config.checkpoint_path is not None and save_best_weights_fn is not None:
-                ckpt_p = Path(config.checkpoint_path)
-                ckpt_p.parent.mkdir(parents=True, exist_ok=True)
-                save_best_weights_fn(ckpt_p, best_model)
+        if config.select_best_by == "scf_residual":
+            if ep == int(config.epochs) and mean_scf_mae is not None:
+                _commit_best(
+                    model,
+                    mean_scf_mae,
+                    ep,
+                    f"after_epoch_{ep}_final_scf",
+                    cand_energy=mean_energy_ev,
+                )
+        else:
+            select_metric = (
+                mean_ortho_rms
+                if (config.ortho_kspace_weight > 0.0 and ep_ortho_maes)
+                else (mean_scf_mae if mean_scf_mae is not None else float("inf"))
+            )
+            if math.isfinite(select_metric):
+                _commit_best(model, select_metric, ep, f"epoch_{ep}_ortho", cand_energy=mean_energy_ev)
 
         oracle_mae: float | None = None
         if val_eval_fn is not None and (
@@ -1409,14 +1679,17 @@ def run_streaming_unsupervised_schedule(
         rec_metrics = UnsupervisedEpochMetrics(
             epoch=ep,
             loss=float(np.mean(ep_losses)),
-            mean_total_energy_ev_per_atom=float(np.mean(ep_energies)),
-            scf_onsite_mae_mev=float(np.mean(ep_on_maes)),
-            scf_offsite_mae_mev=float(np.mean(ep_off_maes)),
+            mean_total_energy_ev_per_atom=mean_energy_ev,
+            scf_onsite_mae_mev=mean_on_mae,
+            scf_offsite_mae_mev=mean_off_mae,
             scf_overall_mae_mev=mean_scf_mae,
             oracle_val_mae_mev=oracle_mae,
             ortho_kspace_mae_mev=mean_ortho_rms,
+            scf_after_epoch=scf_after_ep,
+            is_bootstrap_epoch=used_bootstrap_this_epoch,
         )
         history.append(rec_metrics)
+        last_completed_epoch = ep
 
         if save_resume_path is not None:
             save_streaming_resume_state(
@@ -1432,10 +1705,15 @@ def run_streaming_unsupervised_schedule(
                 history=history,
                 schedule_metadata=schedule_meta,
                 data_fingerprint=data_fp,
+                best_epoch=best_epoch,
+                best_energy_ev_per_atom=best_energy_ev_per_atom,
+                best_selection_tag=best_selection_tag,
+                early_stop_reason=early_stop_reason,
+                bootstrap_mean_energy=bootstrap_mean_energy,
                 serialize_fn=serialize_state_fn,
             )
 
-        if verbose and (ep == 1 or ep % int(config.log_every) == 0 or ep == int(config.epochs)):
+        if verbose and (ep == 1 or ep % int(config.log_every) == 0 or ep == end_epoch):
             elapsed = time.perf_counter() - t_start
             orc_str = f" | Val MAE: {oracle_mae:.3f} meV" if oracle_mae is not None else ""
             ortho_str = (
@@ -1443,14 +1721,44 @@ def run_streaming_unsupervised_schedule(
                 if rec_metrics.ortho_kspace_mae_mev > 0.0
                 else ""
             )
+            if mean_scf_mae is None:
+                scf_str = "SCF Residual MAE: N/A (bootstrap)"
+            else:
+                scf_str = (
+                    f"SCF Residual MAE: {mean_scf_mae:.3f} meV "
+                    f"(on={mean_on_mae:.2f}, off={mean_off_mae:.2f}, after_ep={scf_after_ep})"
+                )
             print(
                 f"[Epoch {ep:03d}/{config.epochs:03d} | streaming | {elapsed:5.1f}s] "
                 f"E_KS/atom: {rec_metrics.mean_total_energy_ev_per_atom:.6f} eV | "
-                f"SCF Residual MAE: {rec_metrics.scf_overall_mae_mev:.3f} meV "
-                f"(on={rec_metrics.scf_onsite_mae_mev:.2f}, off={rec_metrics.scf_offsite_mae_mev:.2f})"
-                f"{ortho_str}{orc_str}",
+                f"{scf_str}{ortho_str}{orc_str}",
                 flush=True,
             )
+
+    if early_stop_reason is not None:
+        termination_status = "early_stopped_divergence"
+    elif last_completed_epoch >= int(config.epochs):
+        termination_status = "completed"
+    elif stop_after_epoch is not None and last_completed_epoch == int(stop_after_epoch):
+        termination_status = "stopped_for_resume"
+    else:
+        termination_status = "incomplete"
+
+    if run_summary is not None:
+        run_summary.clear()
+        run_summary.update(
+            {
+                "completed_epoch": int(last_completed_epoch),
+                "last_resumable_epoch": int(last_completed_epoch) if save_resume_path is not None else None,
+                "global_step": int(global_step),
+                "best_epoch": best_epoch,
+                "best_metric": float(best_metric) if math.isfinite(best_metric) else None,
+                "best_energy_ev_per_atom": best_energy_ev_per_atom,
+                "best_selection_tag": best_selection_tag,
+                "termination_status": termination_status,
+                "early_stop_reason": early_stop_reason,
+            }
+        )
 
     return best_model, history
 
@@ -1473,7 +1781,10 @@ def train_unsupervised_dft_streaming(
     dynamic_target_store: DynamicTargetStore | None = None,
     resume_from: str | Path | None = None,
     save_resume_path: str | Path | None = None,
+    stop_after_epoch: int | None = None,
+    cache_lowdin_reg_eps: float | None = None,
     val_oracle: Sequence[tuple[PeriodicCrystalGraph, np.ndarray, np.ndarray]] | None = None,
+    run_summary: dict[str, Any] | None = None,
     verbose: bool = True,
 ) -> tuple[GenerativeHModel, list[UnsupervisedEpochMetrics], BoundedStaticContextCache]:
     """End-to-end streaming unsupervised Kohn-Sham DFT trainer over geometry-only `info.json` inputs."""
@@ -1498,7 +1809,9 @@ def train_unsupervised_dft_streaming(
             ecut_rho_ry=ecut_rho_ry,
             kmesh=kmesh,
             reference_lattice_norms_angstrom=reference_lattice_norms_angstrom,
-            lowdin_reg_eps=cfg.lowdin_reg_eps,
+            lowdin_reg_eps=(
+                cfg.lowdin_reg_eps if cache_lowdin_reg_eps is None else float(cache_lowdin_reg_eps)
+            ),
             otf_block_config=otf_block_config,
             cache_config=static_cache_config,
         )
@@ -1563,6 +1876,13 @@ def train_unsupervised_dft_streaming(
             edge_mask=graph.edge_mask,
         )
         ht_reg = _transform_bloch_with_metric(hk_t, w_reg)
+        if cfg.spectral_band_weight > 0.0:
+            w_chol_dag = jnp.conj(jnp.swapaxes(chol_inv_sk, -1, -2))
+            ht_chol = chol_inv_sk @ hk_t @ w_chol_dag
+            ht_chol = 0.5 * (ht_chol + jnp.conj(jnp.swapaxes(ht_chol, -1, -2)))
+            eig_target_low_sg = jax.lax.stop_gradient(jax.vmap(jnp.linalg.eigvalsh)(ht_chol))
+        else:
+            eig_target_low_sg = None
         (loss_val, (_, _, _, ortho_rms)), grads = eqx.filter_value_and_grad(
             _variational_inner_loss_against_target, has_aux=True
         )(
@@ -1588,6 +1908,9 @@ def train_unsupervised_dft_streaming(
             huber_delta=cfg.huber_delta,
             mae_loss_weight=cfg.mae_loss_weight,
             onsite_loss_weight=cfg.onsite_loss_weight,
+            spectral_band_weight=cfg.spectral_band_weight,
+            spectral_extra_bands=cfg.spectral_extra_bands,
+            eig_target_low_sg=eig_target_low_sg,
         )
         updates, new_o_state = optimizer.update(
             grads, o_state, eqx.filter(m, eqx.is_inexact_array)
@@ -1597,15 +1920,17 @@ def train_unsupervised_dft_streaming(
 
     def _atomic_init_cb(
         rec: GeometryRecord, _tracker: ActiveContextTracker
-    ) -> tuple[np.ndarray, np.ndarray]:
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, float]:
         with cache.checkout_outer_context(rec) as ctx:
             r0_on, r0_off = build_label_free_atomic_density(ctx, basis_map, upf_map)
-            _, h0_on, _ = evaluate_ks_energy_and_fock_jit(
+            e0_tot, h0_on, h0_off = evaluate_ks_energy_and_fock_jit(
                 ctx, r0_on, r0_off, xc_functional=cfg.xc_functional
             )
             return (
                 np.asarray(rec.structure.atomic_numbers, dtype=np.int32),
                 np.asarray(h0_on, dtype=np.float64),
+                np.asarray(h0_off, dtype=np.float64),
+                float(e0_tot) / float(ctx.n_real_atoms),
             )
 
     def _outer_fock_cb(
@@ -1632,12 +1957,14 @@ def train_unsupervised_dft_streaming(
                 ctx, r_on, r_off, xc_functional=cfg.xc_functional
             )
             e_free_atom = float(e_tot + minus_ts) / float(ctx.n_real_atoms)
+            p_on_np = np.asarray(p_on, dtype=np.float64)
+            p_off_np = np.asarray(p_off, dtype=np.float64)
             ht_on_np = np.asarray(ht_on, dtype=np.float64)
             ht_off_np = np.asarray(ht_off, dtype=np.float64)
             nm_np = np.asarray(ctx.graph.node_mask, dtype=bool)
             em_np = np.asarray(ctx.graph.edge_mask, dtype=bool)
-            don = np.abs(np.asarray(p_on)[nm_np] - ht_on_np[nm_np]).ravel()
-            doff = np.abs(np.asarray(p_off)[em_np] - ht_off_np[em_np]).ravel()
+            don = np.abs(p_on_np[nm_np] - ht_on_np[nm_np]).ravel()
+            doff = np.abs(p_off_np[em_np] - ht_off_np[em_np]).ravel()
             return OuterEvalOutput(
                 e_free_per_atom_ev=e_free_atom,
                 h_ks_onsite_np=ht_on_np,
@@ -1645,7 +1972,33 @@ def train_unsupervised_dft_streaming(
                 scf_onsite_mae_mev=float(np.mean(don)) * 1e3,
                 scf_offsite_mae_mev=float(np.mean(doff)) * 1e3,
                 scf_overall_mae_mev=float(np.mean(np.concatenate([don, doff]))) * 1e3,
+                h_pred_onsite_np=p_on_np,
+                h_pred_offsite_np=p_off_np,
             )
+
+    override_w_reg = (
+        cache_lowdin_reg_eps is not None
+        and not math.isclose(float(cache_lowdin_reg_eps), float(cfg.lowdin_reg_eps), rel_tol=1e-12, abs_tol=1e-12)
+    )
+    w_reg_override_lru: OrderedDict[str, np.ndarray] = OrderedDict()
+    w_reg_override_max = max(8, int(cache.cache_config.max_ram_entries))
+    eps_override_arr = jnp.asarray(cfg.lowdin_reg_eps, dtype=jnp.float64)
+
+    def _get_inner_w_reg_np(sid: str, ib: _InnerStepBundle) -> np.ndarray:
+        if not override_w_reg:
+            return ib.w_reg_np
+        if sid in w_reg_override_lru:
+            arr = w_reg_override_lru.pop(sid)
+            w_reg_override_lru[sid] = arr
+            return arr
+        w_j = _compute_regularized_lowdin_metric(
+            jnp.asarray(ib.chol_inv_sk_np, dtype=jnp.complex128), eps_override_arr
+        )
+        arr = np.asarray(w_j, dtype=np.complex128)
+        w_reg_override_lru[sid] = arr
+        while len(w_reg_override_lru) > w_reg_override_max:
+            w_reg_override_lru.popitem(last=False)
+        return arr
 
     def _inner_step_cb(
         m_curr: GenerativeHModel,
@@ -1656,13 +2009,14 @@ def train_unsupervised_dft_streaming(
         _step: int,
     ) -> tuple[GenerativeHModel, optax.OptState, float, float]:
         ib = cache.get_inner_bundle(rec)
+        w_reg_np = _get_inner_w_reg_np(rec.structure_id, ib)
         new_m, new_o, l_val, o_rms = _inner_step_jit(
             m_curr,
             o_curr,
             ib.graph_jax(),
             jnp.asarray(t_on_np, dtype=jnp.float64),
             jnp.asarray(t_off_np, dtype=jnp.float64),
-            jnp.asarray(ib.w_reg_np, dtype=jnp.complex128),
+            jnp.asarray(w_reg_np, dtype=jnp.complex128),
             jnp.asarray(ib.s_onsite_np, dtype=jnp.float64),
             jnp.asarray(ib.s_offsite_np, dtype=jnp.float64),
             jnp.asarray(ib.phases_fwd_np, dtype=jnp.complex128),
@@ -1696,8 +2050,10 @@ def train_unsupervised_dft_streaming(
         target_store=dynamic_target_store,
         resume_from=resume_from,
         save_resume_path=save_resume_path,
+        stop_after_epoch=stop_after_epoch,
         save_best_weights_fn=lambda path, m_best: eqx.tree_serialise_leaves(path, m_best),
         val_eval_fn=val_fn,
+        run_summary=run_summary,
         verbose=verbose,
     )
     gc.collect()

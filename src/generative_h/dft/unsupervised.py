@@ -61,10 +61,18 @@ class UnsupervisedDFTConfig:
     variational_weight: float = 0.03
     fock_weight: float = 1.0
     ortho_kspace_weight: float = 0.25
+    spectral_band_weight: float = 0.0
+    spectral_extra_bands: int = 8
     lowdin_reg_eps: float = 0.25
     project_constant_shift: bool = False
     inner_steps: int = 4
     target_mix_beta: float = 0.6
+    target_mixing_mode: Literal["ema", "prediction_anchored"] = "ema"
+    bootstrap_from_atomic_fock: bool = False
+    bootstrap_epochs: int = 1
+    select_best_by: Literal["ortho_kspace", "scf_residual"] = "ortho_kspace"
+    energy_gate_ev_per_atom: float = 2.0
+    divergence_factor: float | None = None
     huber_delta: float = 0.05
     mae_loss_weight: float = 0.35
     onsite_loss_weight: float = 0.5
@@ -88,11 +96,13 @@ class UnsupervisedEpochMetrics:
     epoch: int
     loss: float
     mean_total_energy_ev_per_atom: float
-    scf_onsite_mae_mev: float
-    scf_offsite_mae_mev: float
-    scf_overall_mae_mev: float
+    scf_onsite_mae_mev: float | None
+    scf_offsite_mae_mev: float | None
+    scf_overall_mae_mev: float | None
     oracle_val_mae_mev: float | None = None
     ortho_kspace_mae_mev: float = 0.0
+    scf_after_epoch: int | None = None
+    is_bootstrap_epoch: bool = False
 
 
 def compute_label_free_species_onsite_init(
@@ -266,6 +276,53 @@ def _lowdin_kspace_fock_residual(
     return ortho_loss, band_rms_ev
 
 
+def _low_energy_spectral_loss(
+    hk_pred: Array,
+    eig_target_low: Array,
+    chol_inv_sk: Array,
+    k_weights: Array,
+    *,
+    n_occ: int,
+    n_spec_bands: int,
+    huber_delta: float,
+    mae_weight: float,
+) -> Array:
+    """Strictly non-negative generalized-eigenvalue Huber+MAE loss on the lowest `n_spec_bands`
+    (`0 : n_occ + extra`) plus extra focus on the frontier-8 window (`n_occ - 4 : n_occ + 4`).
+
+    Uses `eigvalsh` on the exact Cholesky-whitened Hamiltonian `L^{-1} H L^{-H}`, whose VJP
+    depends only on `v_n v_n^H` (no `1/(E_n - E_m)` degeneracy denominator), preventing ghost
+    states from entering the occupied/frontier spectrum without over-constraining high-energy
+    unoccupied near-nullspace modes of `S(k)`.
+    """
+    r_dt = k_weights.dtype
+    w_dag = jnp.conj(jnp.swapaxes(chol_inv_sk, -1, -2))
+    hp_ortho = chol_inv_sk @ hk_pred @ w_dag
+    hp_ortho = 0.5 * (hp_ortho + jnp.conj(jnp.swapaxes(hp_ortho, -1, -2)))
+    eig_pred = jax.vmap(jnp.linalg.eigvalsh)(hp_ortho)  # (N_k, M)
+
+    m_tot = int(eig_pred.shape[-1])
+    n_low = min(m_tot, max(1, int(n_spec_bands)))
+    delta_arr = jnp.asarray(huber_delta, dtype=r_dt)
+    w_mae = jnp.asarray(mae_weight, dtype=r_dt)
+    one = jnp.ones((), dtype=r_dt)
+
+    de_low = jnp.abs(eig_pred[:, :n_low] - eig_target_low[:, :n_low])
+    h_low = optax.huber_loss(de_low, delta=huber_delta) / delta_arr
+    l_low = (one - w_mae) * jnp.sum(k_weights * jnp.mean(h_low, axis=-1)) + w_mae * jnp.sum(
+        k_weights * jnp.mean(de_low, axis=-1)
+    )
+
+    f0 = max(0, min(m_tot - 1, int(n_occ) - 4))
+    f1 = max(f0 + 1, min(m_tot, int(n_occ) + 4))
+    de_f8 = jnp.abs(eig_pred[:, f0:f1] - eig_target_low[:, f0:f1])
+    h_f8 = optax.huber_loss(de_f8, delta=huber_delta) / delta_arr
+    l_f8 = (one - w_mae) * jnp.sum(k_weights * jnp.mean(h_f8, axis=-1)) + w_mae * jnp.sum(
+        k_weights * jnp.mean(de_f8, axis=-1)
+    )
+    return 0.5 * l_low + 0.5 * l_f8
+
+
 def _variational_inner_loss_against_target(
     model: GenerativeHModel,
     graph: PeriodicCrystalGraph,
@@ -290,40 +347,51 @@ def _variational_inner_loss_against_target(
     huber_delta: float,
     mae_loss_weight: float,
     onsite_loss_weight: float,
+    spectral_band_weight: float = 0.0,
+    spectral_extra_bands: int = 8,
+    eig_target_low_sg: Array | None = None,
 ) -> tuple[Array, tuple[Array, Array, Array, Array]]:
     """Fast inner loss against a stabilized/damped Fock target `H_bar` (zero 3D-FFT grid ops)."""
     pred_on, pred_off = model(graph)
 
-    hk_pred = assemble_bloch_jax(
-        pred_on,
-        pred_off,
-        phases_fwd,
-        graph.edge_src,
-        graph.edge_dst,
-        n_real_atoms,
-        edge_mask=graph.edge_mask,
-    )
-    rho_k, minus_ts_ev, _ = solve_bloch_density_matrix_jax(
-        hk_pred,
-        chol_inv_sk,
-        k_weights,
-        n_electrons=n_electrons,
-        smearing_ev=smearing_ev,
-    )
-    rho_on, rho_off = bloch_to_real_space_density_jax(
-        rho_k,
-        k_weights,
-        phases_fwd,
-        graph.edge_src,
-        graph.edge_dst,
-        n_real_atoms,
-        n_nodes_pad,
-        edge_mask=graph.edge_mask,
-    )
+    need_hk = (variational_weight > 0.0) or (ortho_kspace_weight > 0.0) or (spectral_band_weight > 0.0)
+    if need_hk:
+        hk_pred = assemble_bloch_jax(
+            pred_on,
+            pred_off,
+            phases_fwd,
+            graph.edge_src,
+            graph.edge_dst,
+            n_real_atoms,
+            edge_mask=graph.edge_mask,
+        )
+    else:
+        hk_pred = None
 
-    mermin_surrogate_per_atom = (
-        jnp.sum(target_on_sg * rho_on) + jnp.sum(target_off_sg * rho_off) + minus_ts_ev
-    ) / float(n_real_atoms)
+    if variational_weight > 0.0:
+        assert hk_pred is not None
+        rho_k, minus_ts_ev, _ = solve_bloch_density_matrix_jax(
+            hk_pred,
+            chol_inv_sk,
+            k_weights,
+            n_electrons=n_electrons,
+            smearing_ev=smearing_ev,
+        )
+        rho_on, rho_off = bloch_to_real_space_density_jax(
+            rho_k,
+            k_weights,
+            phases_fwd,
+            graph.edge_src,
+            graph.edge_dst,
+            n_real_atoms,
+            n_nodes_pad,
+            edge_mask=graph.edge_mask,
+        )
+        mermin_surrogate_per_atom = (
+            jnp.sum(target_on_sg * rho_on) + jnp.sum(target_off_sg * rho_off) + minus_ts_ev
+        ) / float(n_real_atoms)
+    else:
+        mermin_surrogate_per_atom = jnp.zeros((), dtype=jnp.real(pred_on).dtype)
 
     if project_constant_shift:
         r_dt = jnp.real(pred_on).dtype
@@ -356,6 +424,7 @@ def _variational_inner_loss_against_target(
     )
 
     if ortho_kspace_weight > 0.0:
+        assert hk_pred is not None
         ortho_loss, ortho_rms = _lowdin_kspace_fock_residual(
             hk_pred,
             ht_reg_sg,
@@ -369,10 +438,27 @@ def _variational_inner_loss_against_target(
         ortho_loss = jnp.zeros_like(res_loss)
         ortho_rms = jnp.zeros_like(res_loss)
 
+    if spectral_band_weight > 0.0:
+        assert hk_pred is not None and eig_target_low_sg is not None
+        n_occ = int(round(n_electrons / 2.0))
+        spec_loss = _low_energy_spectral_loss(
+            hk_pred,
+            eig_target_low_sg,
+            chol_inv_sk,
+            k_weights,
+            n_occ=n_occ,
+            n_spec_bands=n_occ + max(4, int(spectral_extra_bands)),
+            huber_delta=huber_delta,
+            mae_weight=mae_loss_weight,
+        )
+    else:
+        spec_loss = jnp.zeros_like(res_loss)
+
     total_loss = (
         variational_weight * mermin_surrogate_per_atom
         + fock_weight * res_loss
         + ortho_kspace_weight * ortho_loss
+        + spectral_band_weight * spec_loss
     )
     return total_loss, (mae_on, mae_off, mae_all, ortho_rms)
 
