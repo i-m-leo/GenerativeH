@@ -244,10 +244,12 @@ def hash_basis_and_upf_maps(
         for sh in bas.shells:
             h.update(f"l={sh.l};zeta={sh.zeta};".encode())
             h.update(np.ascontiguousarray(sh.values, dtype=np.float64).tobytes())
-        h.update(f"zv={upf.z_valence:.12g};xc={upf.functional};".encode())
+        h.update(f"zv={upf.z_valence:.12g};xc={upf.functional};nlcc={int(upf.has_nlcc)};".encode())
         h.update(np.ascontiguousarray(upf.r_grid_bohr, dtype=np.float64).tobytes())
         h.update(np.ascontiguousarray(upf.rab_bohr, dtype=np.float64).tobytes())
         h.update(np.ascontiguousarray(upf.v_local_ha, dtype=np.float64).tobytes())
+        if upf.has_nlcc and upf.rho_core_bohr3 is not None:
+            h.update(np.ascontiguousarray(upf.rho_core_bohr3, dtype=np.float64).tobytes())
         h.update(np.ascontiguousarray(upf.dij_ha, dtype=np.float64).tobytes())
         for pr in upf.projectors:
             h.update(f"pl={pr.l};pc={pr.cutoff_index};".encode())

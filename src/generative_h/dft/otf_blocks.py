@@ -24,7 +24,10 @@ from scipy.interpolate import CubicSpline
 from scipy.linalg import solve_triangular
 from scipy.special import erf
 
-from generative_h.dft.density_matrix import make_monkhorst_pack_kmesh
+from generative_h.dft.density_matrix import (
+    build_valid_orbital_indices,
+    make_monkhorst_pack_kmesh,
+)
 from generative_h.dft.geometry_io import hash_basis_and_upf_maps, validate_dft_backend_options
 from generative_h.dft.integrals import (
     _YLM_ALPHA_CACHE,
@@ -162,6 +165,7 @@ class PeriodicOTFContext(eqx.Module):
     k_weights: Array
     phases_fwd: Array
     chol_inv_sk: Array
+    valid_orb_indices: Array  # (M_valid,) int32 physical orbital indices in [0, n_real_atoms * d_orb)
     basis_table: CompiledOrbitalBasisTable
     vloc_full_ha: Array  # (N1, N2, N3) float64 scalar potential
     g_cart_masked: Array  # (N1, N2, N3, 3) float64
@@ -174,6 +178,7 @@ class PeriodicOTFContext(eqx.Module):
     blk_pair_is_onsite: Array  # (B, M_pad, M_pad) bool
     blk_pair_is_offsite: Array  # (B, M_pad, M_pad) bool
     blk_pair_idx: Array  # (B, M_pad, M_pad) int32
+    rho_core_full_bohr3: Array | None = None  # optional (N1, N2, N3) NLCC core density in Bohr^{-3}
 
     @property
     def name(self) -> str:
@@ -207,7 +212,15 @@ class RunSharedCache:
     def __init__(self) -> None:
         self._basis_tables: dict[str, CompiledOrbitalBasisTable] = {}
         self._fft_constants: dict[
-            str, tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, dict[int, np.ndarray]]
+            str,
+            tuple[
+                np.ndarray,
+                np.ndarray,
+                np.ndarray,
+                np.ndarray,
+                dict[int, np.ndarray],
+                dict[int, np.ndarray],
+            ],
         ] = {}
         self.basis_hits: int = 0
         self.basis_misses: int = 0
@@ -231,23 +244,32 @@ class RunSharedCache:
         self._basis_tables[key] = tbl
         return tbl
 
-    def get_iso_lattice_fft_constants(
+    def _get_iso_lattice_fft_constants_with_nlcc(
         self,
         lat_bohr: np.ndarray,
         grid_shape: tuple[int, int, int],
         upf_map: Mapping[int, NormConservingUPF],
         uniq_z: Sequence[int],
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, dict[int, np.ndarray]]:
-        """Return content-verified `(g_cart, sph_mask, g_cart_masked, coulomb_kernel, form_3d_by_z)`."""
+    ) -> tuple[
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        dict[int, np.ndarray],
+        dict[int, np.ndarray],
+    ]:
+        """Return content-verified `(g_cart, sph_mask, g_cart_masked, coulomb_kernel, form_3d_by_z, form_core_3d_by_z)`."""
         h = hashlib.sha256()
         h.update(np.ascontiguousarray(np.round(lat_bohr, 13), dtype=np.float64).tobytes())
         h.update(f"grid={grid_shape};".encode())
         for z in sorted(int(x) for x in uniq_z):
             upf = upf_map[z]
-            h.update(f"Z={z};zv={upf.z_valence:.12g};".encode())
+            h.update(f"Z={z};zv={upf.z_valence:.12g};nlcc={int(upf.has_nlcc)};".encode())
             h.update(np.ascontiguousarray(upf.r_grid_bohr, dtype=np.float64).tobytes())
             h.update(np.ascontiguousarray(upf.rab_bohr, dtype=np.float64).tobytes())
             h.update(np.ascontiguousarray(upf.v_local_ha, dtype=np.float64).tobytes())
+            if upf.has_nlcc and upf.rho_core_bohr3 is not None:
+                h.update(np.ascontiguousarray(upf.rho_core_bohr3, dtype=np.float64).tobytes())
         digest = h.hexdigest()
 
         if digest in self._fft_constants:
@@ -276,6 +298,7 @@ class RunSharedCache:
 
         alpha_ew = 1.0
         form_3d_by_z: dict[int, np.ndarray] = {}
+        form_core_3d_by_z: dict[int, np.ndarray] = {}
         for z in sorted(int(x) for x in uniq_z):
             upf = upf_map[z]
             r_u = upf.r_grid_bohr
@@ -309,13 +332,43 @@ class RunSharedCache:
                 form_u[nz_idx] = sr_part + lr_part
             form_3d_by_z[z] = form_u[g_inv].reshape(n1, n2, n3)
 
+            if upf.has_nlcc and upf.rho_core_bohr3 is not None:
+                rc_vals = upf.rho_core_bohr3
+                nz_core = np.where(rc_vals > 1e-16)[0]
+                core_cut = int(nz_core[-1]) + 1 if len(nz_core) > 0 else 0
+                form_c = np.zeros_like(uniq_g)
+                if core_cut > 0:
+                    r_c = r_u[:core_cut]
+                    w_c = (r_c**2) * rc_vals[:core_cut] * rab_u[:core_cut]
+                    if np.any(zero_m):
+                        form_c[zero_m] = (4.0 * math.pi / omega) * float(np.sum(w_c))
+                    if len(nz_idx) > 0:
+                        gv_nz = uniq_g[nz_idx]
+                        gr_c = gv_nz[:, None] * r_c[None, :]
+                        sinc_c = np.where(gr_c > 1e-30, np.sin(gr_c) / np.maximum(gr_c, 1e-30), 1.0)
+                        form_c[nz_idx] = (4.0 * math.pi / omega) * (sinc_c @ w_c)
+                form_core_3d_by_z[z] = form_c[g_inv].reshape(n1, n2, n3)
+
         g_cart_masked = g_cart * sph_mask[..., None]
         coulomb_kernel = np.where(
             (g2_norm > 1e-12) & sph_mask, 4.0 * math.pi / np.maximum(g2_norm, 1e-30), 0.0
         )
-        entry = (g_cart, sph_mask, g_cart_masked, coulomb_kernel, form_3d_by_z)
+        entry = (g_cart, sph_mask, g_cart_masked, coulomb_kernel, form_3d_by_z, form_core_3d_by_z)
         self._fft_constants[digest] = entry
         return entry
+
+    def get_iso_lattice_fft_constants(
+        self,
+        lat_bohr: np.ndarray,
+        grid_shape: tuple[int, int, int],
+        upf_map: Mapping[int, NormConservingUPF],
+        uniq_z: Sequence[int],
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, dict[int, np.ndarray]]:
+        """Return content-verified `(g_cart, sph_mask, g_cart_masked, coulomb_kernel, form_3d_by_z)`."""
+        g_cart, sph_mask, g_cart_masked, coulomb_kernel, form_3d_by_z, _ = (
+            self._get_iso_lattice_fft_constants_with_nlcc(lat_bohr, grid_shape, upf_map, uniq_z)
+        )
+        return g_cart, sph_mask, g_cart_masked, coulomb_kernel, form_3d_by_z
 
 
 _DEFAULT_SHARED_CACHE = RunSharedCache()
@@ -801,13 +854,13 @@ def partition_active_grid_blocks(
     )
 
 
-def compute_vloc_full_from_shared_fft(
+def compute_vloc_and_nlcc_from_shared_fft(
     structure: CrystalStructure,
     upf_map: Mapping[int, NormConservingUPF],
     grid_shape: tuple[int, int, int],
     shared_cache: RunSharedCache | None = None,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Compute `(vloc_full_ha, g_cart_masked, coulomb_kernel)` reusing iso-lattice shared FFT constants."""
+) -> tuple[np.ndarray, np.ndarray | None, np.ndarray, np.ndarray]:
+    """Compute `(vloc_full_ha, rho_core_full_bohr3_or_None, g_cart_masked, coulomb_kernel)`."""
     cache = get_default_shared_cache() if shared_cache is None else shared_cache
     n1, n2, n3 = grid_shape
     lat_bohr = structure.lattice / BOHR_TO_ANGSTROM
@@ -815,18 +868,41 @@ def compute_vloc_full_from_shared_fft(
     species_z = [int(z) for z in structure.atomic_numbers]
     uniq_z = sorted(set(species_z))
 
-    g_cart, sph_mask, g_cart_masked, coulomb_kernel, form_3d_by_z = (
-        cache.get_iso_lattice_fft_constants(lat_bohr, grid_shape, upf_map, uniq_z)
+    g_cart, sph_mask, g_cart_masked, coulomb_kernel, form_3d_by_z, form_core_3d_by_z = (
+        cache._get_iso_lattice_fft_constants_with_nlcc(lat_bohr, grid_shape, upf_map, uniq_z)
     )
     vloc_g_tot = np.zeros((n1, n2, n3), dtype=np.complex128)
+    has_any_nlcc = len(form_core_3d_by_z) > 0
+    rho_core_g_tot = np.zeros((n1, n2, n3), dtype=np.complex128) if has_any_nlcc else None
     for z in uniq_z:
         sf_z = np.zeros((n1, n2, n3), dtype=np.complex128)
         for ia, za in enumerate(species_z):
             if za == z:
                 sf_z += np.exp(-1.0j * (g_cart @ coords_bohr[ia]))
         vloc_g_tot += form_3d_by_z[z] * sf_z
+        if rho_core_g_tot is not None and z in form_core_3d_by_z:
+            rho_core_g_tot += form_core_3d_by_z[z] * sf_z
 
     vloc_r = np.real(np.fft.ifftn(vloc_g_tot * sph_mask) * (n1 * n2 * n3))
+    if rho_core_g_tot is not None:
+        rho_core_r = np.maximum(
+            0.0, np.real(np.fft.ifftn(rho_core_g_tot * sph_mask) * (n1 * n2 * n3))
+        )
+    else:
+        rho_core_r = None
+    return vloc_r, rho_core_r, g_cart_masked, coulomb_kernel
+
+
+def compute_vloc_full_from_shared_fft(
+    structure: CrystalStructure,
+    upf_map: Mapping[int, NormConservingUPF],
+    grid_shape: tuple[int, int, int],
+    shared_cache: RunSharedCache | None = None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Compute `(vloc_full_ha, g_cart_masked, coulomb_kernel)` reusing iso-lattice shared FFT constants."""
+    vloc_r, _, g_cart_masked, coulomb_kernel = compute_vloc_and_nlcc_from_shared_fft(
+        structure, upf_map, grid_shape, shared_cache=shared_cache
+    )
     return vloc_r, g_cart_masked, coulomb_kernel
 
 
@@ -925,8 +1001,13 @@ def ks_hartree_and_xc_ev(
     omega_bohr3: Array,
     dv_bohr3: Array,
     xc_functional: XCFunctionalName = "PBE",
+    rho_core_full: Array | None = None,
 ) -> tuple[Array, Array]:
-    """Shared periodic 3D-FFT Hartree and exchange-correlation energies `(e_hartree_ev, e_xc_ev)`."""
+    """Shared periodic 3D-FFT Hartree and exchange-correlation energies `(e_hartree_ev, e_xc_ev)`.
+
+    When `rho_core_full` is provided (UPF NLCC), Hartree uses valence density `n_full` strictly
+    while exchange-correlation (and its gradient `sigma`) uses `n_xc = n_full + rho_core_full`.
+    """
     n1, n2, n3 = n_full.shape
     n_grid_tot = n1 * n2 * n3
 
@@ -934,14 +1015,21 @@ def ks_hartree_and_xc_ev(
     n_g = fft_n / float(n_grid_tot)
     e_hartree_ha = 0.5 * omega_bohr3 * jnp.sum(coulomb_kernel * (jnp.abs(n_g) ** 2))
 
-    if xc_functional == "PBE":
-        gnx = jnp.real(jnp.fft.ifftn(1.0j * g_cart_masked[..., 0] * fft_n))
-        gny = jnp.real(jnp.fft.ifftn(1.0j * g_cart_masked[..., 1] * fft_n))
-        gnz = jnp.real(jnp.fft.ifftn(1.0j * g_cart_masked[..., 2] * fft_n))
-        sigma = (gnx**2) + (gny**2) + (gnz**2)
-        e_xc_ha = dv_bohr3 * jnp.sum(pbe_exc_density(n_full, sigma))
+    if rho_core_full is None:
+        n_xc = n_full
+        fft_n_xc = fft_n
     else:
-        e_xc_ha = dv_bohr3 * jnp.sum(lda_pw92_exc_density(n_full))
+        n_xc = n_full + rho_core_full
+        fft_n_xc = jnp.fft.fftn(n_xc)
+
+    if xc_functional == "PBE":
+        gnx = jnp.real(jnp.fft.ifftn(1.0j * g_cart_masked[..., 0] * fft_n_xc))
+        gny = jnp.real(jnp.fft.ifftn(1.0j * g_cart_masked[..., 1] * fft_n_xc))
+        gnz = jnp.real(jnp.fft.ifftn(1.0j * g_cart_masked[..., 2] * fft_n_xc))
+        sigma = (gnx**2) + (gny**2) + (gnz**2)
+        e_xc_ha = dv_bohr3 * jnp.sum(pbe_exc_density(n_xc, sigma))
+    else:
+        e_xc_ha = dv_bohr3 * jnp.sum(lda_pw92_exc_density(n_xc))
 
     return e_hartree_ha * HARTREE_TO_EV, e_xc_ha * HARTREE_TO_EV
 
@@ -954,11 +1042,18 @@ def ks_grid_potential_terms_ev(
     omega_bohr3: Array,
     dv_bohr3: Array,
     xc_functional: XCFunctionalName = "PBE",
+    rho_core_full: Array | None = None,
 ) -> tuple[Array, Array, Array]:
     """Shared periodic 3D-FFT potential energies `(e_loc_ev, e_hartree_ev, e_xc_ev)` from `n_full(r)`."""
     e_loc_ev = dv_bohr3 * jnp.sum(n_full * vloc_full_ha) * HARTREE_TO_EV
     e_hartree_ev, e_xc_ev = ks_hartree_and_xc_ev(
-        n_full, g_cart_masked, coulomb_kernel, omega_bohr3, dv_bohr3, xc_functional
+        n_full,
+        g_cart_masked,
+        coulomb_kernel,
+        omega_bohr3,
+        dv_bohr3,
+        xc_functional,
+        rho_core_full=rho_core_full,
     )
     return e_loc_ev, e_hartree_ev, e_xc_ev
 
@@ -984,6 +1079,7 @@ def ks_electronic_energy_otf_core(
     dv_bohr3: Array,
     grid_shape: tuple[int, int, int],
     xc_functional: XCFunctionalName = "PBE",
+    rho_core_full: Array | None = None,
 ) -> Array:
     """Pure-JAX OTF electronic Kohn-Sham energy `E_elec[rho]` in eV (excluding ion-ion `E_II`)."""
     rho_on, rho_off = rho_pair
@@ -1011,6 +1107,7 @@ def ks_electronic_energy_otf_core(
         omega_bohr3,
         dv_bohr3,
         xc_functional,
+        rho_core_full=rho_core_full,
     )
     return e_1e_ev + e_loc_ev + e_h_ev + e_xc_ev
 
@@ -1044,6 +1141,7 @@ def evaluate_otf_energy_and_fock_tensors(
     e_ewald_ev: Array,
     grid_shape: tuple[int, int, int],
     xc_functional: XCFunctionalName = "PBE",
+    rho_core_full: Array | None = None,
 ) -> tuple[Array, Array, Array]:
     """Evaluate `(e_total_ev, h_ks_onsite_ev, h_ks_offsite_ev)` via block-wise OTF autodiff."""
     validate_dft_backend_options("otf", xc_functional=xc_functional, dtype=rho_onsite.dtype)
@@ -1068,6 +1166,7 @@ def evaluate_otf_energy_and_fock_tensors(
         dv_bohr3,
         grid_shape,
         xc_functional,
+        rho_core_full,
     )
     node_m = node_mask[:, None, None].astype(h_on_raw.dtype)
     edge_m = edge_mask[:, None, None].astype(h_off_raw.dtype)
@@ -1136,8 +1235,9 @@ def build_single_otf_ks_context(
     dv = omega / float(n1 * n2 * n3)
 
     cache = get_default_shared_cache() if shared_cache is None else shared_cache
-    basis_table = cache.get_compiled_basis_table(basis_map, upf_map, sp_tuple)
-    vloc_r, g_cart_m, coul_k = compute_vloc_full_from_shared_fft(
+    struct_species = tuple(sorted({int(z) for z in structure.atomic_numbers}))
+    basis_table = cache.get_compiled_basis_table(basis_map, upf_map, struct_species)
+    vloc_r, rho_core_r, g_cart_m, coul_k = compute_vloc_and_nlcc_from_shared_fft(
         structure, upf_map, grid_shape, shared_cache=cache
     )
 
@@ -1152,7 +1252,7 @@ def build_single_otf_ks_context(
         blk_pair_idx,
         bucket_stats,
     ) = partition_active_grid_blocks(
-        structure, p_graph, basis_map, sp_tuple, grid_shape, block_cfg=block_cfg
+        structure, p_graph, basis_map, struct_species, grid_shape, block_cfg=block_cfg
     )
 
     k_frac_np, k_weights_np = make_monkhorst_pack_kmesh(
@@ -1182,9 +1282,15 @@ def build_single_otf_ks_context(
             if np.any(sel):
                 sk_np[:, r0:r1, c0:c1] += np.einsum("ke,eab->kab", phases_fwd_np[:, sel], s_off[sel])
     sk_np = 0.5 * (sk_np + np.conj(np.swapaxes(sk_np, -1, -2)))
-    eye_1 = np.eye(m_tot, dtype=np.complex128)
+    valid_orb_idx_np = build_valid_orbital_indices(structure.atomic_numbers, basis_map, d_max)
+    if len(valid_orb_idx_np) != m_tot:
+        sk_packed = sk_np[:, valid_orb_idx_np, :][:, :, valid_orb_idx_np]
+    else:
+        sk_packed = sk_np
+    m_valid = int(sk_packed.shape[-1])
+    eye_1 = np.eye(m_valid, dtype=np.complex128)
     chol_inv_np = np.stack(
-        [solve_triangular(np.linalg.cholesky(sk_np[ik]), eye_1, lower=True) for ik in range(n_k)],
+        [solve_triangular(np.linalg.cholesky(sk_packed[ik]), eye_1, lower=True) for ik in range(n_k)],
         axis=0,
     )
     n_elec = sum(float(upf_map[int(z)].z_valence) for z in structure.atomic_numbers)
@@ -1216,6 +1322,7 @@ def build_single_otf_ks_context(
         k_weights=jnp.asarray(k_weights_np, dtype=jnp.float64),
         phases_fwd=jnp.asarray(phases_fwd_np, dtype=jnp.complex128),
         chol_inv_sk=jnp.asarray(chol_inv_np, dtype=jnp.complex128),
+        valid_orb_indices=jnp.asarray(valid_orb_idx_np, dtype=jnp.int32),
         basis_table=basis_table,
         vloc_full_ha=jnp.asarray(vloc_r, dtype=jnp.float64),
         g_cart_masked=jnp.asarray(g_cart_m, dtype=jnp.float64),
@@ -1228,4 +1335,7 @@ def build_single_otf_ks_context(
         blk_pair_is_onsite=jnp.asarray(blk_pair_on, dtype=bool),
         blk_pair_is_offsite=jnp.asarray(blk_pair_off, dtype=bool),
         blk_pair_idx=jnp.asarray(blk_pair_idx, dtype=np.int32),
+        rho_core_full_bohr3=(
+            None if rho_core_r is None else jnp.asarray(rho_core_r, dtype=jnp.float64)
+        ),
     )

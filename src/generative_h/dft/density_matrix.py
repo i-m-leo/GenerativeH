@@ -9,12 +9,35 @@ electron-conserving chemical potential `mu`.
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from functools import partial
+from typing import TYPE_CHECKING
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 from jax import Array
+
+if TYPE_CHECKING:
+    from generative_h.dft.orb_upf import NumericalOrbitalBasis
+
+
+def build_valid_orbital_indices(
+    atomic_numbers: Sequence[int],
+    basis_map: Mapping[int, NumericalOrbitalBasis],
+    d_orb: int,
+) -> np.ndarray:
+    """Return 1D `int32` flat indices of physical (unpadded) orbitals inside `(N_real * d_orb,)`."""
+    idx_list: list[int] = []
+    for ia, z in enumerate(atomic_numbers):
+        di = int(basis_map[int(z)].num_orbitals)
+        if di > d_orb:
+            raise ValueError(
+                f"Atom {ia} (Z={int(z)}) has {di} orbitals exceeding block width d_orb={d_orb}."
+            )
+        base = ia * d_orb
+        idx_list.extend(range(base, base + di))
+    return np.asarray(idx_list, dtype=np.int32)
 
 
 def make_monkhorst_pack_kmesh(
@@ -69,8 +92,13 @@ def assemble_bloch_jax(
     n_real_atoms: int,
     *,
     edge_mask: Array | None = None,
+    valid_orb_indices: Array | None = None,
 ) -> Array:
-    """Pure-JAX differentiable Bloch matrix assembly `H(k)` of shape `(N_k, N_atoms * D, N_atoms * D)`.
+    """Pure-JAX differentiable Bloch matrix assembly `H(k)` of shape `(N_k, M, M)`.
+
+    When `valid_orb_indices` is provided for heterogeneous multi-species bases (`d_i < d_orb`),
+    slices out zero-padded dummy orbital rows/columns so `M = M_valid = sum_i d_i` contains only
+    physical orbitals and `S(k)` remains strictly positive definite.
 
     Parameters
     ----------
@@ -86,6 +114,8 @@ def assemble_bloch_jax(
         Static count of real (unpadded) unit-cell atoms `N_real`.
     edge_mask:
         Optional `(N_edges_pad,)` boolean mask zeroing padded dummy edges.
+    valid_orb_indices:
+        Optional `(M_valid,)` int32 indices into `[0, N_real * D)` for heterogeneous bases.
     """
     n_k = phases_fwd.shape[0]
     d_orb = h_onsite.shape[-1]
@@ -119,6 +149,8 @@ def assemble_bloch_jax(
     hk = hk_blocks[:, :n_real_atoms, :n_real_atoms].transpose(0, 1, 3, 2, 4).reshape(
         n_k, n_real_atoms * d_orb, n_real_atoms * d_orb
     )
+    if valid_orb_indices is not None and valid_orb_indices.shape[0] != n_real_atoms * d_orb:
+        hk = hk[:, valid_orb_indices, :][:, :, valid_orb_indices]
     return 0.5 * (hk + jnp.conj(jnp.swapaxes(hk, -1, -2)))
 
 
@@ -305,17 +337,31 @@ def bloch_to_real_space_density_jax(
     n_nodes_pad: int,
     *,
     edge_mask: Array | None = None,
+    d_orb: int | None = None,
+    valid_orb_indices: Array | None = None,
 ) -> tuple[Array, Array]:
-    """Inverse Bloch transform `rho(k) -> (rho_onsite, rho_offsite)` aligned with `(h_onsite, h_offsite)`."""
+    """Inverse Bloch transform `rho(k) -> (rho_onsite, rho_offsite)` aligned with `(h_onsite, h_offsite)`.
+
+    Supports both homogeneous `(N_k, N_real * D, N_real * D)` and compact heterogeneous
+    `(N_k, M_valid, M_valid)` Bloch density matrices when `valid_orb_indices` and `d_orb` are supplied.
+    """
     n_k = rho_k.shape[0]
-    d_orb = rho_k.shape[-1] // n_real_atoms
-    rho_blk = rho_k.reshape(n_k, n_real_atoms, d_orb, n_real_atoms, d_orb)
+    m_in = int(rho_k.shape[-1])
+    if valid_orb_indices is not None and d_orb is not None and m_in != n_real_atoms * d_orb:
+        m_full = n_real_atoms * int(d_orb)
+        rho_full = jnp.zeros((n_k, m_full, m_full), dtype=rho_k.dtype)
+        rho_full = rho_full.at[:, valid_orb_indices[:, None], valid_orb_indices[None, :]].set(rho_k)
+        d_eff = int(d_orb)
+        rho_blk = rho_full.reshape(n_k, n_real_atoms, d_eff, n_real_atoms, d_eff)
+    else:
+        d_eff = m_in // n_real_atoms if d_orb is None else int(d_orb)
+        rho_blk = rho_k.reshape(n_k, n_real_atoms, d_eff, n_real_atoms, d_eff)
 
     at_idx = jnp.arange(n_real_atoms, dtype=jnp.int32)
     on_real = jax.vmap(
         lambda ia: jnp.sum(k_weights[:, None, None] * jnp.real(rho_blk[:, ia, :, ia, :]), axis=0)
     )(at_idx)
-    rho_on = jnp.zeros((n_nodes_pad, d_orb, d_orb), dtype=k_weights.dtype).at[:n_real_atoms].set(on_real)
+    rho_on = jnp.zeros((n_nodes_pad, d_eff, d_eff), dtype=k_weights.dtype).at[:n_real_atoms].set(on_real)
 
     safe_src = jnp.minimum(edge_src, n_real_atoms - 1)
     safe_dst = jnp.minimum(edge_dst, n_real_atoms - 1)

@@ -28,6 +28,7 @@ from scipy.special import erf
 from generative_h.dft.density_matrix import (
     assemble_bloch_jax,
     bloch_to_real_space_density_jax,
+    build_valid_orbital_indices,
     make_monkhorst_pack_kmesh,
     solve_bloch_density_matrix_jax,
 )
@@ -84,6 +85,7 @@ class PeriodicKSContext(eqx.Module):
     k_weights: Array
     phases_fwd: Array
     chol_inv_sk: Array
+    valid_orb_indices: Array
     psi_grid: Array
     vloc_active_ha: Array
     active_grid_idx: Array
@@ -95,6 +97,7 @@ class PeriodicKSContext(eqx.Module):
     off_pair_img1: Array
     off_pair_img2: Array
     off_pair_edge: Array
+    rho_core_full_bohr3: Array | None = None
 
     @property
     def structure(self) -> CrystalStructure:
@@ -184,12 +187,12 @@ def _choose_fft_grid_shape(
     return (dims[0], dims[1], dims[2])
 
 
-def _compute_local_pseudopotential_grid_ha(
+def _compute_local_pseudopotential_and_nlcc_grid_ha(
     structure: CrystalStructure,
     upf_map: Mapping[int, NormConservingUPF],
     grid_shape: tuple[int, int, int],
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Compute spherical-cutoff `V_loc(r)` (Ha), masked `G_cart`, and `4*pi / G^2` Coulomb kernel."""
+) -> tuple[np.ndarray, np.ndarray | None, np.ndarray, np.ndarray, np.ndarray]:
+    """Compute spherical-cutoff `V_loc(r)` (Ha), optional NLCC `rho_core(r)`, `G_cart`, and Coulomb kernel."""
     n1, n2, n3 = grid_shape
     lat_bohr = structure.lattice / BOHR_TO_ANGSTROM
     coords_bohr = structure.cart_coords / BOHR_TO_ANGSTROM
@@ -218,6 +221,8 @@ def _compute_local_pseudopotential_grid_ha(
 
     alpha_ew = 1.0
     vloc_g_tot = np.zeros((n1, n2, n3), dtype=np.complex128)
+    has_any_nlcc = any(upf_map[z].has_nlcc and upf_map[z].rho_core_bohr3 is not None for z in uniq_z)
+    rho_core_g_tot = np.zeros((n1, n2, n3), dtype=np.complex128) if has_any_nlcc else None
 
     for z in uniq_z:
         upf = upf_map[z]
@@ -258,10 +263,44 @@ def _compute_local_pseudopotential_grid_ha(
                 sf_z += np.exp(-1.0j * (g_cart @ coords_bohr[ia]))
         vloc_g_tot += form_3d * sf_z
 
+        if rho_core_g_tot is not None and upf.has_nlcc and upf.rho_core_bohr3 is not None:
+            rc_vals = upf.rho_core_bohr3
+            nz_core = np.where(rc_vals > 1e-16)[0]
+            core_cut = int(nz_core[-1]) + 1 if len(nz_core) > 0 else 0
+            form_c = np.zeros_like(uniq_g)
+            if core_cut > 0:
+                r_c = r_u[:core_cut]
+                w_c = (r_c**2) * rc_vals[:core_cut] * rab_u[:core_cut]
+                if np.any(zero_m):
+                    form_c[zero_m] = (4.0 * math.pi / omega) * float(np.sum(w_c))
+                if len(nz_idx) > 0:
+                    gv_nz = uniq_g[nz_idx]
+                    gr_c = gv_nz[:, None] * r_c[None, :]
+                    sinc_c = np.where(gr_c > 1e-30, np.sin(gr_c) / np.maximum(gr_c, 1e-30), 1.0)
+                    form_c[nz_idx] = (4.0 * math.pi / omega) * (sinc_c @ w_c)
+            rho_core_g_tot += form_c[g_inv].reshape(n1, n2, n3) * sf_z
+
     vloc_r = np.real(np.fft.ifftn(vloc_g_tot * sph_mask) * (n1 * n2 * n3))
+    rho_core_r = (
+        np.maximum(0.0, np.real(np.fft.ifftn(rho_core_g_tot * sph_mask) * (n1 * n2 * n3)))
+        if rho_core_g_tot is not None
+        else None
+    )
     g_cart_masked = g_cart * sph_mask[..., None]
     coulomb_kernel = np.where(
         (g2_norm > 1e-12) & sph_mask, 4.0 * math.pi / np.maximum(g2_norm, 1e-30), 0.0
+    )
+    return vloc_r, rho_core_r, g_cart_masked, coulomb_kernel, sph_mask
+
+
+def _compute_local_pseudopotential_grid_ha(
+    structure: CrystalStructure,
+    upf_map: Mapping[int, NormConservingUPF],
+    grid_shape: tuple[int, int, int],
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Compute spherical-cutoff `V_loc(r)` (Ha), masked `G_cart`, and `4*pi / G^2` Coulomb kernel."""
+    vloc_r, _, g_cart_masked, coulomb_kernel, sph_mask = (
+        _compute_local_pseudopotential_and_nlcc_grid_ha(structure, upf_map, grid_shape)
     )
     return vloc_r, g_cart_masked, coulomb_kernel, sph_mask
 
@@ -507,8 +546,8 @@ def build_periodic_ks_contexts(
                 st, basis_map, splines_by_z, frac_grid, d_max
             )
 
-            vloc_r, g_cart_m, coul_k, _ = _compute_local_pseudopotential_grid_ha(
-                st, upf_map, grid_shape
+            vloc_r, rho_core_r, g_cart_m, coul_k, _ = (
+                _compute_local_pseudopotential_and_nlcc_grid_ha(st, upf_map, grid_shape)
             )
 
             src_np = np.asarray(p_graph.edge_src)
@@ -556,6 +595,7 @@ def build_periodic_ks_contexts(
                     act_idx,
                     psi_blocks,
                     vloc_r,
+                    rho_core_r,
                     g_cart_m,
                     coul_k,
                     on_m,
@@ -568,8 +608,8 @@ def build_periodic_ks_contexts(
 
         max_img_pad = max(len(x[12]) for x in raw_entries) + 1
         max_act_pad = max(len(x[11]) for x in raw_entries)
-        max_on_pad = max(len(x[16]) for x in raw_entries)
-        max_off_pad = max(len(x[18]) for x in raw_entries)
+        max_on_pad = max(len(x[17]) for x in raw_entries)
+        max_off_pad = max(len(x[19]) for x in raw_entries)
         sentinel_img = max_img_pad - 1
 
         while raw_entries:
@@ -589,6 +629,7 @@ def build_periodic_ks_contexts(
                 act_idx,
                 psi_blocks,
                 vloc_r,
+                rho_core_r,
                 g_cart_m,
                 coul_k,
                 on_m,
@@ -652,9 +693,15 @@ def build_periodic_ks_contexts(
                             "ke,eab->kab", phases_fwd_np[:, sel], s_off[sel]
                         )
             sk_np = 0.5 * (sk_np + np.conj(np.swapaxes(sk_np, -1, -2)))
-            eye_1 = np.eye(m_tot, dtype=np.complex128)
+            valid_orb_idx_np = build_valid_orbital_indices(st.atomic_numbers, basis_map, d_max)
+            if len(valid_orb_idx_np) != m_tot:
+                sk_packed = sk_np[:, valid_orb_idx_np, :][:, :, valid_orb_idx_np]
+            else:
+                sk_packed = sk_np
+            m_valid = int(sk_packed.shape[-1])
+            eye_1 = np.eye(m_valid, dtype=np.complex128)
             chol_inv_np = np.stack(
-                [solve_triangular(np.linalg.cholesky(sk_np[ik]), eye_1, lower=True) for ik in range(n_k)],
+                [solve_triangular(np.linalg.cholesky(sk_packed[ik]), eye_1, lower=True) for ik in range(n_k)],
                 axis=0,
             )
             phases_fwd_j = jnp.asarray(phases_fwd_np, dtype=jnp.complex128)
@@ -685,6 +732,7 @@ def build_periodic_ks_contexts(
                 k_weights=jnp.asarray(k_weights_np, dtype=jnp.float64),
                 phases_fwd=phases_fwd_j,
                 chol_inv_sk=chol_inv_j,
+                valid_orb_indices=jnp.asarray(valid_orb_idx_np, dtype=jnp.int32),
                 psi_grid=jnp.asarray(psi_flat, dtype=jnp.float64),
                 vloc_active_ha=jnp.asarray(vloc_act_pad, dtype=jnp.float64),
                 active_grid_idx=jnp.asarray(act_idx_pad, dtype=jnp.int32),
@@ -696,6 +744,9 @@ def build_periodic_ks_contexts(
                 off_pair_img1=jnp.asarray(off_m1_pad, dtype=jnp.int32),
                 off_pair_img2=jnp.asarray(off_m2_pad, dtype=jnp.int32),
                 off_pair_edge=jnp.asarray(off_ee_pad, dtype=jnp.int32),
+                rho_core_full_bohr3=(
+                    None if rho_core_r is None else jnp.asarray(rho_core_r, dtype=jnp.float64)
+                ),
             )
 
     return [r for r in results if r is not None]
@@ -797,6 +848,7 @@ def evaluate_ks_energy_breakdown(
             jnp.asarray(ctx.omega_bohr3, dtype=jnp.float64),
             jnp.asarray(ctx.dv_bohr3, dtype=jnp.float64),
             xc_functional,
+            rho_core_full=ctx.rho_core_full_bohr3,
         )
         e_loc_f, e_h_f, e_xc_f = float(e_loc), float(e_h), float(e_xc)
     else:
@@ -825,6 +877,7 @@ def evaluate_ks_energy_breakdown(
             jnp.asarray(ctx.omega_bohr3, dtype=jnp.float64),
             jnp.asarray(ctx.dv_bohr3, dtype=jnp.float64),
             xc_functional,
+            rho_core_full=ctx.rho_core_full_bohr3,
         )
         e_h_f, e_xc_f = float(e_h), float(e_xc)
 
@@ -862,6 +915,7 @@ def ks_electronic_energy_ev_core(
     d_orb: int,
     grid_shape: tuple[int, int, int],
     xc_functional: XCFunctionalName = "PBE",
+    rho_core_full: Array | None = None,
 ) -> Array:
     """Pure-JAX electronic Kohn-Sham energy `E_elec[rho]` in eV (`backend='dense'`, excluding `E_II`)."""
     rho_on, rho_off = rho_pair
@@ -884,7 +938,13 @@ def ks_electronic_energy_ev_core(
     )
     e_loc_ev = dv_bohr3 * jnp.sum(n_act * vloc_active_ha) * HARTREE_TO_EV
     e_hartree_ev, e_xc_ev = ks_hartree_and_xc_ev(
-        n_full, g_cart_masked, coulomb_kernel, omega_bohr3, dv_bohr3, xc_functional
+        n_full,
+        g_cart_masked,
+        coulomb_kernel,
+        omega_bohr3,
+        dv_bohr3,
+        xc_functional,
+        rho_core_full=rho_core_full,
     )
     return e_1e_ev + e_loc_ev + e_hartree_ev + e_xc_ev
 
@@ -918,6 +978,7 @@ def evaluate_ks_energy_and_fock_tensors(
     d_orb: int,
     grid_shape: tuple[int, int, int],
     xc_functional: XCFunctionalName = "PBE",
+    rho_core_full: Array | None = None,
 ) -> tuple[Array, Array, Array]:
     """Tensor-argument Kohn-Sham evaluator avoiding large HLO closed-over constants under `jax.jit`."""
     e_elec_ev, (h_on_raw, h_off_raw) = _KS_VAL_AND_GRAD(
@@ -941,6 +1002,7 @@ def evaluate_ks_energy_and_fock_tensors(
         d_orb,
         grid_shape,
         xc_functional,
+        rho_core_full,
     )
     node_m = node_mask[:, None, None].astype(h_on_raw.dtype)
     edge_m = edge_mask[:, None, None].astype(h_off_raw.dtype)
@@ -993,6 +1055,7 @@ def evaluate_ks_energy_and_fock_jax(
             jnp.asarray(ctx.e_ewald_ev, dtype=jnp.float64),
             ctx.grid_shape,
             xc_functional,
+            ctx.rho_core_full_bohr3,
         )
 
     validate_dft_backend_options("dense", xc_functional=xc_functional, dtype=rho_onsite.dtype)
@@ -1022,6 +1085,7 @@ def evaluate_ks_energy_and_fock_jax(
         ctx.d_orb,
         ctx.grid_shape,
         xc_functional,
+        ctx.rho_core_full_bohr3,
     )
 
 
@@ -1061,6 +1125,7 @@ def evaluate_ks_energy_and_fock_jit(
             jnp.asarray(ctx.e_ewald_ev, dtype=jnp.float64),
             ctx.grid_shape,
             xc_functional,
+            ctx.rho_core_full_bohr3,
         )
 
     validate_dft_backend_options("dense", xc_functional=xc_functional, dtype=rho_onsite.dtype)
@@ -1090,10 +1155,11 @@ def evaluate_ks_energy_and_fock_jit(
         ctx.d_orb,
         ctx.grid_shape,
         xc_functional,
+        ctx.rho_core_full_bohr3,
     )
 
 
-@partial(jax.jit, static_argnames=("n_real_atoms", "n_nodes_pad", "n_electrons", "smearing_ev"))
+@partial(jax.jit, static_argnames=("n_real_atoms", "n_nodes_pad", "n_electrons", "smearing_ev", "d_orb"))
 def _jit_diag_density_step(
     h_on: Array,
     h_off: Array,
@@ -1107,9 +1173,18 @@ def _jit_diag_density_step(
     n_nodes_pad: int,
     n_electrons: float,
     smearing_ev: float,
+    valid_orb_indices: Array | None = None,
+    d_orb: int | None = None,
 ) -> tuple[Array, Array, Array, Array]:
     hk = assemble_bloch_jax(
-        h_on, h_off, phases_fwd, edge_src, edge_dst, n_real_atoms, edge_mask=edge_mask
+        h_on,
+        h_off,
+        phases_fwd,
+        edge_src,
+        edge_dst,
+        n_real_atoms,
+        edge_mask=edge_mask,
+        valid_orb_indices=valid_orb_indices,
     )
     rk, minus_ts, mu = solve_bloch_density_matrix_jax(
         hk, chol_inv_sk, k_weights, n_electrons=n_electrons, smearing_ev=smearing_ev
@@ -1123,8 +1198,94 @@ def _jit_diag_density_step(
         n_real_atoms,
         n_nodes_pad,
         edge_mask=edge_mask,
+        d_orb=d_orb,
+        valid_orb_indices=valid_orb_indices,
     )
     return r_on, r_off, minus_ts, mu
+
+
+_MADELUNG_SUBSHELLS: tuple[tuple[int, int], ...] = (
+    (1, 0),
+    (2, 0),
+    (2, 1),
+    (3, 0),
+    (3, 1),
+    (4, 0),
+    (3, 2),
+    (4, 1),
+    (5, 0),
+    (4, 2),
+    (5, 1),
+    (6, 0),
+    (4, 3),
+    (5, 2),
+    (6, 1),
+    (7, 0),
+    (5, 3),
+    (6, 2),
+    (7, 1),
+)
+
+# Ground-state s->d / f->d exceptions from pure Madelung filling: Z -> {subshell: delta_e}
+_AUFBAU_EXCEPTIONS: dict[int, dict[tuple[int, int], int]] = {
+    24: {(4, 0): -1, (3, 2): +1},  # Cr: 3d5 4s1
+    29: {(4, 0): -1, (3, 2): +1},  # Cu: 3d10 4s1
+    41: {(5, 0): -1, (4, 2): +1},  # Nb: 4d4 5s1
+    42: {(5, 0): -1, (4, 2): +1},  # Mo: 4d5 5s1
+    44: {(5, 0): -1, (4, 2): +1},  # Ru: 4d7 5s1
+    45: {(5, 0): -1, (4, 2): +1},  # Rh: 4d8 5s1
+    46: {(5, 0): -2, (4, 2): +2},  # Pd: 4d10 5s0
+    47: {(5, 0): -1, (4, 2): +1},  # Ag: 4d10 5s1
+    57: {(4, 3): -1, (5, 2): +1},  # La: 5d1 6s2
+    58: {(4, 3): -1, (5, 2): +1},  # Ce: 4f1 5d1 6s2
+    64: {(4, 3): -1, (5, 2): +1},  # Gd: 4f7 5d1 6s2
+    78: {(6, 0): -1, (5, 2): +1},  # Pt: 5d9 6s1
+    79: {(6, 0): -1, (5, 2): +1},  # Au: 5d10 6s1
+    89: {(5, 3): -1, (6, 2): +1},  # Ac: 6d1 7s2
+    90: {(5, 3): -2, (6, 2): +2},  # Th: 6d2 7s2
+    91: {(5, 3): -1, (6, 2): +1},  # Pa: 5f2 6d1 7s2
+    92: {(5, 3): -1, (6, 2): +1},  # U:  5f3 6d1 7s2
+    93: {(5, 3): -1, (6, 2): +1},  # Np: 5f4 6d1 7s2
+    96: {(5, 3): -1, (6, 2): +1},  # Cm: 5f7 6d1 7s2
+}
+
+
+def _neutral_valence_occupations_by_l(atomic_number: int, z_valence: float) -> dict[int, list[float]]:
+    """Return ordered per-`l` valence+semicore shell electron counts `[occ_zeta0, occ_zeta1, ...]`.
+
+    Constructs the neutral ground-state atomic configuration for `atomic_number`, strips the
+    `n_core = atomic_number - round(z_valence)` innermost core electrons in principal-shell
+    `(n, l)` order, and groups the remaining valence/semicore shells by angular momentum `l`.
+    """
+    occ: dict[tuple[int, int], float] = {}
+    rem_z = float(atomic_number)
+    for n, l in _MADELUNG_SUBSHELLS:
+        if rem_z <= 0.0:
+            break
+        cap = float(2 * (2 * l + 1))
+        take = min(rem_z, cap)
+        occ[(n, l)] = take
+        rem_z -= take
+    for sub, delta in _AUFBAU_EXCEPTIONS.get(int(atomic_number), {}).items():
+        occ[sub] = occ.get(sub, 0.0) + float(delta)
+
+    # Strip core shells in principal-shell order (1s, 2s, 2p, 3s, 3p, 3d, 4s, ...)
+    n_core = max(0.0, float(atomic_number) - float(z_valence))
+    for n, l in sorted(occ.keys()):
+        if n_core <= 1e-12:
+            break
+        val = occ[(n, l)]
+        if val <= 0.0:
+            continue
+        strip = min(val, n_core)
+        occ[(n, l)] = val - strip
+        n_core -= strip
+
+    by_l: dict[int, list[float]] = {}
+    for n, l in sorted(occ.keys()):
+        if occ[(n, l)] > 1e-12:
+            by_l.setdefault(l, []).append(float(occ[(n, l)]))
+    return by_l
 
 
 def build_label_free_atomic_density(
@@ -1132,7 +1293,12 @@ def build_label_free_atomic_density(
     basis_map: Mapping[int, NumericalOrbitalBasis],
     upf_map: Mapping[int, NormConservingUPF],
 ) -> tuple[Array, Array]:
-    """Construct a 100% label-free initial superposition-of-atomic-orbitals density matrix `rho^(0)`."""
+    """Construct a 100% label-free initial superposition-of-atomic-orbitals density matrix `rho^(0)`.
+
+    Uses Aufbau-aware periodic-table valence+semicore shell filling so light main-group atoms,
+    semicore alkali/alkaline-earth/transition metals (e.g. Li, Na, Mo, Zn), and heavy elements
+    populate physically appropriate `(l, zeta)` shells while strictly conserving `z_valence`.
+    """
     n_pad = int(ctx.s_onsite.shape[0])
     e_pad = int(ctx.s_offsite.shape[0])
     rho_on = np.zeros((n_pad, ctx.d_orb, ctx.d_orb), dtype=np.float64)
@@ -1143,18 +1309,45 @@ def build_label_free_atomic_density(
         z = int(z_tuple[ia])
         bas = basis_map[z]
         zv = float(upf_map[z].z_valence)
-        rem = zv
         offs = bas.shell_offsets
+        shell_occ = np.zeros((len(bas.shells),), dtype=np.float64)
+
+        by_l = _neutral_valence_occupations_by_l(z, zv)
+        shells_by_l: dict[int, list[int]] = {}
         for ish, sh in enumerate(bas.shells):
-            if sh.zeta != 0 or rem <= 0.0:
+            shells_by_l.setdefault(sh.l, []).append(ish)
+
+        assigned = 0.0
+        for l_val, occ_list in sorted(by_l.items()):
+            avail = shells_by_l.get(l_val, [])
+            cap_l = float(2 * (2 * l_val + 1))
+            for z_idx, e_val in enumerate(occ_list):
+                if z_idx < len(avail):
+                    ish = avail[z_idx]
+                    take = min(e_val, cap_l - shell_occ[ish])
+                    shell_occ[ish] += take
+                    assigned += take
+
+        # Conservation fallback: distribute any residual electrons across remaining basis capacity
+        rem = zv - assigned
+        if rem > 1e-12:
+            for ish, sh in enumerate(bas.shells):
+                if rem <= 1e-12:
+                    break
+                cap_sh = float(2 * (2 * sh.l + 1))
+                free_cap = cap_sh - shell_occ[ish]
+                if free_cap > 1e-12:
+                    take = min(rem, free_cap)
+                    shell_occ[ish] += take
+                    rem -= take
+
+        for ish, sh in enumerate(bas.shells):
+            if shell_occ[ish] <= 0.0:
                 continue
             deg = 2 * sh.l + 1
-            cap = 2.0 * deg
-            fill = min(rem, cap)
-            occ_per_orb = fill / deg
+            occ_per_orb = float(shell_occ[ish]) / float(deg)
             for m_idx in range(offs[ish], offs[ish + 1]):
                 rho_on[ia, m_idx, m_idx] = occ_per_orb
-            rem -= fill
 
     return jnp.asarray(rho_on), jnp.asarray(rho_off)
 
@@ -1213,6 +1406,8 @@ def run_nao_scf(
             n_nodes_pad,
             ctx.n_electrons,
             smearing_ev,
+            ctx.valid_orb_indices,
+            ctx.d_orb,
         )
         mu_val = float(mu_j)
         e_tot, h_on_new, h_off_new = evaluate_ks_energy_and_fock_jit(

@@ -141,6 +141,49 @@ def compute_label_free_species_onsite_init(
     return sums
 
 
+def _compute_valid_orbital_mae_mev_np(
+    pred_on_np: np.ndarray,
+    pred_off_np: np.ndarray,
+    ref_on_np: np.ndarray,
+    ref_off_np: np.ndarray,
+    graph: PeriodicCrystalGraph,
+    species_orbital_dims: Sequence[int],
+) -> tuple[float, float, float]:
+    """Compute exact valid-orbital `(onsite_mae_mev, offsite_mae_mev, overall_mae_mev)` excluding zero-padded entries."""
+    d_eff = int(ref_on_np.shape[-1])
+    p_on = pred_on_np[:, :d_eff, :d_eff]
+    p_off = pred_off_np[:, :d_eff, :d_eff]
+    nm = np.asarray(graph.node_mask, dtype=bool)
+    em = np.asarray(graph.edge_mask, dtype=bool)
+    sp_idx = np.asarray(graph.species_idx, dtype=np.int32)
+    src = np.asarray(graph.edge_src, dtype=np.int32)
+    dst = np.asarray(graph.edge_dst, dtype=np.int32)
+    sp_dims = np.asarray(species_orbital_dims, dtype=np.int32)
+
+    node_d = sp_dims[sp_idx]
+    idx = np.arange(d_eff, dtype=np.int32)
+    on_mask = nm[:, None, None] & (idx[None, :, None] < node_d[:, None, None]) & (
+        idx[None, None, :] < node_d[:, None, None]
+    )
+    src_d = node_d[src]
+    dst_d = node_d[dst]
+    off_mask = em[:, None, None] & (idx[None, :, None] < src_d[:, None, None]) & (
+        idx[None, None, :] < dst_d[:, None, None]
+    )
+
+    don = np.abs(p_on[on_mask] - ref_on_np[on_mask])
+    doff = np.abs(p_off[off_mask] - ref_off_np[off_mask])
+    m_on = float(np.mean(don)) * 1e3 if don.size > 0 else 0.0
+    m_off = float(np.mean(doff)) * 1e3 if doff.size > 0 else 0.0
+    tot = don.size + doff.size
+    m_all = (
+        float((np.sum(don) + np.sum(doff)) / float(tot)) * 1e3
+        if tot > 0
+        else 0.0
+    )
+    return m_on, m_off, m_all
+
+
 def _masked_huber_mae_residual(
     pred_on: Array,
     pred_off: Array,
@@ -153,15 +196,18 @@ def _masked_huber_mae_residual(
     onsite_loss_weight: float,
 ) -> tuple[Array, Array, Array, Array]:
     """Compute masked real-space Huber+MAE Fock discrepancy `(res_loss, mae_on, mae_off, mae_all)` in eV."""
+    d_t = int(target_on.shape[-1])
+    if int(pred_on.shape[-1]) > d_t:
+        pred_on = pred_on[:, :d_t, :d_t]
+        pred_off = pred_off[:, :d_t, :d_t]
     r_dt = jnp.real(pred_on).dtype
     n_mask = graph.node_mask[:, None, None].astype(r_dt)
     e_mask = graph.edge_mask[:, None, None].astype(r_dt)
 
-    if model.config.is_heterogeneous_basis:
-        d_max = model.config.max_orbital_dim
+    if model.config.is_heterogeneous_basis or d_t != model.config.max_orbital_dim:
         sp_dims = jnp.asarray(model.config.species_orbital_dims, dtype=jnp.int32)
         node_d = sp_dims[graph.species_idx]
-        idx_orb = jnp.arange(d_max, dtype=jnp.int32)
+        idx_orb = jnp.arange(d_t, dtype=jnp.int32)
         on_orb = (idx_orb[None, :, None] < node_d[:, None, None]) & (
             idx_orb[None, None, :] < node_d[:, None, None]
         )
@@ -350,9 +396,14 @@ def _variational_inner_loss_against_target(
     spectral_band_weight: float = 0.0,
     spectral_extra_bands: int = 8,
     eig_target_low_sg: Array | None = None,
+    valid_orb_indices: Array | None = None,
 ) -> tuple[Array, tuple[Array, Array, Array, Array]]:
     """Fast inner loss against a stabilized/damped Fock target `H_bar` (zero 3D-FFT grid ops)."""
     pred_on, pred_off = model(graph)
+    d_ctx = int(target_on_sg.shape[-1])
+    if int(pred_on.shape[-1]) > d_ctx:
+        pred_on = pred_on[:, :d_ctx, :d_ctx]
+        pred_off = pred_off[:, :d_ctx, :d_ctx]
 
     need_hk = (variational_weight > 0.0) or (ortho_kspace_weight > 0.0) or (spectral_band_weight > 0.0)
     if need_hk:
@@ -364,6 +415,7 @@ def _variational_inner_loss_against_target(
             graph.edge_dst,
             n_real_atoms,
             edge_mask=graph.edge_mask,
+            valid_orb_indices=valid_orb_indices,
         )
     else:
         hk_pred = None
@@ -386,6 +438,8 @@ def _variational_inner_loss_against_target(
             n_real_atoms,
             n_nodes_pad,
             edge_mask=graph.edge_mask,
+            d_orb=d_ctx,
+            valid_orb_indices=valid_orb_indices,
         )
         mermin_surrogate_per_atom = (
             jnp.sum(target_on_sg * rho_on) + jnp.sum(target_off_sg * rho_off) + minus_ts_ev
@@ -505,12 +559,17 @@ def unsupervised_dft_loss_tensors(
     huber_delta: float = 0.05,
     mae_loss_weight: float = 0.35,
     onsite_loss_weight: float = 0.5,
+    valid_orb_indices: Array | None = None,
+    rho_core_full: Array | None = None,
 ) -> tuple[Array, tuple[Array, Array, Array, Array]]:
     """Compute switchable single-step unsupervised Kohn-Sham DFT loss & physical diagnostics (`dense`)."""
     validate_dft_backend_options(
         "dense", xc_functional=xc_functional, loss_mode=loss_mode, dtype=s_onsite.dtype
     )
     pred_on, pred_off = model(graph)
+    if int(pred_on.shape[-1]) > d_orb:
+        pred_on = pred_on[:, :d_orb, :d_orb]
+        pred_off = pred_off[:, :d_orb, :d_orb]
 
     hk = assemble_bloch_jax(
         pred_on,
@@ -520,6 +579,7 @@ def unsupervised_dft_loss_tensors(
         graph.edge_dst,
         n_real_atoms,
         edge_mask=graph.edge_mask,
+        valid_orb_indices=valid_orb_indices,
     )
     rho_k, minus_ts_ev, _ = solve_bloch_density_matrix_jax(
         hk,
@@ -537,6 +597,8 @@ def unsupervised_dft_loss_tensors(
         n_real_atoms,
         n_nodes_pad,
         edge_mask=graph.edge_mask,
+        d_orb=d_orb,
+        valid_orb_indices=valid_orb_indices,
     )
 
     if loss_mode == "generalized_variational":
@@ -574,6 +636,7 @@ def unsupervised_dft_loss_tensors(
         d_orb,
         grid_shape,
         xc_functional,
+        rho_core_full,
     )
 
     if loss_mode == "generalized_variational":
@@ -609,6 +672,7 @@ def unsupervised_dft_loss_tensors(
             graph.edge_dst,
             n_real_atoms,
             edge_mask=graph.edge_mask,
+            valid_orb_indices=valid_orb_indices,
         )
         ht_reg = _transform_bloch_with_metric(hk_target, w_reg)
         ortho_loss, _ = _lowdin_kspace_fock_residual(
@@ -681,12 +745,18 @@ def unsupervised_dft_loss_otf_tensors(
     huber_delta: float = 0.05,
     mae_loss_weight: float = 0.35,
     onsite_loss_weight: float = 0.5,
+    valid_orb_indices: Array | None = None,
+    rho_core_full: Array | None = None,
 ) -> tuple[Array, tuple[Array, Array, Array, Array]]:
     """Compute single-step unsupervised Kohn-Sham DFT loss on `PeriodicOTFContext` (`otf` backend)."""
     validate_dft_backend_options(
         "otf", xc_functional=xc_functional, loss_mode=loss_mode, dtype=s_onsite.dtype
     )
     pred_on, pred_off = model(graph)
+    d_ctx = int(basis_table.d_orb)
+    if int(pred_on.shape[-1]) > d_ctx:
+        pred_on = pred_on[:, :d_ctx, :d_ctx]
+        pred_off = pred_off[:, :d_ctx, :d_ctx]
 
     hk = assemble_bloch_jax(
         pred_on,
@@ -696,6 +766,7 @@ def unsupervised_dft_loss_otf_tensors(
         graph.edge_dst,
         n_real_atoms,
         edge_mask=graph.edge_mask,
+        valid_orb_indices=valid_orb_indices,
     )
     rho_k, minus_ts_ev, _ = solve_bloch_density_matrix_jax(
         hk,
@@ -713,6 +784,8 @@ def unsupervised_dft_loss_otf_tensors(
         n_real_atoms,
         n_nodes_pad,
         edge_mask=graph.edge_mask,
+        d_orb=d_ctx,
+        valid_orb_indices=valid_orb_indices,
     )
 
     rho_on_ks = jax.lax.stop_gradient(rho_on)
@@ -744,6 +817,7 @@ def unsupervised_dft_loss_otf_tensors(
         e_ewald_ev,
         grid_shape,
         xc_functional,
+        rho_core_full,
     )
 
     target_on = jax.lax.stop_gradient(h_tilde_on)
@@ -762,6 +836,7 @@ def unsupervised_dft_loss_otf_tensors(
         graph.edge_dst,
         n_real_atoms,
         edge_mask=graph.edge_mask,
+        valid_orb_indices=valid_orb_indices,
     )
     ht_reg = _transform_bloch_with_metric(hk_target, w_reg)
 
@@ -788,6 +863,7 @@ def unsupervised_dft_loss_otf_tensors(
         huber_delta=huber_delta,
         mae_loss_weight=mae_loss_weight,
         onsite_loss_weight=onsite_loss_weight,
+        valid_orb_indices=valid_orb_indices,
     )
     e_per_atom = jax.lax.stop_gradient(e_tot_ev + minus_ts_ev) / float(n_real_atoms)
     return total_loss, (e_per_atom, mae_on, mae_off, mae_all)
@@ -847,6 +923,8 @@ def compute_unsupervised_dft_loss(
             huber_delta=config.huber_delta,
             mae_loss_weight=config.mae_loss_weight,
             onsite_loss_weight=config.onsite_loss_weight,
+            valid_orb_indices=ctx.valid_orb_indices,
+            rho_core_full=ctx.rho_core_full_bohr3,
         )
 
     validate_dft_backend_options(
@@ -896,6 +974,8 @@ def compute_unsupervised_dft_loss(
         huber_delta=config.huber_delta,
         mae_loss_weight=config.mae_loss_weight,
         onsite_loss_weight=config.onsite_loss_weight,
+        valid_orb_indices=ctx.valid_orb_indices,
+        rho_core_full=ctx.rho_core_full_bohr3,
     )
 
 
@@ -1052,6 +1132,7 @@ def train_unsupervised_dft(
         phases_fwd: Array,
         chol_inv_sk: Array,
         k_weights: Array,
+        valid_orb_indices: Array,
         n_real: int,
         n_pad: int,
         n_elec: float,
@@ -1064,6 +1145,7 @@ def train_unsupervised_dft(
             graph.edge_dst,
             n_real,
             edge_mask=graph.edge_mask,
+            valid_orb_indices=valid_orb_indices,
         )
         ht_reg = _transform_bloch_with_metric(hk_t, w_reg)
         (loss_val, aux), grads = eqx.filter_value_and_grad(
@@ -1091,6 +1173,7 @@ def train_unsupervised_dft(
             huber_delta=cfg.huber_delta,
             mae_loss_weight=cfg.mae_loss_weight,
             onsite_loss_weight=cfg.onsite_loss_weight,
+            valid_orb_indices=valid_orb_indices,
         )
         updates, new_o_state = optimizer.update(
             grads, o_state, eqx.filter(m, eqx.is_inexact_array)
@@ -1108,6 +1191,7 @@ def train_unsupervised_dft(
         phases_fwd: Array,
         chol_inv_sk: Array,
         k_weights: Array,
+        valid_orb_indices: Array,
         psi_grid: Array,
         h1e_on: Array,
         h1e_off: Array,
@@ -1124,6 +1208,7 @@ def train_unsupervised_dft(
         omega_b: Array,
         dv_b: Array,
         e_ewald: Array,
+        rho_core_full: Array | None,
         n_real: int,
         n_pad: int,
         n_elec: float,
@@ -1174,6 +1259,8 @@ def train_unsupervised_dft(
             huber_delta=cfg.huber_delta,
             mae_loss_weight=cfg.mae_loss_weight,
             onsite_loss_weight=cfg.onsite_loss_weight,
+            valid_orb_indices=valid_orb_indices,
+            rho_core_full=rho_core_full,
         )
         updates, new_o_state = optimizer.update(
             grads, o_state, eqx.filter(m, eqx.is_inexact_array)
@@ -1208,6 +1295,10 @@ def train_unsupervised_dft(
             for ci, ctx in enumerate(train_contexts):
                 sid = ctx.name if ctx.name else f"structure_{ci}"
                 p_on, p_off = _predict_forward(frozen_model, ctx.graph)
+                d_ctx = int(ctx.d_orb)
+                if int(p_on.shape[-1]) > d_ctx:
+                    p_on = p_on[:, :d_ctx, :d_ctx]
+                    p_off = p_off[:, :d_ctx, :d_ctx]
                 n_pad = int(ctx.s_onsite.shape[0])
                 r_on, r_off, minus_ts, _ = _jit_diag_density_step(
                     p_on,
@@ -1222,6 +1313,8 @@ def train_unsupervised_dft(
                     n_pad,
                     ctx.n_electrons,
                     cfg.smearing_ev,
+                    ctx.valid_orb_indices,
+                    ctx.d_orb,
                 )
                 e_tot, ht_on, ht_off = evaluate_ks_energy_and_fock_jit(
                     ctx, r_on, r_off, xc_functional=cfg.xc_functional
@@ -1230,13 +1323,17 @@ def train_unsupervised_dft(
 
                 ht_on_np = np.asarray(ht_on, dtype=np.float64)
                 ht_off_np = np.asarray(ht_off, dtype=np.float64)
-                nm_np = np.asarray(ctx.graph.node_mask, dtype=bool)
-                em_np = np.asarray(ctx.graph.edge_mask, dtype=bool)
-                don_np = np.abs(np.asarray(p_on)[nm_np] - ht_on_np[nm_np]).ravel()
-                doff_np = np.abs(np.asarray(p_off)[em_np] - ht_off_np[em_np]).ravel()
-                raw_scf_on.append(float(np.mean(don_np)) * 1e3)
-                raw_scf_off.append(float(np.mean(doff_np)) * 1e3)
-                raw_scf_all.append(float(np.mean(np.concatenate([don_np, doff_np]))) * 1e3)
+                m_on_mev, m_off_mev, m_all_mev = _compute_valid_orbital_mae_mev_np(
+                    np.asarray(p_on, dtype=np.float64),
+                    np.asarray(p_off, dtype=np.float64),
+                    ht_on_np,
+                    ht_off_np,
+                    ctx.graph,
+                    frozen_model.config.species_orbital_dims,
+                )
+                raw_scf_on.append(m_on_mev)
+                raw_scf_off.append(m_off_mev)
+                raw_scf_all.append(m_all_mev)
 
                 prev_t = damped_targets_host.get(sid)
                 if prev_t is None or mix_beta >= 0.999:
@@ -1266,6 +1363,7 @@ def train_unsupervised_dft(
                         ctx.phases_fwd,
                         ctx.chol_inv_sk,
                         ctx.k_weights,
+                        ctx.valid_orb_indices,
                         ctx.n_real_atoms,
                         int(ctx.s_onsite.shape[0]),
                         ctx.n_electrons,
@@ -1290,6 +1388,7 @@ def train_unsupervised_dft(
                     ctx.phases_fwd,
                     ctx.chol_inv_sk,
                     ctx.k_weights,
+                    ctx.valid_orb_indices,
                     ctx.psi_grid,
                     ctx.h1e_onsite_ev,
                     ctx.h1e_offsite_ev,
@@ -1306,6 +1405,7 @@ def train_unsupervised_dft(
                     jnp.asarray(ctx.omega_bohr3, dtype=jnp.float64),
                     jnp.asarray(ctx.dv_bohr3, dtype=jnp.float64),
                     jnp.asarray(ctx.e_ewald_ev, dtype=jnp.float64),
+                    ctx.rho_core_full_bohr3,
                     ctx.n_real_atoms,
                     int(ctx.s_onsite.shape[0]),
                     ctx.n_electrons,
@@ -1323,6 +1423,10 @@ def train_unsupervised_dft(
             post_on, post_off, post_all, post_e = [], [], [], []
             for ctx in train_contexts:
                 p_on, p_off = _predict_forward(model, ctx.graph)
+                d_ctx = int(ctx.d_orb)
+                if int(p_on.shape[-1]) > d_ctx:
+                    p_on = p_on[:, :d_ctx, :d_ctx]
+                    p_off = p_off[:, :d_ctx, :d_ctx]
                 r_on, r_off, minus_ts, _ = _jit_diag_density_step(
                     p_on,
                     p_off,
@@ -1336,18 +1440,24 @@ def train_unsupervised_dft(
                     int(ctx.s_onsite.shape[0]),
                     ctx.n_electrons,
                     cfg.smearing_ev,
+                    ctx.valid_orb_indices,
+                    ctx.d_orb,
                 )
                 e_tot, ht_on, ht_off = evaluate_ks_energy_and_fock_jit(
                     ctx, r_on, r_off, xc_functional=cfg.xc_functional
                 )
                 post_e.append(float(e_tot + minus_ts) / float(ctx.n_real_atoms))
-                nm_np = np.asarray(ctx.graph.node_mask, dtype=bool)
-                em_np = np.asarray(ctx.graph.edge_mask, dtype=bool)
-                don_np = np.abs(np.asarray(p_on)[nm_np] - np.asarray(ht_on)[nm_np]).ravel()
-                doff_np = np.abs(np.asarray(p_off)[em_np] - np.asarray(ht_off)[em_np]).ravel()
-                post_on.append(float(np.mean(don_np)) * 1e3)
-                post_off.append(float(np.mean(doff_np)) * 1e3)
-                post_all.append(float(np.mean(np.concatenate([don_np, doff_np]))) * 1e3)
+                m_on_mev, m_off_mev, m_all_mev = _compute_valid_orbital_mae_mev_np(
+                    np.asarray(p_on, dtype=np.float64),
+                    np.asarray(p_off, dtype=np.float64),
+                    np.asarray(ht_on, dtype=np.float64),
+                    np.asarray(ht_off, dtype=np.float64),
+                    ctx.graph,
+                    model.config.species_orbital_dims,
+                )
+                post_on.append(m_on_mev)
+                post_off.append(m_off_mev)
+                post_all.append(m_all_mev)
             ep_energies = post_e
             ep_on_maes = post_on
             ep_off_maes = post_off

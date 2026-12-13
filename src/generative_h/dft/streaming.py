@@ -43,6 +43,7 @@ from scipy.linalg import solve_triangular
 
 from generative_h.dft.density_matrix import (
     assemble_bloch_jax,
+    build_valid_orbital_indices,
     make_monkhorst_pack_kmesh,
 )
 from generative_h.dft.geometry_io import (
@@ -73,7 +74,7 @@ from generative_h.dft.otf_blocks import (
     PeriodicOTFContext,
     RunSharedCache,
     _NonTriggeringContextMeta,
-    compute_vloc_full_from_shared_fft,
+    compute_vloc_and_nlcc_from_shared_fft,
     get_default_shared_cache,
     partition_active_grid_blocks,
 )
@@ -81,6 +82,7 @@ from generative_h.dft.unsupervised import (
     UnsupervisedDFTConfig,
     UnsupervisedEpochMetrics,
     _compute_regularized_lowdin_metric,
+    _compute_valid_orbital_mae_mev_np,
     _transform_bloch_with_metric,
     _variational_inner_loss_against_target,
     evaluate_against_oracle_samples,
@@ -228,6 +230,7 @@ class InnerBlochBundle:
     chol_inv_sk_np: np.ndarray
     w_reg_np: np.ndarray
     k_weights_np: np.ndarray
+    valid_orb_indices_np: np.ndarray
 
     def graph_jax(self) -> PeriodicCrystalGraph:
         g = self.graph_np
@@ -269,6 +272,7 @@ class _CachedStaticEntry:
     phases_fwd: np.ndarray
     chol_inv_sk: np.ndarray
     w_reg: np.ndarray
+    valid_orb_indices: np.ndarray
     # Optional OTF block static arrays populated on first outer-loop checkout
     otf_arrays: dict[str, np.ndarray] | None = None
     otf_bucket_stats: OTFBucketStats | None = None
@@ -287,6 +291,7 @@ class _CachedStaticEntry:
             self.phases_fwd,
             self.chol_inv_sk,
             self.w_reg,
+            self.valid_orb_indices,
         ):
             total += int(arr.nbytes)
         if self.otf_arrays is not None:
@@ -308,6 +313,7 @@ class _CachedStaticEntry:
             chol_inv_sk_np=self.chol_inv_sk,
             w_reg_np=self.w_reg,
             k_weights_np=self.k_weights,
+            valid_orb_indices_np=self.valid_orb_indices,
         )
 
 
@@ -545,6 +551,7 @@ class BoundedStaticContextCache:
             "phases_fwd": entry.phases_fwd,
             "chol_inv_sk": entry.chol_inv_sk,
             "w_reg": entry.w_reg,
+            "valid_orb_indices": entry.valid_orb_indices,
         }
         for gk, gv in entry.graph_np.items():
             payload[f"g_{gk}"] = gv
@@ -617,17 +624,27 @@ class BoundedStaticContextCache:
                 # Older shards have the mapping only. Fill the potential lazily on checkout.
                 if "otf_vloc_full_ha" in data:
                     otf_arrays["vloc_full_ha"] = np.array(data["otf_vloc_full_ha"])
+                if "otf_rho_core_full_bohr3" in data:
+                    otf_arrays["rho_core_full_bohr3"] = np.array(data["otf_rho_core_full_bohr3"])
                 raw_st = meta["otf_bucket_stats"]
                 raw_st["selected_bucket"] = tuple(raw_st["selected_bucket"])
                 otf_stats = OTFBucketStats(**raw_st)
 
+            n_real_m = int(meta["n_real_atoms"])
+            d_orb_m = int(meta["d_orb"])
+            valid_orb_np = (
+                np.array(data["valid_orb_indices"], dtype=np.int32)
+                if "valid_orb_indices" in data
+                else np.arange(n_real_m * d_orb_m, dtype=np.int32)
+            )
+
             return _CachedStaticEntry(
                 cache_key=key,
                 structure_id=structure_id,
-                n_real_atoms=int(meta["n_real_atoms"]),
+                n_real_atoms=n_real_m,
                 n_nodes_pad=int(meta["n_nodes_pad"]),
                 n_edges_pad=int(meta["n_edges_pad"]),
-                d_orb=int(meta["d_orb"]),
+                d_orb=d_orb_m,
                 n_electrons=float(meta["n_electrons"]),
                 e_ewald_ev=float(meta["e_ewald_ev"]),
                 grid_shape=tuple(int(x) for x in meta["grid_shape"]),  # type: ignore[arg-type]
@@ -641,6 +658,7 @@ class BoundedStaticContextCache:
                 phases_fwd=np.array(data["phases_fwd"]),
                 chol_inv_sk=np.array(data["chol_inv_sk"]),
                 w_reg=np.array(data["w_reg"]),
+                valid_orb_indices=valid_orb_np,
                 otf_arrays=otf_arrays,
                 otf_bucket_stats=otf_stats,
             )
@@ -682,7 +700,8 @@ class BoundedStaticContextCache:
         shifts_np = graph_np["cell_shifts"].astype(np.float64)
         phases_fwd_np = np.exp(2.0j * np.pi * (k_frac_np @ shifts_np.T))
 
-        d_max = max(self.basis_map[z].num_orbitals for z in self.species_table)
+        struct_species = tuple(sorted({int(z) for z in st.atomic_numbers}))
+        d_max = max(self.basis_map[z].num_orbitals for z in struct_species)
         n_k = len(k_frac_np)
         m_tot = n_real * d_max
         sk_np = np.zeros((n_k, m_tot, m_tot), dtype=np.complex128)
@@ -697,9 +716,15 @@ class BoundedStaticContextCache:
                 if np.any(sel):
                     sk_np[:, r0:r1, c0:c1] += np.einsum("ke,eab->kab", phases_fwd_np[:, sel], s_off[sel])
         sk_np = 0.5 * (sk_np + np.conj(np.swapaxes(sk_np, -1, -2)))
-        eye_1 = np.eye(m_tot, dtype=np.complex128)
+        valid_orb_idx_np = build_valid_orbital_indices(st.atomic_numbers, self.basis_map, d_max)
+        if len(valid_orb_idx_np) != m_tot:
+            sk_packed = sk_np[:, valid_orb_idx_np, :][:, :, valid_orb_idx_np]
+        else:
+            sk_packed = sk_np
+        m_valid = int(sk_packed.shape[-1])
+        eye_1 = np.eye(m_valid, dtype=np.complex128)
         chol_inv_np = np.stack(
-            [solve_triangular(np.linalg.cholesky(sk_np[ik]), eye_1, lower=True) for ik in range(n_k)],
+            [solve_triangular(np.linalg.cholesky(sk_packed[ik]), eye_1, lower=True) for ik in range(n_k)],
             axis=0,
         )
         w_reg_np = np.asarray(
@@ -732,6 +757,7 @@ class BoundedStaticContextCache:
             phases_fwd=phases_fwd_np,
             chol_inv_sk=chol_inv_np,
             w_reg=w_reg_np,
+            valid_orb_indices=valid_orb_idx_np,
         )
 
     def _get_or_create_entry(self, record: GeometryRecord) -> _CachedStaticEntry:
@@ -769,6 +795,7 @@ class BoundedStaticContextCache:
             st = record.structure
 
             if self.backend == "otf":
+                struct_species = tuple(sorted({int(z) for z in st.atomic_numbers}))
                 if entry.otf_arrays is None or entry.otf_bucket_stats is None:
                     t0 = time.perf_counter()
                     p_graph = entry.to_inner_bundle().graph_jax()
@@ -786,7 +813,7 @@ class BoundedStaticContextCache:
                         st,
                         p_graph,
                         self.basis_map,
-                        self.species_table,
+                        struct_species,
                         entry.grid_shape,
                         block_cfg=self.otf_block_config,
                     )
@@ -809,26 +836,33 @@ class BoundedStaticContextCache:
                 omega = abs(float(np.linalg.det(lat_bohr)))
                 dv = omega / float(n1 * n2 * n3)
                 basis_table = self.shared_cache.get_compiled_basis_table(
-                    self.basis_map, self.upf_map, self.species_table
+                    self.basis_map, self.upf_map, struct_species
                 )
                 oa = entry.otf_arrays
                 assert oa is not None and entry.otf_bucket_stats is not None
-                # The local pseudopotential is geometry-only. Keep it in the same
+                needs_nlcc = any(
+                    self.upf_map[z].has_nlcc and self.upf_map[z].rho_core_bohr3 is not None
+                    for z in struct_species
+                )
+                # The local pseudopotential & NLCC density are geometry-only. Keep them in the same
                 # bounded host/disk entry as the block map, never in a device list.
-                if "vloc_full_ha" not in oa:
+                if "vloc_full_ha" not in oa or (needs_nlcc and "rho_core_full_bohr3" not in oa):
                     t0 = time.perf_counter()
-                    vloc_r, g_cart_m, coul_k = compute_vloc_full_from_shared_fft(
+                    vloc_r, rho_core_r, g_cart_m, coul_k = compute_vloc_and_nlcc_from_shared_fft(
                         st, self.upf_map, entry.grid_shape, shared_cache=self.shared_cache
                     )
                     oa["vloc_full_ha"] = np.ascontiguousarray(vloc_r)
+                    if rho_core_r is not None:
+                        oa["rho_core_full_bohr3"] = np.ascontiguousarray(rho_core_r)
                     self.stats.vloc_builds += 1
                     self.stats.total_build_time_sec += time.perf_counter() - t0
                     self._put_ram(entry.cache_key, entry)
                     self._write_disk_shard(entry.cache_key, entry)
                 else:
                     vloc_r = oa["vloc_full_ha"]
+                    rho_core_r = oa.get("rho_core_full_bohr3", None)
                     _, _, g_cart_m, coul_k, _ = self.shared_cache.get_iso_lattice_fft_constants(
-                        lat_bohr, entry.grid_shape, self.upf_map, sorted(set(map(int, st.atomic_numbers)))
+                        lat_bohr, entry.grid_shape, self.upf_map, struct_species
                     )
                 ctx: AnyKSContext = PeriodicOTFContext(
                     _meta=_NonTriggeringContextMeta(
@@ -859,6 +893,7 @@ class BoundedStaticContextCache:
                     k_weights=jnp.asarray(entry.k_weights, dtype=jnp.float64),
                     phases_fwd=jnp.asarray(entry.phases_fwd, dtype=jnp.complex128),
                     chol_inv_sk=jnp.asarray(entry.chol_inv_sk, dtype=jnp.complex128),
+                    valid_orb_indices=jnp.asarray(entry.valid_orb_indices, dtype=jnp.int32),
                     basis_table=basis_table,
                     vloc_full_ha=jnp.asarray(vloc_r, dtype=jnp.float64),
                     g_cart_masked=jnp.asarray(g_cart_m, dtype=jnp.float64),
@@ -871,6 +906,9 @@ class BoundedStaticContextCache:
                     blk_pair_is_onsite=jnp.asarray(oa["blk_pair_is_onsite"], dtype=bool),
                     blk_pair_is_offsite=jnp.asarray(oa["blk_pair_is_offsite"], dtype=bool),
                     blk_pair_idx=jnp.asarray(oa["blk_pair_idx"], dtype=jnp.int32),
+                    rho_core_full_bohr3=(
+                        None if rho_core_r is None else jnp.asarray(rho_core_r, dtype=jnp.float64)
+                    ),
                 )
             else:
                 eff_kmesh = resolve_supercell_kmesh(
@@ -886,6 +924,7 @@ class BoundedStaticContextCache:
                     cutoff_angstrom=self.cutoff_angstrom,
                     ecut_rho_ry=self.ecut_rho_ry,
                     base_kmesh=eff_kmesh,
+                    species_table=self.species_table,
                     backend="dense",
                 )
                 ctx = dense_list[0]
@@ -1861,6 +1900,7 @@ def train_unsupervised_dft_streaming(
         phases_fwd: Array,
         chol_inv_sk: Array,
         k_weights: Array,
+        valid_orb_indices: Array,
         n_real: int,
         n_pad: int,
         n_elec: float,
@@ -1874,6 +1914,7 @@ def train_unsupervised_dft_streaming(
             graph.edge_dst,
             n_real,
             edge_mask=graph.edge_mask,
+            valid_orb_indices=valid_orb_indices,
         )
         ht_reg = _transform_bloch_with_metric(hk_t, w_reg)
         if cfg.spectral_band_weight > 0.0:
@@ -1911,6 +1952,7 @@ def train_unsupervised_dft_streaming(
             spectral_band_weight=cfg.spectral_band_weight,
             spectral_extra_bands=cfg.spectral_extra_bands,
             eig_target_low_sg=eig_target_low_sg,
+            valid_orb_indices=valid_orb_indices,
         )
         updates, new_o_state = optimizer.update(
             grads, o_state, eqx.filter(m, eqx.is_inexact_array)
@@ -1938,6 +1980,10 @@ def train_unsupervised_dft_streaming(
     ) -> OuterEvalOutput:
         with cache.checkout_outer_context(rec) as ctx:
             p_on, p_off = _predict_forward(m_curr, ctx.graph)
+            d_ctx = int(ctx.d_orb)
+            if int(p_on.shape[-1]) > d_ctx:
+                p_on = p_on[:, :d_ctx, :d_ctx]
+                p_off = p_off[:, :d_ctx, :d_ctx]
             n_pad = int(ctx.s_onsite.shape[0])
             r_on, r_off, minus_ts, _ = _jit_diag_density_step(
                 p_on,
@@ -1952,6 +1998,8 @@ def train_unsupervised_dft_streaming(
                 n_pad,
                 ctx.n_electrons,
                 cfg.smearing_ev,
+                ctx.valid_orb_indices,
+                ctx.d_orb,
             )
             e_tot, ht_on, ht_off = evaluate_ks_energy_and_fock_jit(
                 ctx, r_on, r_off, xc_functional=cfg.xc_functional
@@ -1961,17 +2009,21 @@ def train_unsupervised_dft_streaming(
             p_off_np = np.asarray(p_off, dtype=np.float64)
             ht_on_np = np.asarray(ht_on, dtype=np.float64)
             ht_off_np = np.asarray(ht_off, dtype=np.float64)
-            nm_np = np.asarray(ctx.graph.node_mask, dtype=bool)
-            em_np = np.asarray(ctx.graph.edge_mask, dtype=bool)
-            don = np.abs(p_on_np[nm_np] - ht_on_np[nm_np]).ravel()
-            doff = np.abs(p_off_np[em_np] - ht_off_np[em_np]).ravel()
+            m_on_mev, m_off_mev, m_all_mev = _compute_valid_orbital_mae_mev_np(
+                p_on_np,
+                p_off_np,
+                ht_on_np,
+                ht_off_np,
+                ctx.graph,
+                m_curr.config.species_orbital_dims,
+            )
             return OuterEvalOutput(
                 e_free_per_atom_ev=e_free_atom,
                 h_ks_onsite_np=ht_on_np,
                 h_ks_offsite_np=ht_off_np,
-                scf_onsite_mae_mev=float(np.mean(don)) * 1e3,
-                scf_offsite_mae_mev=float(np.mean(doff)) * 1e3,
-                scf_overall_mae_mev=float(np.mean(np.concatenate([don, doff]))) * 1e3,
+                scf_onsite_mae_mev=m_on_mev,
+                scf_offsite_mae_mev=m_off_mev,
+                scf_overall_mae_mev=m_all_mev,
                 h_pred_onsite_np=p_on_np,
                 h_pred_offsite_np=p_off_np,
             )
@@ -1984,7 +2036,7 @@ def train_unsupervised_dft_streaming(
     w_reg_override_max = max(8, int(cache.cache_config.max_ram_entries))
     eps_override_arr = jnp.asarray(cfg.lowdin_reg_eps, dtype=jnp.float64)
 
-    def _get_inner_w_reg_np(sid: str, ib: _InnerStepBundle) -> np.ndarray:
+    def _get_inner_w_reg_np(sid: str, ib: InnerBlochBundle) -> np.ndarray:
         if not override_w_reg:
             return ib.w_reg_np
         if sid in w_reg_override_lru:
@@ -2022,6 +2074,7 @@ def train_unsupervised_dft_streaming(
             jnp.asarray(ib.phases_fwd_np, dtype=jnp.complex128),
             jnp.asarray(ib.chol_inv_sk_np, dtype=jnp.complex128),
             jnp.asarray(ib.k_weights_np, dtype=jnp.float64),
+            jnp.asarray(ib.valid_orb_indices_np, dtype=jnp.int32),
             ib.n_real_atoms,
             ib.n_nodes_pad,
             ib.n_electrons,
