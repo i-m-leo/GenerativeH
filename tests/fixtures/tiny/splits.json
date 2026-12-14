@@ -1,0 +1,13 @@
+{
+  "train": [
+    "train_00_deformed",
+    "train_01_deformed",
+    "train_08_deformed"
+  ],
+  "val": [
+    "test_01_strained_rotated3d"
+  ],
+  "test": [
+    "test_00_equilibrium"
+  ]
+}

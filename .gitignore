@@ -30,3 +30,8 @@ paper/
 .DS_Store
 .idea/
 .vscode/
+
+# Large / experiment-specific datasets (keep tracked baseline graphene & C pp_orb only)
+data/*
+!data/graphene_abacus_16/
+!data/pp_orb/

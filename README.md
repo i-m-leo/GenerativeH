@@ -43,7 +43,8 @@ GenerativeH/
 │   ├── generative_h_architecture.png      # GenerativeH 网络架构总览图
 │   ├── bg_flagship_10bands_summary.png    # 旗舰模型 10 结构哈密顿量 / 能带误差汇总
 │   ├── bg_flagship_10bands_grid.png       # 旗舰模型 10 结构 DFT vs. GenerativeH 能带对比拼图
-│   └── bg_baseline_vs_flagship.png        # 基线 vs. 旗舰零样本扭角外推对比
+│   ├── bg_baseline_vs_flagship.png        # 基线 vs. 旗舰零样本扭角外推对比
+│   └── bg_unsupervised_dft_showcase.png   # 无监督可微 DFT 自洽收敛与零样本扭角莫尔能带展示
 ├── data/graphene_abacus_16/               # 真实 ABACUS v3.10.1 周期性单层石墨烯 16 构型基准数据集 (2s2p1d)
 ├── docs/
 │   ├── architecture.md                    # 数学原理、局部坐标 O(2) 推导、SOC 接口与语言框架选型对比
@@ -157,3 +158,18 @@ generative-h-train \
 **零样本扭角外推：基线 vs. 旗舰（哈密顿量 MAE 随超胞原子数变化）：**
 
 ![Baseline vs. Flagship](fig/bg_baseline_vs_flagship.png)
+
+### 非监督学习案例：无标签可微 Kohn-Sham DFT 自洽训练（双层 / 扭转双层石墨烯）
+
+完全不依赖任何预计算 DFT 哈密顿量标签（`.h5`），仅输入 180 个 64 原子非扭角双层石墨烯 MD 几何构型，通过纯 JAX 块级实时（OTF）数值原子轨道可微 Kohn-Sham DFT 引擎（ABACUS `C 2s2p1d` + ONCV PBE，`140 Ry`，`3×3×1` k 网格，`float64 / complex128`）从零自洽训练 40 epoch（可变通道 `(64,32,16,8,4)`、4 层，单卡 NVIDIA H100 用时 **1h48m**、峰值显存 **10.1 GB**），并在同基组完全收敛 SCF 参考下评估 60 个独立测试构型与 6 个零样本扭角莫尔超胞（28–508 原子）：
+
+| 评估集 / 对比方法 | H MAE（meV） | 单步 SCF 残差（meV） | 前沿 8 能带 MAE（meV） | 总能误差 `\|ΔE\|`（meV/atom） | 电子密度相对 L2 | 零样本构型说明 |
+| --- | :---: | :---: | :---: | :---: | :---: | --- |
+| 测试集 (60) 原子叠加基线 $H_{\mathrm{KS}}[\rho^{(0)}]$ | 9.149 | 15.269 | 28.524 | 65.366 | 2.492% | 64 原子非扭角 MD |
+| **测试集 (60) 无监督模型 (`v6`, ep 40)** | **0.751** | **0.979** | **3.114** | **1.826** | **0.107%** | 64 原子非扭角 MD（0 鬼态） |
+| **零样本 `t-4-3`（148 原子，$\theta=9.43^\circ$）** | **0.439** | **0.512** | **1.140**（基线 10.74） | **0.766** | **0.042%** | 纯几何零样本外推（0 鬼态） |
+| **零样本 `t-7-6`（508 原子，$\theta=5.09^\circ$）** | **0.428** | **0.479** | **1.044**（基线 9.84） | **0.750** | **0.040%** | 纯几何零样本外推（0 鬼态） |
+
+**左：180 构型无监督 SCF 残差收敛曲线（ep 40 降至 `0.893 meV`）；中、右：零样本扭角双层石墨烯 `twisted_t-4-3`（148 原子）与 `twisted_t-7-6`（508 原子）莫尔能带对比：**
+
+![Unsupervised DFT SCF convergence and zero-shot twisted bilayer graphene bands](fig/bg_unsupervised_dft_showcase.png)
