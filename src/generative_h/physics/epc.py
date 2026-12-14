@@ -461,23 +461,33 @@ def _solve_electronic_states(
     k_arr = np.atleast_2d(np.asarray(k_frac, dtype=np.float64))
     n_k = k_arr.shape[0]
     m_tot = epc.n_orb_total
+    n_re = epc.re_shifts.shape[0]
 
     phases = np.exp(2.0j * np.pi * (k_arr @ epc.re_shifts.T))  # (N_k, N_re)
-    hk = np.einsum("kr,rab->kab", phases, epc.h_re_ev)
-    sk = np.einsum("kr,rab->kab", phases, epc.s_re)
+    hk = (phases @ epc.h_re_ev.reshape(n_re, -1)).reshape(n_k, m_tot, m_tot)
+    sk = (phases @ epc.s_re.reshape(n_re, -1)).reshape(n_k, m_tot, m_tot)
     hk = 0.5 * (hk + np.conj(np.swapaxes(hk, -1, -2)))
     sk = 0.5 * (sk + np.conj(np.swapaxes(sk, -1, -2)))
 
-    dsk = np.einsum("kr,rsab->ksab", phases, epc.ds_dd_re_ang_inv)
+    dsk = (phases @ epc.ds_dd_re_ang_inv.reshape(n_re, -1)).reshape(n_k, 3, m_tot, m_tot)
     # Enforce exact anti-Hermiticity of D^{(S)}_s(k)
     dsk = 0.5 * (dsk - np.conj(np.swapaxes(dsk, -1, -2)))
 
-    eigvals = np.zeros((n_k, m_tot), dtype=np.float64)
-    eigvecs = np.zeros((n_k, m_tot, m_tot), dtype=np.complex128)
-    for ik in range(n_k):
-        w, v = eigh(hk[ik], sk[ik])
-        eigvals[ik] = w
-        eigvecs[ik] = v
+    try:
+        chol_l = np.linalg.cholesky(sk)
+        l_inv = np.linalg.inv(chol_l)
+        l_inv_dag = np.conj(np.swapaxes(l_inv, -1, -2))
+        h_ortho = l_inv @ hk @ l_inv_dag
+        h_ortho = 0.5 * (h_ortho + np.conj(np.swapaxes(h_ortho, -1, -2)))
+        eigvals, u_ortho = np.linalg.eigh(h_ortho)
+        eigvecs = l_inv_dag @ u_ortho
+    except np.linalg.LinAlgError:
+        eigvals = np.zeros((n_k, m_tot), dtype=np.float64)
+        eigvecs = np.zeros((n_k, m_tot, m_tot), dtype=np.complex128)
+        for ik in range(n_k):
+            w, v = eigh(hk[ik], sk[ik])
+            eigvals[ik] = w
+            eigvecs[ik] = v
 
     if not compute_velocities:
         return eigvals, eigvecs, dsk, None
@@ -678,6 +688,7 @@ def compute_epc_matrix_elements(
     include_pulay_overlap: bool = True,
     include_polar_frohlich: bool = True,
     acoustic_cutoff_thz: float = 0.03,
+    compute_gauge_inv: bool = True,
 ) -> EPCMatrixResult:
     """Evaluate `g_{mn,nu}(k, q)` (in eV) for arbitrary `(k_frac, q_frac)` grids or paths.
 
@@ -701,14 +712,26 @@ def compute_epc_matrix_elements(
     )
     n_b = len(b_idx)
 
-    # 1. Solve initial electronic states at k and pre-transform 3-center dH over R_e -> k
+    # 1. Solve initial electronic states at k
     ek_all, ck_all, dsk_all, _ = _solve_electronic_states(epc, k_arr, compute_velocities=False)
     ek_sub = ek_all[:, b_idx]  # (N_k, N_b)
     ck_sub = ck_all[:, :, b_idx]  # (N_k, M_tot, N_b)
 
-    # Pre-sum R_e electronic phases for the 3-center tensor OR R_p phonon phases depending on N_k vs N_q!
-    # Phasing R_p first per q is O(N_3c * M^2) per q and avoids storing (N_k, N_3c, N_prim, 3, M, M)!
-    ph_re_3c = np.exp(2.0j * np.pi * (k_arr @ epc.epc_re_shifts.T))  # (N_k, N_3c)
+    # Group 3-center entries by unique electronic lattice shift R_e so the R_p Fourier sum is
+    # reduced per unique R_e BEFORE the (N_k, N_re_u) @ (N_re_u, ...) BLAS matrix multiplication.
+    if len(epc.epc_re_shifts) > 0:
+        uniq_re, re_inv = np.unique(epc.epc_re_shifts, axis=0, return_inverse=True)
+        n_re_u = uniq_re.shape[0]
+        ph_re_u = np.exp(2.0j * np.pi * (k_arr @ uniq_re.T))  # (N_k, N_re_u)
+        dh_3c_flat = np.ascontiguousarray(
+            epc.dh_3c_ev_ang.reshape(len(epc.epc_re_shifts), -1)
+        )  # (N_3c, N_modes * M^2)
+    else:
+        n_re_u = 0
+        re_inv = np.zeros((0,), dtype=np.int64)
+        ph_re_u = np.zeros((n_k, 0), dtype=np.complex128)
+        dh_3c_flat = np.zeros((0, n_modes * m_tot * m_tot), dtype=np.complex128)
+
     f_thz, e_modes, _ = solve_phonon_modes(
         epc.fc_model, q_arr, gauge="cell", compute_velocities=False
     )
@@ -717,17 +740,32 @@ def compute_epc_matrix_elements(
     ekq_sub_all = np.zeros((n_q, n_k, n_b), dtype=np.float64)
     g_all = np.zeros((n_q, n_k, n_b, n_b, n_modes), dtype=np.complex128)
 
-    # Precompute D^{(S)}_s(k) C_n(k) for the ket Pulay term: +E_{n,k} C_m^dag(k+q) P_kappa D^{(S)}_s(k) C_n(k)
+    # Precompute D^{(S)}_s(k) C_n(k) for the ket Pulay term via BLAS matmul
     dsk_ck = (
-        np.einsum("ksab,kbn->ksan", dsk_all, ck_sub) if include_pulay_overlap else None
+        np.matmul(dsk_all, ck_sub[:, None, :, :]) if include_pulay_overlap else None
     )  # (N_k, 3, M_tot, N_b)
+
+    # Commensurate k-grid lookup: when k + q (mod 1) lies on k_arr, reuse (ek, ck, dsk) in O(1)!
+    k_key_scale = 1_000_000_000
+    k_mod_int = np.round((k_arr % 1.0) * k_key_scale).astype(np.int64) % k_key_scale
+    k_lookup: dict[tuple[int, int, int], int] = {
+        (int(row[0]), int(row[1]), int(row[2])): idx for idx, row in enumerate(k_mod_int)
+    }
 
     for iq in range(n_q):
         q_vec = q_arr[iq]
         kq_arr = k_arr + q_vec[None, :]
-        ekq_full, ckq_full, dskq_full, _ = _solve_electronic_states(
-            epc, kq_arr, compute_velocities=False
-        )
+        kq_mod_int = np.round((kq_arr % 1.0) * k_key_scale).astype(np.int64) % k_key_scale
+        perm_list = [k_lookup.get((int(r[0]), int(r[1]), int(r[2])), -1) for r in kq_mod_int]
+        if all(p >= 0 for p in perm_list):
+            perm = np.asarray(perm_list, dtype=np.int64)
+            ekq_full = ek_all[perm]
+            ckq_full = ck_all[perm]
+            dskq_full = dsk_all[perm]
+        else:
+            ekq_full, ckq_full, dskq_full, _ = _solve_electronic_states(
+                epc, kq_arr, compute_velocities=False
+            )
         ekq_sub = ekq_full[:, b_idx]  # (N_k, N_b)
         ckq_sub = ckq_full[:, :, b_idx]  # (N_k, M_tot, N_b)
         ekq_sub_all[iq] = ekq_sub
@@ -742,37 +780,42 @@ def compute_epc_matrix_elements(
         )  # (N_prim, N_modes)
         u_ks_nu = e_modes[iq].reshape(n_prim, 3, n_modes) * zpd_kn[:, None, :]  # (N_prim, 3, N_modes)
 
-        # Term 1: Hamiltonian derivative dH(k, q) contracted directly with phonon displacement u_{k,s,nu}(q)!
-        # First contract (R_p phase * u_{k,s,nu}) over (N_3c, N_prim, 3) -> (N_3c, N_modes, M_tot, M_tot) or
-        # sum R_p phase -> dh_re_q (N_3c_unique? Even faster: contract R_p phase into dh_3c first!)
-        ph_rp = np.exp(2.0j * np.pi * (epc.epc_rp_shifts @ q_vec))  # (N_3c,)
-        # Contract (c, k, s) with ph_rp[c] * ph_re_3c[ik, c] or contract (k, s) -> (N_3c, N_modes, M, M):
-        # Even better: contract ph_rp[c] * u_ks_nu[k, s, nu] with dh_3c[c, k, s, a, b] ONLY if N_3c is small,
-        # OR sum ph_rp[c] * ph_re_3c[ik, c] -> W_kc (N_k, N_3c), then contract (k, s) with u_ks_nu FIRST!
-        # Look at FLOPs: dh_u[c, nu, a, b] = sum_{k,s} (ph_rp[c] * dh_3c[c, k, s, a, b]) * u_ks_nu[k, s, nu]
-        #Wait: u_ks_nu reduces (N_prim * 3) == N_modes to N_modes (same size!), and if we first form
-        # dh_ks_k[ik, kp, s, a, b] = sum_c ph_re_3c[ik, c] * ph_rp[c] * dh_3c[c, kp, s, a, b]:
-        w_kc = ph_re_3c * ph_rp[None, :]  # (N_k, N_3c)
-        dh_kq_ao = np.einsum("kc,cpsab->kpsab", w_kc, epc.dh_3c_ev_ang)  # (N_k, N_prim, 3, M, M)
-        g_h_ks = np.einsum("kam,kpsab,kbn->kpmns", np.conj(ckq_sub), dh_kq_ao, ck_sub)  # (N_k, N_prim, N_b, N_b, 3)
-        g_iq = np.einsum("kpmns,psv->kmnv", g_h_ks, u_ks_nu)
+        # Term 1: Hamiltonian derivative dH(k, q) contracted with phonon displacement u_{k,s,nu}(q)
+        if n_re_u > 0:
+            ph_rp = np.exp(2.0j * np.pi * (epc.epc_rp_shifts @ q_vec))  # (N_3c,)
+            # Reduce over R_p for each unique R_e -> (N_re_u, N_modes, M, M)
+            w_grp = np.zeros((n_re_u, len(ph_rp)), dtype=np.complex128)
+            w_grp[re_inv, np.arange(len(ph_rp))] = ph_rp
+            dh_re_ks = (w_grp @ dh_3c_flat).reshape(n_re_u, n_modes, m_tot * m_tot)
+            # Contract atomic displacements (kappa, s) -> phonon modes nu BEFORE k-transform!
+            u_flat = u_ks_nu.reshape(n_modes, n_modes)  # (ks, nu)
+            dh_re_nu = np.einsum("rqa,qv->rva", dh_re_ks, u_flat).reshape(n_re_u, -1)
+            # Single BLAS zgemm over k-points: (N_k, N_re_u) @ (N_re_u, N_modes * M * M)
+            dh_k_nu = (ph_re_u @ dh_re_nu).reshape(n_k, n_modes, m_tot, m_tot)
+            # Batched BLAS projection into active band subspace (N_b << M_tot)
+            tmp = np.matmul(dh_k_nu, ck_sub[:, None, :, :])  # (N_k, N_modes, M, N_b)
+            g_iq = np.matmul(
+                np.conj(ckq_sub).swapaxes(-1, -2)[:, None, :, :], tmp
+            ).transpose(0, 2, 3, 1)  # (N_k, N_b_m, N_b_n, N_modes)
+        else:
+            g_iq = np.zeros((n_k, n_b, n_b, n_modes), dtype=np.complex128)
 
         # Term 2: Exact asymmetric moving-NAO Pulay overlap derivative
         # +E_{n,k} C_m^dag(k+q) P_kappa D^{(S)}_s(k) C_n(k) - E_{m,k+q} C_m^dag(k+q) D^{(S)}_s(k+q) P_kappa C_n(k)
         if include_pulay_overlap and dsk_ck is not None:
-            # Bra side: C_m^dag(k+q) D^{(S)}_s(k+q) -> (N_k, 3, N_b, M_tot)
-            ckq_dskq = np.einsum("kam,ksab->ksmb", np.conj(ckq_sub), dskq_full)
+            ckq_dag = np.conj(ckq_sub).swapaxes(-1, -2)  # (N_k, N_b, M_tot)
+            ckq_dskq = np.matmul(ckq_dag[:, None, :, :], dskq_full)  # (N_k, 3, N_b, M_tot)
             g_pulay = np.zeros_like(g_iq)
             for kp in range(n_prim):
                 r0, r1 = int(epc.orb_offsets[kp]), int(epc.orb_offsets[kp + 1])
-                # Ket projection P_kappa: slice rows r0:r1
-                ket_term = np.einsum(
-                    "kam,ksan->ksmn", np.conj(ckq_sub[:, r0:r1, :]), dsk_ck[:, :, r0:r1, :]
-                ) * ek_sub[:, None, None, :]
-                # Bra projection P_kappa: slice cols r0:r1
-                bra_term = np.einsum(
-                    "ksmb,kbn->ksmn", ckq_dskq[:, :, :, r0:r1], ck_sub[:, r0:r1, :]
-                ) * ekq_sub[:, None, :, None]
+                ket_term = (
+                    np.matmul(ckq_dag[:, None, :, r0:r1], dsk_ck[:, :, r0:r1, :])
+                    * ek_sub[:, None, None, :]
+                )
+                bra_term = (
+                    np.matmul(ckq_dskq[:, :, :, r0:r1], ck_sub[:, None, r0:r1, :])
+                    * ekq_sub[:, None, :, None]
+                )
                 pulay_kp = ket_term - bra_term  # (N_k, 3, N_b, N_b)
                 g_pulay += np.einsum("ksmn,sv->kmnv", pulay_kp, u_ks_nu[kp])
             g_iq = g_iq + g_pulay
@@ -795,12 +838,15 @@ def compute_epc_matrix_elements(
         g_iq[:, :, :, ~valid_nu] = 0.0
         g_all[iq] = g_iq
 
-    g_avg_ev = gauge_invariant_epc_norm(
-        g_all,
-        np.broadcast_to(ek_sub[None, :, :], (n_q, n_k, n_b)),
-        ekq_sub_all,
-        f_thz,
-    )
+    if compute_gauge_inv:
+        g_avg_ev = gauge_invariant_epc_norm(
+            g_all,
+            np.broadcast_to(ek_sub[None, :, :], (n_q, n_k, n_b)),
+            ekq_sub_all,
+            f_thz,
+        )
+    else:
+        g_avg_ev = np.abs(g_all)
 
     return EPCMatrixResult(
         k_frac=k_arr,
@@ -856,53 +902,198 @@ def compute_eliashberg_and_superconductivity(
     num_freq_points: int = 300,
     acoustic_cutoff_thz: float = 0.05,
 ) -> SuperconductivityResult:
-    """Compute mode linewidths `Gamma_{q,nu}`, Eliashberg `alpha^2 F(omega)`, `lambda`, and Allen-Dynes `T_c`."""
+    """Compute mode linewidths `Gamma_{q,nu}`, Eliashberg `alpha^2 F(omega)`, `lambda`, and Allen-Dynes `T_c`.
+
+    Uses time-reversal reduction on `qmesh` and exact Fermi-surface `(k, k+q)` double-delta
+    window filtering + streaming accumulation, enabling dense EPW-grade 3D meshes (`24^3..48^3`)
+    with minimal memory and high throughput.
+    """
     e_f = epc.fermi_energy_ev if fermi_energy_ev is None else float(fermi_energy_ev)
     k_frac, k_weights = make_monkhorst_pack_kmesh(
         kmesh[0], kmesh[1], kmesh[2], time_reversal_reduce=False
     )
     q_frac, q_weights = make_monkhorst_pack_kmesh(
-        qmesh[0], qmesh[1], qmesh[2], time_reversal_reduce=False
+        qmesh[0], qmesh[1], qmesh[2], time_reversal_reduce=True
     )
 
-    ek_full, _, _, _ = _solve_electronic_states(epc, k_frac, compute_velocities=False)
+    ek_full, ck_full, dsk_full, _ = _solve_electronic_states(epc, k_frac, compute_velocities=False)
     sig_e = float(elec_smearing_ev)
-    delta_ek = np.exp(-0.5 * ((ek_full - e_f) / sig_e) ** 2) / (math.sqrt(2.0 * math.pi) * sig_e)
+    inv_sqrt2pi_sig = 1.0 / (math.sqrt(2.0 * math.pi) * sig_e)
+    delta_ek_all = np.exp(-0.5 * ((ek_full - e_f) / sig_e) ** 2) * inv_sqrt2pi_sig
 
     # Total spin-resolved DOS divided by 2 for is_spinful=True gives per-spin N_sigma(E_F)
     spin_div = 2.0 if epc.is_spinful else 1.0
-    dos_per_spin = float(np.sum(k_weights[:, None] * delta_ek)) / spin_div
+    dos_per_spin = float(np.sum(k_weights[:, None] * delta_ek_all)) / spin_div
 
-    # Select active bands within Fermi-surface window |E - E_F| <= fsthick_ev + 3 * sig_e
+    # Select active bands within Fermi-surface window |E - E_F| <= fsthick_ev + 3.5 * sig_e
     win = float(fsthick_ev) + 3.5 * sig_e
     active_bands = np.where(np.any(np.abs(ek_full - e_f) <= win, axis=0))[0]
     if len(active_bands) == 0:
         active_bands = np.arange(epc.n_orb_total, dtype=np.int32)
 
-    epc_res = compute_epc_matrix_elements(
-        epc,
-        k_frac,
-        q_frac,
-        band_indices=active_bands,
-        acoustic_cutoff_thz=acoustic_cutoff_thz,
+    ek_sub = ek_full[:, active_bands]  # (N_k, N_b)
+    ck_sub = ck_full[:, :, active_bands]  # (N_k, M_tot, N_b)
+    d_ek_sub = delta_ek_all[:, active_bands]  # (N_k, N_b)
+    # A k-point contributes to the double-delta integral only if |E_{nk} - E_F| <= 6.5 * sig_e
+    fs_k_mask = np.any(np.abs(ek_sub - e_f) <= 6.5 * sig_e, axis=1)
+
+    n_q = q_frac.shape[0]
+    m_tot = epc.n_orb_total
+    n_prim = epc.n_prim
+    n_modes = 3 * n_prim
+
+    f_thz, e_modes, _ = solve_phonon_modes(
+        epc.fc_model, q_frac, gauge="cell", compute_velocities=False
     )
-    g2_ev2 = np.abs(epc_res.g_matrix_ev) ** 2  # (N_q, N_k, N_b, N_b, N_modes)
-    d_ek = np.exp(-0.5 * ((epc_res.eigvals_k_ev - e_f) / sig_e) ** 2) / (
-        math.sqrt(2.0 * math.pi) * sig_e
-    )  # (N_k, N_b)
-    d_ekq = np.exp(-0.5 * ((epc_res.eigvals_kq_ev - e_f) / sig_e) ** 2) / (
-        math.sqrt(2.0 * math.pi) * sig_e
-    )  # (N_q, N_k, N_b)
+    masses = epc.fc_model.masses_amu
 
-    # Double-delta sum W_{q, nu} = (1 / spin_div) * sum_k w_k sum_{m,n} |g_{mn,nu}(k,q)|^2 delta(E_{nk}-E_F) delta(E_{mk+q}-E_F)
-    # Units of W_{q, nu}: eV^2 * eV^{-1} * eV^{-1} = dimensionless!
-    double_delta_qn = (
-        np.einsum("k,qkm,kn,qkmnv->qv", k_weights, d_ekq, d_ek, g2_ev2) / spin_div
-    )  # (N_q, N_modes)
+    if len(epc.epc_re_shifts) > 0:
+        uniq_re, re_inv = np.unique(epc.epc_re_shifts, axis=0, return_inverse=True)
+        n_re_u = uniq_re.shape[0]
+        dh_3c_flat = np.ascontiguousarray(
+            epc.dh_3c_ev_ang.reshape(len(epc.epc_re_shifts), -1)
+        )
+    else:
+        uniq_re = np.zeros((0, 3), dtype=np.int32)
+        re_inv = np.zeros((0,), dtype=np.int64)
+        n_re_u = 0
+        dh_3c_flat = np.zeros((0, n_modes * m_tot * m_tot), dtype=np.complex128)
 
-    hw_mev = epc_res.phonon_freqs_mev
+    # Precompute D^{(S)}_s(k) C_n(k) ONLY for Fermi-surface k-points!
+    fs_k_idx_all = np.where(fs_k_mask)[0]
+    dsk_ck_fs_map: dict[int, int] = {int(ki): pos for pos, ki in enumerate(fs_k_idx_all)}
+    if len(fs_k_idx_all) > 0:
+        dsk_ck_fs = np.matmul(dsk_full[fs_k_idx_all], ck_sub[fs_k_idx_all, None, :, :])
+        ph_re_fs = (
+            np.exp(2.0j * np.pi * (k_frac[fs_k_idx_all] @ uniq_re.T))
+            if n_re_u > 0
+            else np.zeros((len(fs_k_idx_all), 0), dtype=np.complex128)
+        )
+    else:
+        dsk_ck_fs = np.zeros((0, 3, m_tot, len(active_bands)), dtype=np.complex128)
+        ph_re_fs = np.zeros((0, n_re_u), dtype=np.complex128)
+
+    # Commensurate k-grid lookup for O(1) k + q resolution
+    k_key_scale = 1_000_000_000
+    k_mod_int = np.round((k_frac % 1.0) * k_key_scale).astype(np.int64) % k_key_scale
+    k_lookup: dict[tuple[int, int, int], int] = {
+        (int(row[0]), int(row[1]), int(row[2])): idx for idx, row in enumerate(k_mod_int)
+    }
+
+    double_delta_qn = np.zeros((n_q, n_modes), dtype=np.float64)
+    k_fs_arr = k_frac[fs_k_idx_all]
+
+    for iq in range(n_q):
+        if len(fs_k_idx_all) == 0:
+            continue
+        valid_nu = f_thz[iq] > float(acoustic_cutoff_thz)
+        if not np.any(valid_nu):
+            continue
+
+        q_vec = q_frac[iq]
+        kq_fs = k_fs_arr + q_vec[None, :]
+        kq_mod_int = np.round((kq_fs % 1.0) * k_key_scale).astype(np.int64) % k_key_scale
+        perm_list = [k_lookup.get((int(r[0]), int(r[1]), int(r[2])), -1) for r in kq_mod_int]
+        if all(p >= 0 for p in perm_list):
+            perm_arr = np.asarray(perm_list, dtype=np.int64)
+            pair_active = fs_k_mask[perm_arr]
+            if not np.any(pair_active):
+                continue
+            loc_pos = np.where(pair_active)[0]
+            k_act = fs_k_idx_all[loc_pos]
+            kq_act = perm_arr[loc_pos]
+            ekq_sub_a = ek_sub[kq_act]
+            ckq_sub_a = ck_sub[kq_act]
+            dskq_full_a = dsk_full[kq_act]
+            ckq_full_a = ck_full[kq_act]
+            d_ekq_a = d_ek_sub[kq_act]
+        else:
+            ekq_f, ckq_f, dskq_f, _ = _solve_electronic_states(epc, kq_fs, compute_velocities=False)
+            ekq_s = ekq_f[:, active_bands]
+            pair_active = np.any(np.abs(ekq_s - e_f) <= 6.5 * sig_e, axis=1)
+            if not np.any(pair_active):
+                continue
+            loc_pos = np.where(pair_active)[0]
+            k_act = fs_k_idx_all[loc_pos]
+            ekq_sub_a = ekq_s[loc_pos]
+            ckq_sub_a = ckq_f[loc_pos][:, :, active_bands]
+            dskq_full_a = dskq_f[loc_pos]
+            ckq_full_a = ckq_f[loc_pos]
+            d_ekq_a = np.exp(-0.5 * ((ekq_sub_a - e_f) / sig_e) ** 2) * inv_sqrt2pi_sig
+
+        n_act = len(k_act)
+        ek_sub_a = ek_sub[k_act]
+        ck_sub_a = ck_sub[k_act]
+        d_ek_a = d_ek_sub[k_act]
+        kw_a = k_weights[k_act]
+
+        hw_ev_q = np.where(valid_nu, f_thz[iq] * THZ_TO_EV, 1.0)
+        zpd_kn = np.where(
+            valid_nu[None, :],
+            np.sqrt(ZPD_PREFACTOR_EV_ANG2_AMU / (masses[:, None] * hw_ev_q[None, :])),
+            0.0,
+        )
+        u_ks_nu = e_modes[iq].reshape(n_prim, 3, n_modes) * zpd_kn[:, None, :]
+
+        # Term 1: Hamiltonian derivative dH(k, q) contracted on active Fermi-surface pairs only
+        if n_re_u > 0:
+            ph_rp = np.exp(2.0j * np.pi * (epc.epc_rp_shifts @ q_vec))
+            w_grp = np.zeros((n_re_u, len(ph_rp)), dtype=np.complex128)
+            w_grp[re_inv, np.arange(len(ph_rp))] = ph_rp
+            dh_re_ks = (w_grp @ dh_3c_flat).reshape(n_re_u, n_modes, m_tot * m_tot)
+            dh_re_nu = np.einsum("rqa,qv->rva", dh_re_ks, u_ks_nu.reshape(n_modes, n_modes)).reshape(
+                n_re_u, -1
+            )
+            dh_k_nu = (ph_re_fs[loc_pos] @ dh_re_nu).reshape(n_act, n_modes, m_tot, m_tot)
+            tmp = np.matmul(dh_k_nu, ck_sub_a[:, None, :, :])
+            g_iq = np.matmul(
+                np.conj(ckq_sub_a).swapaxes(-1, -2)[:, None, :, :], tmp
+            ).transpose(0, 2, 3, 1)
+        else:
+            g_iq = np.zeros((n_act, len(active_bands), len(active_bands), n_modes), dtype=np.complex128)
+
+        # Term 2: Moving-NAO Pulay overlap derivative
+        ckq_dag_a = np.conj(ckq_sub_a).swapaxes(-1, -2)
+        ckq_dskq_a = np.matmul(ckq_dag_a[:, None, :, :], dskq_full_a)
+        dsk_ck_a = dsk_ck_fs[loc_pos]
+        g_pulay = np.zeros_like(g_iq)
+        for kp in range(n_prim):
+            r0, r1 = int(epc.orb_offsets[kp]), int(epc.orb_offsets[kp + 1])
+            ket_term = (
+                np.matmul(ckq_dag_a[:, None, :, r0:r1], dsk_ck_a[:, :, r0:r1, :])
+                * ek_sub_a[:, None, None, :]
+            )
+            bra_term = (
+                np.matmul(ckq_dskq_a[:, :, :, r0:r1], ck_sub_a[:, None, r0:r1, :])
+                * ekq_sub_a[:, None, :, None]
+            )
+            g_pulay += np.einsum("ksmn,sv->kmnv", ket_term - bra_term, u_ks_nu[kp])
+        g_iq = g_iq + g_pulay
+
+        # Term 3: Optional polar Fröhlich dipole EPC
+        if epc.fc_model.polar_nac is not None:
+            g_iq = g_iq + _compute_frohlich_long_range_g(
+                epc,
+                k_frac[k_act],
+                q_vec,
+                ck_full[k_act],
+                ckq_full_a,
+                f_thz[iq],
+                e_modes[iq],
+                active_bands,
+                float(acoustic_cutoff_thz),
+            )
+
+        g_iq[:, :, :, ~valid_nu] = 0.0
+        g2_iq = np.abs(g_iq) ** 2
+        double_delta_qn[iq] = (
+            np.einsum("k,km,kn,kmnv->v", kw_a, d_ekq_a, d_ek_a, g2_iq) / spin_div
+        )
+
+    del dsk_ck_fs_map
+    hw_mev = f_thz * THZ_TO_MEV
     hw_ev = hw_mev * 1.0e-3
-    valid_qnu = epc_res.phonon_freqs_thz > float(acoustic_cutoff_thz)
+    valid_qnu = f_thz > float(acoustic_cutoff_thz)
 
     # Allen FWHM Gamma_{q,nu} = 2 * pi * hw_{q,nu} * W_{q,nu} (in meV)
     gamma_fwhm_mev = np.where(valid_qnu, 2.0 * math.pi * hw_mev * double_delta_qn, 0.0)
@@ -1018,7 +1209,12 @@ def compute_electron_self_energy(
         qmesh[0], qmesh[1], qmesh[2], time_reversal_reduce=False
     )
     epc_res = compute_epc_matrix_elements(
-        epc, k_frac, q_frac, band_indices=band_indices, acoustic_cutoff_thz=acoustic_cutoff_thz
+        epc,
+        k_frac,
+        q_frac,
+        band_indices=band_indices,
+        acoustic_cutoff_thz=acoustic_cutoff_thz,
+        compute_gauge_inv=False,
     )
 
     ek = epc_res.eigvals_k_ev  # (N_k, N_b)
@@ -1145,7 +1341,12 @@ def compute_carrier_mobility_serta(
     vk_norm2 = np.sum(vk_ev_ang * vk_ev_ang, axis=-1)  # (N_k, N_b)
 
     epc_res = compute_epc_matrix_elements(
-        epc, k_frac, q_frac, band_indices=b_idx, acoustic_cutoff_thz=acoustic_cutoff_thz
+        epc,
+        k_frac,
+        q_frac,
+        band_indices=b_idx,
+        acoustic_cutoff_thz=acoustic_cutoff_thz,
+        compute_gauge_inv=False,
     )
     g2 = np.abs(epc_res.g_matrix_ev) ** 2  # (N_q, N_k, N_b_m, N_b_n, N_modes)
     ekq = epc_res.eigvals_kq_ev

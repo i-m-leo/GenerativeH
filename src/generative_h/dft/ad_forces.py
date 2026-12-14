@@ -2021,7 +2021,22 @@ def run_differentiable_scf(
         upf_map,
     )
 
-    e_tot, h_on, h_off = _jit_fock_from_rho(dctx, rho_on, rho_off, coords, h1_on, h1_off, xc_functional)
+    use_cached_phi = _can_cache_phi_blocks(dctx)
+    if use_cached_phi:
+        phi_blocks = _precompute_block_phi_jax(dctx, coords, dctx.lattice_angstrom)
+        vloc_r, rho_core_r = _eval_vloc_and_nlcc_jax(dctx, coords, dctx.lattice_angstrom)
+        e_ii_j = compute_ewald_ion_energy_jax(dctx.ewald_ctx, coords, dctx.lattice_angstrom)
+
+        def _eval_fock(rn: Array, rf: Array) -> tuple[Array, Array, Array]:
+            return _jit_fock_from_rho_cached_phi(
+                dctx, phi_blocks, vloc_r, rho_core_r, rn, rf, h1_on, h1_off, e_ii_j, xc_functional
+            )
+    else:
+
+        def _eval_fock(rn: Array, rf: Array) -> tuple[Array, Array, Array]:
+            return _jit_fock_from_rho(dctx, rn, rf, coords, h1_on, h1_off, xc_functional)
+
+    e_tot, h_on, h_off = _eval_fock(rho_on, rho_off)
     h_hist: list[np.ndarray] = []
     res_hist: list[np.ndarray] = []
     converged = False
@@ -2043,9 +2058,7 @@ def run_differentiable_scf(
         it_done = it
         rho_on_out, rho_off_out, mu_j = _jit_rho_from_h(dctx, h_on, h_off, s_on, s_off, smearing_ev)
         mu_val = float(mu_j)
-        e_tot, h_on_new, h_off_new = _jit_fock_from_rho(
-            dctx, rho_on_out, rho_off_out, coords, h1_on, h1_off, xc_functional
-        )
+        e_tot, h_on_new, h_off_new = _eval_fock(rho_on_out, rho_off_out)
 
         v_in = _pack(h_on, h_off)
         v_out = _pack(h_on_new, h_off_new)
@@ -2105,6 +2118,374 @@ def run_differentiable_scf(
 # ---------------------------------------------------------------------------
 # 6. Top-Level Compiled JVP Kernels for Matrix-Free JAX-DFPT & ML-AD
 # ---------------------------------------------------------------------------
+
+
+@eqx.filter_jit
+def _precompute_block_phi_jax(
+    dctx: DifferentiableKSContext,
+    coords_angstrom: Array,
+    lattice_angstrom: Array,
+) -> Array:
+    """Precompute smooth NAO grid values `(N_blocks, M_pad * D_orb, N_pts)` at fixed geometry."""
+    n1, n2, n3 = dctx.grid_shape
+    lat_bohr = lattice_angstrom / BOHR_TO_ANGSTROM
+    coords_bohr = coords_angstrom[: dctx.n_real_atoms] / BOHR_TO_ANGSTROM
+    n2_i, n3_i = int(n2), int(n3)
+    n23_i = n2_i * n3_i
+
+    def _scan_phi(_carry: None, xs: tuple[Array, Array, Array, Array, Array, Array]) -> tuple[None, Array]:
+        g_idx, pt_mask, im_atom, im_sh, im_sp, im_valid = xs
+        i1 = g_idx // n23_i
+        rem = g_idx - i1 * n23_i
+        i2 = rem // n3_i
+        i3 = rem - i2 * n3_i
+        frac_pts = jnp.stack(
+            [
+                i1.astype(lat_bohr.dtype) / float(n1),
+                i2.astype(lat_bohr.dtype) / float(n2),
+                i3.astype(lat_bohr.dtype) / float(n3),
+            ],
+            axis=-1,
+        )
+        pts_bohr = frac_pts @ lat_bohr
+        im_centers = coords_bohr[im_atom] + im_sh.astype(lat_bohr.dtype) @ lat_bohr
+        disp = pts_bohr[None, :, :] - im_centers[:, None, :]
+        phi_b = _eval_smooth_nao_block_jax(disp, im_sp, im_valid, pt_mask, dctx.smooth_basis_table)
+        return None, phi_b
+
+    _, phi_blocks = jax.lax.scan(
+        _scan_phi,
+        None,
+        (
+            dctx.blk_grid_idx,
+            dctx.blk_point_mask,
+            dctx.blk_img_atom,
+            dctx.blk_img_shift,
+            dctx.blk_img_sp_idx,
+            dctx.blk_img_valid,
+        ),
+    )
+    return phi_blocks
+
+
+def _eval_grid_density_from_phi_jax(
+    dctx: DifferentiableKSContext,
+    phi_blocks: Array,
+    rho_onsite: Array,
+    rho_offsite: Array,
+) -> Array:
+    """Fast BLAS grid density `n(r)` reusing precomputed block orbitals `phi_blocks`."""
+    n1, n2, n3 = dctx.grid_shape
+    n_grid_tot = n1 * n2 * n3
+    d_orb = dctx.smooth_basis_table.d_orb
+    m_pad = int(dctx.blk_img_atom.shape[1])
+
+    def _scan_n(n_acc: Array, xs: tuple[Array, Array, Array, Array, Array, Array]) -> tuple[Array, None]:
+        phi_b, g_idx, pt_mask, is_on, is_off, p_idx = xs
+        on_g = rho_onsite[jnp.where(is_on, p_idx, 0)]
+        off_g = rho_offsite[jnp.where(is_off, p_idx, 0)]
+        p_blk = jnp.where(
+            is_on[:, :, None, None],
+            on_g,
+            jnp.where(is_off[:, :, None, None], off_g, jnp.zeros_like(on_g)),
+        )
+        p_mat = p_blk.transpose(0, 2, 1, 3).reshape(m_pad * d_orb, m_pad * d_orb)
+        n_b = jnp.sum(phi_b * (p_mat @ phi_b), axis=0) * pt_mask
+        return n_acc.at[g_idx].add(n_b), None
+
+    n_init = jnp.zeros((n_grid_tot,), dtype=rho_onsite.dtype)
+    n_flat, _ = jax.lax.scan(
+        _scan_n,
+        n_init,
+        (
+            phi_blocks,
+            dctx.blk_grid_idx,
+            dctx.blk_point_mask,
+            dctx.blk_pair_is_onsite,
+            dctx.blk_pair_is_offsite,
+            dctx.blk_pair_idx,
+        ),
+    )
+    return n_flat.reshape(n1, n2, n3)
+
+
+def _project_grid_potential_to_nao_from_phi_jax(
+    dctx: DifferentiableKSContext,
+    phi_blocks: Array,
+    v_grid_3d: Array,
+) -> tuple[Array, Array]:
+    """Exact analytic BLAS projection of grid potential `v_grid_3d` (= dE/dn) into NAO `(H_on, H_off)`."""
+    d_orb = dctx.smooth_basis_table.d_orb
+    m_pad = int(dctx.blk_img_atom.shape[1])
+    v_flat = v_grid_3d.reshape(-1)
+    h_on_init = jnp.zeros((dctx.n_nodes_pad, d_orb, d_orb), dtype=v_flat.dtype)
+    h_off_init = jnp.zeros((dctx.n_edges_pad, d_orb, d_orb), dtype=v_flat.dtype)
+
+    def _scan_proj(
+        carry: tuple[Array, Array],
+        xs: tuple[Array, Array, Array, Array, Array, Array],
+    ) -> tuple[tuple[Array, Array], None]:
+        hon_acc, hoff_acc = carry
+        phi_b, g_idx, pt_mask, is_on, is_off, p_idx = xs
+        v_b = v_flat[g_idx] * pt_mask
+        h_mat = (phi_b * v_b[None, :]) @ phi_b.T
+        h_blk = h_mat.reshape(m_pad, d_orb, m_pad, d_orb).transpose(0, 2, 1, 3)
+        z_blk = jnp.zeros_like(h_blk)
+        hon_acc = hon_acc.at[jnp.where(is_on, p_idx, 0)].add(
+            jnp.where(is_on[:, :, None, None], h_blk, z_blk)
+        )
+        hoff_acc = hoff_acc.at[jnp.where(is_off, p_idx, 0)].add(
+            jnp.where(is_off[:, :, None, None], h_blk, z_blk)
+        )
+        return (hon_acc, hoff_acc), None
+
+    (hon_r, hoff_r), _ = jax.lax.scan(
+        _scan_proj,
+        (h_on_init, h_off_init),
+        (
+            phi_blocks,
+            dctx.blk_grid_idx,
+            dctx.blk_point_mask,
+            dctx.blk_pair_is_onsite,
+            dctx.blk_pair_is_offsite,
+            dctx.blk_pair_idx,
+        ),
+    )
+    nm = dctx.graph.node_mask[:, None, None].astype(hon_r.dtype)
+    em = dctx.graph.edge_mask[:, None, None].astype(hoff_r.dtype)
+    hon = 0.5 * (hon_r + jnp.swapaxes(hon_r, -1, -2)) * nm
+    hoff = 0.5 * (hoff_r + jnp.swapaxes(hoff_r[dctx.graph.conj_edge_index], -1, -2)) * em
+    return hon, hoff
+
+
+def _can_cache_phi_blocks(dctx: DifferentiableKSContext, max_bytes: int = 1_200_000_000) -> bool:
+    n_blk = int(dctx.blk_grid_idx.shape[0])
+    n_pts = int(dctx.blk_grid_idx.shape[1])
+    m_pad = int(dctx.blk_img_atom.shape[1])
+    d_orb = int(dctx.smooth_basis_table.d_orb)
+    return (n_blk * m_pad * d_orb * n_pts * 8) <= int(max_bytes)
+
+
+@eqx.filter_jit
+def _jit_fock_from_rho_cached_phi(
+    dctx: DifferentiableKSContext,
+    phi_blocks: Array,
+    vloc_r: Array,
+    rho_core_r: Array | None,
+    r_on: Array,
+    r_off: Array,
+    h1_on: Array,
+    h1_off: Array,
+    e_ii_ev: Array,
+    xc_functional: XCFunctionalName = "PBE",
+) -> tuple[Array, Array, Array]:
+    """Fast analytic Fock build reusing cached `phi_blocks` and static `(vloc_r, rho_core_r)`."""
+    lat_bohr = dctx.lattice_angstrom / BOHR_TO_ANGSTROM
+    omega = jnp.abs(jnp.linalg.det(lat_bohr))
+    n1, n2, n3 = dctx.grid_shape
+    dv = omega / float(n1 * n2 * n3)
+
+    n_full = _eval_grid_density_from_phi_jax(dctx, phi_blocks, r_on, r_off)
+
+    def _e_hxc(n_arr: Array) -> Array:
+        eh, exc = ks_hartree_and_xc_ev(
+            n_arr,
+            dctx.g_cart_masked,
+            dctx.coulomb_kernel,
+            omega,
+            dv,
+            xc_functional,
+            rho_core_full=rho_core_r,
+        )
+        return eh + exc
+
+    e_hxc, v_hxc_r = jax.value_and_grad(_e_hxc)(n_full)
+    e_1e = jnp.sum(r_on * h1_on) + jnp.sum(r_off * h1_off)
+    e_loc = dv * jnp.sum(n_full * vloc_r) * HARTREE_TO_EV
+    e_tot = e_1e + e_loc + e_hxc + e_ii_ev
+
+    v_tot_r = vloc_r * (dv * HARTREE_TO_EV) + v_hxc_r
+    h_grid_on, h_grid_off = _project_grid_potential_to_nao_from_phi_jax(dctx, phi_blocks, v_tot_r)
+
+    nm = dctx.graph.node_mask[:, None, None].astype(h1_on.dtype)
+    em = dctx.graph.edge_mask[:, None, None].astype(h1_off.dtype)
+    hon = (h1_on + h_grid_on) * nm
+    hoff = (h1_off + h_grid_off) * em
+    hon = 0.5 * (hon + jnp.swapaxes(hon, -1, -2))
+    hoff = 0.5 * (hoff + jnp.swapaxes(hoff[dctx.graph.conj_edge_index], -1, -2))
+    return e_tot, hon, hoff
+
+
+class _LinearizedDFPTCache(eqx.Module):
+    """Precomputed fixed-geometry Bloch eigenbasis, Daleckii-Krein kernel & grid orbitals for fast GMRES."""
+
+    w_evecs: Array  # (N_k, N_valid, N_valid) complex128 = L^{-H} @ U
+    k_rho: Array  # (N_k, N_valid, N_valid) float64 Daleckii-Krein kernel
+    df_de: Array  # (N_k, N_valid) float64
+    dos_tot: Array  # scalar float64
+    n_full_0: Array  # (N1, N2, N3) float64 converged density
+    rho_core_r: Array | None
+    phi_blocks: Array  # (N_blocks, M_pad * D, N_pts) float64
+
+
+@eqx.filter_jit
+def _build_linearized_dfpt_cache(
+    dctx: DifferentiableKSContext,
+    h_star: tuple[Array, Array],
+    r0: Array,
+    s_on0: Array,
+    s_off0: Array,
+    phi_blocks: Array,
+    smearing_ev: float = 0.02,
+    spin_degeneracy: float = 2.0,
+) -> _LinearizedDFPTCache:
+    """Factorize Bloch `(H*, S0)` and evaluate primal `n_full_0` ONCE for all DFPT GMRES solves."""
+    hk = assemble_bloch_jax(
+        h_star[0],
+        h_star[1],
+        dctx.phases_fwd,
+        dctx.graph.edge_src,
+        dctx.graph.edge_dst,
+        dctx.n_real_atoms,
+        edge_mask=dctx.graph.edge_mask,
+        valid_orb_indices=dctx.valid_orb_indices,
+    )
+    sk = assemble_bloch_jax(
+        s_on0,
+        s_off0,
+        dctx.phases_fwd,
+        dctx.graph.edge_src,
+        dctx.graph.edge_dst,
+        dctx.n_real_atoms,
+        edge_mask=dctx.graph.edge_mask,
+        valid_orb_indices=dctx.valid_orb_indices,
+    )
+    chol_l = jax.vmap(jnp.linalg.cholesky)(sk)
+    eye_m = jnp.broadcast_to(jnp.eye(sk.shape[-1], dtype=sk.dtype), sk.shape)
+    w_k = jax.vmap(lambda lm, em: jax.scipy.linalg.solve_triangular(lm, em, lower=True))(
+        chol_l, eye_m
+    )
+    w_dag = jnp.conj(jnp.swapaxes(w_k, -1, -2))
+    h_ortho = w_k @ hk @ w_dag
+    h_ortho = 0.5 * (h_ortho + jnp.conj(jnp.swapaxes(h_ortho, -1, -2)))
+
+    eigvals, evecs = jax.vmap(jnp.linalg.eigh)(h_ortho)
+    kt = jnp.asarray(smearing_ev, dtype=eigvals.dtype)
+    mu = _find_fermi_level_bisection_jax(
+        eigvals, dctx.k_weights, float(dctx.n_electrons), kt, float(spin_degeneracy)
+    )
+    p = jax.nn.sigmoid((mu - eigvals) / kt)
+    f_occ = spin_degeneracy * p
+    df_de = -(spin_degeneracy / kt) * p * (1.0 - p)
+    dos_tot = jnp.sum(dctx.k_weights[:, None] * (-df_de))
+
+    de_mat = eigvals[:, :, None] - eigvals[:, None, :]
+    near = jnp.abs(de_mat) < (1.0e-6 * kt)
+    safe_de = jnp.where(near, jnp.ones_like(de_mat), de_mat)
+    k_rho = jnp.where(
+        near,
+        0.5 * (df_de[:, :, None] + df_de[:, None, :]),
+        (f_occ[:, :, None] - f_occ[:, None, :]) / safe_de,
+    )
+
+    w_evecs = w_dag @ evecs
+    rho_ao = jnp.einsum("kmn,kn,kln->kml", w_evecs, f_occ.astype(w_evecs.dtype), jnp.conj(w_evecs))
+    rho_ao = 0.5 * (rho_ao + jnp.conj(jnp.swapaxes(rho_ao, -1, -2)))
+    r_on0, r_off0 = bloch_to_real_space_density_jax(
+        rho_ao,
+        dctx.k_weights,
+        dctx.phases_fwd,
+        dctx.graph.edge_src,
+        dctx.graph.edge_dst,
+        dctx.n_real_atoms,
+        dctx.n_nodes_pad,
+        edge_mask=dctx.graph.edge_mask,
+        d_orb=dctx.d_orb,
+        valid_orb_indices=dctx.valid_orb_indices,
+    )
+    n_full_0 = _eval_grid_density_from_phi_jax(dctx, phi_blocks, r_on0, r_off0)
+    _, rho_core_r = _eval_vloc_and_nlcc_jax(dctx, r0, dctx.lattice_angstrom)
+    return _LinearizedDFPTCache(
+        w_evecs=w_evecs,
+        k_rho=k_rho,
+        df_de=df_de,
+        dos_tot=dos_tot,
+        n_full_0=n_full_0,
+        rho_core_r=rho_core_r,
+        phi_blocks=phi_blocks,
+    )
+
+
+@eqx.filter_jit
+def _jit_linearized_dielectric_matvec(
+    dctx: DifferentiableKSContext,
+    cache: _LinearizedDFPTCache,
+    dh: tuple[Array, Array],
+    xc_functional: XCFunctionalName = "PBE",
+) -> tuple[Array, Array]:
+    """Ultra-fast exact `(I - dF_Fock / dH) dh` reusing pre-factorized eigenbasis & grid orbitals."""
+    dh_k = assemble_bloch_jax(
+        dh[0],
+        dh[1],
+        dctx.phases_fwd,
+        dctx.graph.edge_src,
+        dctx.graph.edge_dst,
+        dctx.n_real_atoms,
+        edge_mask=dctx.graph.edge_mask,
+        valid_orb_indices=dctx.valid_orb_indices,
+    )
+    dh_k = 0.5 * (dh_k + jnp.conj(jnp.swapaxes(dh_k, -1, -2)))
+    w_ev = cache.w_evecs
+    w_ev_dag = jnp.conj(jnp.swapaxes(w_ev, -1, -2))
+    dh_eig = w_ev_dag @ dh_k @ w_ev
+    de_diag = jnp.real(jnp.diagonal(dh_eig, axis1=-2, axis2=-1))
+    num_mu = jnp.sum(dctx.k_weights[:, None] * (-cache.df_de) * de_diag)
+    dmu = jnp.where(cache.dos_tot > 1.0e-20, num_mu / jnp.maximum(cache.dos_tot, 1.0e-20), 0.0)
+
+    idx = jnp.arange(dh_eig.shape[-1])
+    drho_eig = (cache.k_rho.astype(dh_eig.dtype) * dh_eig).at[:, idx, idx].add(
+        (-cache.df_de * dmu).astype(dh_eig.dtype)
+    )
+    drho_ao = w_ev @ drho_eig @ w_ev_dag
+    drho_ao = 0.5 * (drho_ao + jnp.conj(jnp.swapaxes(drho_ao, -1, -2)))
+
+    dr_on, dr_off = bloch_to_real_space_density_jax(
+        drho_ao,
+        dctx.k_weights,
+        dctx.phases_fwd,
+        dctx.graph.edge_src,
+        dctx.graph.edge_dst,
+        dctx.n_real_atoms,
+        dctx.n_nodes_pad,
+        edge_mask=dctx.graph.edge_mask,
+        d_orb=dctx.d_orb,
+        valid_orb_indices=dctx.valid_orb_indices,
+    )
+    dn_full = _eval_grid_density_from_phi_jax(dctx, cache.phi_blocks, dr_on, dr_off)
+
+    lat_bohr = dctx.lattice_angstrom / BOHR_TO_ANGSTROM
+    omega = jnp.abs(jnp.linalg.det(lat_bohr))
+    n1, n2, n3 = dctx.grid_shape
+    dv = omega / float(n1 * n2 * n3)
+
+    def _v_hxc_from_n(n_arr: Array) -> Array:
+        def _e_hxc(x: Array) -> Array:
+            eh, exc = ks_hartree_and_xc_ev(
+                x,
+                dctx.g_cart_masked,
+                dctx.coulomb_kernel,
+                omega,
+                dv,
+                xc_functional,
+                rho_core_full=cache.rho_core_r,
+            )
+            return eh + exc
+
+        return jax.grad(_e_hxc)(n_arr)
+
+    _, dv_hxc = jax.jvp(_v_hxc_from_n, (cache.n_full_0,), (dn_full,))
+    jh_on, jh_off = _project_grid_potential_to_nao_from_phi_jax(dctx, cache.phi_blocks, dv_hxc)
+    return dh[0] - jh_on, dh[1] - jh_off
 
 
 @eqx.filter_jit
@@ -2262,12 +2643,26 @@ def compute_dft_ad_ifc_and_dh_jax(
             jnp.asarray(vec[n_on_flat:].reshape(shape_off)),
         )
 
-    def _matvec_np(vec: np.ndarray) -> np.ndarray:
-        dh_pair = _unpack_h(vec)
-        out_on, out_off = _jit_dielectric_matvec_h(
-            dctx, h_star, r0, s_on0, s_off0, h1_on0, h1_off0, dh_pair, xc_functional, smearing_ev
+    if _can_cache_phi_blocks(dctx):
+        phi_blocks_0 = _precompute_block_phi_jax(dctx, r0, dctx.lattice_angstrom)
+        dfpt_cache = _build_linearized_dfpt_cache(
+            dctx, h_star, r0, s_on0, s_off0, phi_blocks_0, smearing_ev=smearing_ev
         )
-        return _pack_h(out_on, out_off)
+
+        def _matvec_np(vec: np.ndarray) -> np.ndarray:
+            dh_pair = _unpack_h(vec)
+            out_on, out_off = _jit_linearized_dielectric_matvec(
+                dctx, dfpt_cache, dh_pair, xc_functional
+            )
+            return _pack_h(out_on, out_off)
+    else:
+
+        def _matvec_np(vec: np.ndarray) -> np.ndarray:
+            dh_pair = _unpack_h(vec)
+            out_on, out_off = _jit_dielectric_matvec_h(
+                dctx, h_star, r0, s_on0, s_off0, h1_on0, h1_off0, dh_pair, xc_functional, smearing_ev
+            )
+            return _pack_h(out_on, out_off)
 
     lin_op = LinearOperator((n_tot_flat, n_tot_flat), matvec=_matvec_np, dtype=np.float64)
 
@@ -2431,6 +2826,20 @@ def _jit_ml_single_jvp(
     return dg, dhon, dhoff
 
 
+@eqx.filter_jit
+def _jit_ml_grad_at_coords(
+    dctx: DifferentiableKSContext,
+    model: GenerativeHModel,
+    coords: Array,
+    xc_functional: XCFunctionalName = "PBE",
+    smearing_ev: float = 0.02,
+    include_fock_residual_correction: bool = False,
+) -> Array:
+    return _ml_grad_and_aux_core(
+        dctx, model, coords, xc_functional, smearing_ev, include_fock_residual_correction
+    )[0]
+
+
 def compute_ml_variational_ifc_and_dh_jax(
     dctx: DifferentiableKSContext,
     model: GenerativeHModel,
@@ -2438,10 +2847,28 @@ def compute_ml_variational_ifc_and_dh_jax(
     selected_atom_indices: Sequence[int] | None = None,
     xc_functional: XCFunctionalName = "PBE",
     smearing_ev: float = 0.02,
-    include_fock_residual_correction: bool = True,
+    include_fock_residual_correction: bool = False,
+    fock_residual_fd_step_ang: float = 5.0e-4,
     jvp_batch_size: int = 1,
 ) -> ADForceConstantResult:
-    """SCF-Free Variational Kohn-Sham Force Constants & `dH_theta/dR` from a trained `GenerativeHModel`."""
+    """SCF-Free Variational Kohn-Sham Force Constants & `dH_theta/dR` from a trained `GenerativeHModel`.
+
+    Notes
+    -----
+    - `include_fock_residual_correction=False` (default): directly differentiates the exact
+      Hellmann-Feynman + Pulay force `F_HF+Pulay(H_theta(R), R)` via forward-mode `jax.jvp`,
+      which only passes once through the degenerate-safe Daleckii-Krein custom JVP and mirrors
+      the linear-response DFPT formula with `(H_SCF, dH_SCF/dR) -> (H_theta, dH_theta/dR)`.
+    - `include_fock_residual_correction=True`: includes the non-self-consistent Harris-Foulkes
+      residual force `Tr[(H_KS(rho_theta) - H_theta) * d(rho_theta)/dR]` so that forces equal
+      the exact gradient of `F_KS[rho_theta(R), R]`. To avoid 2nd-order AD singularities of
+      `jnp.linalg.eigh` on degenerate supercells and `stop_gradient` Hessian inconsistency,
+      the IFC columns in this mode are evaluated via central finite differences of the exact
+      total force `g_hf + g_res` while `dH_theta/dR` remains exact forward-mode `jax.jvp`.
+      Note that for ML models with finite `dH_theta/dR` error, the variational quadratic
+      penalty `+0.5 <d_rho | chi_KS^-1 | d_rho>` can stiffen `corr=True` phonons; therefore
+      `include_fock_residual_correction=False` is recommended for phonon dispersions.
+    """
     del jvp_batch_size
     sel_atoms = (
         np.arange(dctx.n_real_atoms, dtype=np.int32)
@@ -2461,15 +2888,34 @@ def compute_ml_variational_ifc_and_dh_jax(
     dh_off_all = np.zeros((n_sel, 3, *hoff0_np.shape), dtype=np.float64)
 
     r0 = dctx.cart_coords_angstrom
-    for s_i, atom_idx in enumerate(sel_atoms):
-        for alpha in range(3):
-            dr = jnp.zeros_like(r0).at[int(atom_idx), alpha].set(1.0)
-            dg, dhon, dhoff = _jit_ml_single_jvp(
-                dctx, model, dr, xc_functional, smearing_ev, include_fock_residual_correction
-            )
-            ifc_sel[s_i, alpha] = np.asarray(dg)
-            dh_on_all[s_i, alpha] = np.asarray(dhon)
-            dh_off_all[s_i, alpha] = np.asarray(dhoff)
+    if not include_fock_residual_correction:
+        for s_i, atom_idx in enumerate(sel_atoms):
+            for alpha in range(3):
+                dr = jnp.zeros_like(r0).at[int(atom_idx), alpha].set(1.0)
+                dg, dhon, dhoff = _jit_ml_single_jvp(
+                    dctx, model, dr, xc_functional, smearing_ev, False
+                )
+                ifc_sel[s_i, alpha] = np.asarray(dg)
+                dh_on_all[s_i, alpha] = np.asarray(dhon)
+                dh_off_all[s_i, alpha] = np.asarray(dhoff)
+    else:
+        eps = float(fock_residual_fd_step_ang)
+        for s_i, atom_idx in enumerate(sel_atoms):
+            for alpha in range(3):
+                dr = jnp.zeros_like(r0).at[int(atom_idx), alpha].set(1.0)
+                gp = _jit_ml_grad_at_coords(
+                    dctx, model, r0 + eps * dr, xc_functional, smearing_ev, True
+                )
+                gm = _jit_ml_grad_at_coords(
+                    dctx, model, r0 - eps * dr, xc_functional, smearing_ev, True
+                )
+                dhon, dhoff = _jit_model_single_jvp(
+                    model, dctx.graph, r0, dctx.lattice_angstrom, dctx.cutoff_angstrom, dr
+                )
+                d_ctx = dctx.d_orb
+                ifc_sel[s_i, alpha] = (np.asarray(gp) - np.asarray(gm)) / (2.0 * eps)
+                dh_on_all[s_i, alpha] = np.asarray(dhon[:, :d_ctx, :d_ctx])
+                dh_off_all[s_i, alpha] = np.asarray(dhoff[:, :d_ctx, :d_ctx])
 
     s_on, s_off, ds_dd = compute_overlap_and_pair_grad_jax(
         dctx.one_e_ctx, dctx.cart_coords_angstrom, dctx.lattice_angstrom

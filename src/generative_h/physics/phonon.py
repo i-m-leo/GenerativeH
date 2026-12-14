@@ -260,12 +260,155 @@ class PolarNACConfig:
     q_direction_gamma: tuple[float, float, float] = (1.0, 0.0, 0.0)
 
 
+def enforce_born_huang_invariance(
+    fc_model: ForceConstantModel,
+    *,
+    rcond: float = 1.0e-10,
+) -> ForceConstantModel:
+    """Minimum-Frobenius projection onto exact permutation, translational ASR, Born-Huang rotational,
+    and Huang 2nd-order invariance conditions in Wigner-Seitz coordinates.
+
+    Eliminates artificial negative `O(q^2)` flexural ZA imaginary pockets in stress-free 2D
+    materials caused by finite supercell Wigner-Seitz boundary folding or FFT grid egg-box noise,
+    while preserving exact crystal symmetries and optical frequencies with tiny IFC perturbation.
+    """
+    mapping = fc_model.mapping
+    n_prim = mapping.n_prim
+    n_cells = mapping.n_cells
+    n1, n2, n3 = mapping.dims
+
+    phi_c = (
+        fc_model.ifc_supercell_ev_ang2[:n_prim]
+        .reshape(n_prim, 3, n_cells, n_prim, 3)
+        .transpose(2, 0, 3, 1, 4)
+        .copy()
+    )
+    cell_lookup = {
+        (int(c[0]), int(c[1]), int(c[2])): k for k, c in enumerate(mapping.cell_grid)
+    }
+    neg_cell = np.array(
+        [
+            cell_lookup[((-int(c[0])) % n1, (-int(c[1])) % n2, (-int(c[2])) % n3)]
+            for c in mapping.cell_grid
+        ],
+        dtype=np.int32,
+    )
+
+    # Parameterize the permutation-symmetric subspace Phi(c,i,j,a,b) == Phi(-c,j,i,b,a) directly,
+    # keeping the constraint matrix size O(18 * N_prim + 15) independent of supercell size!
+    flat_to_sym = np.full((n_cells, n_prim, n_prim, 3, 3), -1, dtype=np.int32)
+    sym_vals: list[float] = []
+    sym_mult: list[float] = []
+    for c in range(n_cells):
+        nc = int(neg_cell[c])
+        for i in range(n_prim):
+            for j in range(n_prim):
+                for a in range(3):
+                    for b in range(3):
+                        if flat_to_sym[c, i, j, a, b] >= 0:
+                            continue
+                        k_id = len(sym_vals)
+                        flat_to_sym[c, i, j, a, b] = k_id
+                        if nc == c and j == i and b == a:
+                            sym_vals.append(float(phi_c[c, i, j, a, b]))
+                            sym_mult.append(1.0)
+                        else:
+                            flat_to_sym[nc, j, i, b, a] = k_id
+                            sym_vals.append(0.5 * float(phi_c[c, i, j, a, b] + phi_c[nc, j, i, b, a]))
+                            sym_mult.append(2.0)
+
+    n_sym = len(sym_vals)
+    u0 = np.asarray(sym_vals, dtype=np.float64)
+    # Weight by sqrt(multiplicity) so Euclidean norm in w-space == Frobenius norm of full phi_c
+    sqrt_m = np.sqrt(np.asarray(sym_mult, dtype=np.float64))
+    inv_sqrt_m = 1.0 / sqrt_m
+
+    rows: list[np.ndarray] = []
+
+    # 1. Translational ASR: sum_{c,j} phi(c,i,j,a,b) = 0
+    for i in range(n_prim):
+        for a in range(3):
+            for b in range(3):
+                r = np.zeros(n_sym, dtype=np.float64)
+                for c in range(n_cells):
+                    for j in range(n_prim):
+                        r[flat_to_sym[c, i, j, a, b]] += 1.0
+                if np.linalg.norm(r) > 1.0e-12:
+                    rows.append(r)
+
+    r_ws = fc_model.ws_shifts_prim @ mapping.primitive.lattice
+    tau = mapping.primitive.cart_coords
+    n_ws = len(fc_model.ws_shifts_prim)
+
+    # 2. Born-Huang 1st-order rotational invariance
+    for i in range(n_prim):
+        for a in range(3):
+            for b in range(3):
+                for g in range(b + 1, 3):
+                    r = np.zeros(n_sym, dtype=np.float64)
+                    for w in range(n_ws):
+                        c = int(fc_model.ws_cell_index[w])
+                        for j in range(n_prim):
+                            wt = float(fc_model.ws_weights[w, i, j])
+                            if wt == 0.0:
+                                continue
+                            dr = r_ws[w] + tau[j] - tau[i]
+                            r[flat_to_sym[c, i, j, a, b]] += wt * dr[g]
+                            r[flat_to_sym[c, i, j, a, g]] -= wt * dr[b]
+                    if np.linalg.norm(r) > 1.0e-12:
+                        rows.append(r)
+
+    # 3. Huang 2nd-order invariance (enforces exact zero O(q^2) flexural term in stress-free 2D crystals)
+    pairs = [(a, b) for a in range(3) for b in range(a, 3)]
+    for p_idx, (a, b) in enumerate(pairs):
+        for g, d in pairs[p_idx + 1 :]:
+            r = np.zeros(n_sym, dtype=np.float64)
+            for w in range(n_ws):
+                c = int(fc_model.ws_cell_index[w])
+                for i in range(n_prim):
+                    for j in range(n_prim):
+                        wt = float(fc_model.ws_weights[w, i, j])
+                        if wt == 0.0:
+                            continue
+                        dr = r_ws[w] + tau[j] - tau[i]
+                        r[flat_to_sym[c, i, j, a, b]] += wt * dr[g] * dr[d]
+                        r[flat_to_sym[c, i, j, g, d]] -= wt * dr[a] * dr[b]
+            if np.linalg.norm(r) > 1.0e-12:
+                rows.append(r)
+
+    if not rows:
+        return fc_model
+
+    a_mat = np.stack(rows, axis=0)  # (N_cons, N_sym), N_cons <= 18*N_prim + 15
+    a_w = a_mat * inv_sqrt_m[None, :]
+    res = a_mat @ u0
+    # Solve min ||du_w||^2 s.t. a_w @ du_w = res via compact Gram matrix (N_cons x N_cons)
+    gram = a_w @ a_w.T
+    y_lam = np.linalg.pinv(gram, rcond=rcond) @ res
+    du = (a_w.T @ y_lam) * inv_sqrt_m
+    u_proj = u0 - du
+
+    phi_proj = u_proj[flat_to_sym]
+    ifc_central = phi_proj.transpose(1, 3, 0, 2, 4).reshape(n_prim, 3, n_cells * n_prim, 3)
+    ifc_full = unfold_central_ifc_to_supercell(ifc_central, mapping, apply_asr=False)
+    return ForceConstantModel(
+        mapping=mapping,
+        ifc_supercell_ev_ang2=ifc_full,
+        masses_amu=fc_model.masses_amu,
+        ws_shifts_prim=fc_model.ws_shifts_prim,
+        ws_weights=fc_model.ws_weights,
+        ws_cell_index=fc_model.ws_cell_index,
+        polar_nac=fc_model.polar_nac,
+    )
+
+
 def build_force_constant_model(
     mapping: SupercellMapping,
     ifc_ev_ang2: np.ndarray,
     *,
     custom_masses: Mapping[int | str, float] | Sequence[float] | np.ndarray | None = None,
     apply_asr: bool = True,
+    apply_rotational_asr: bool = False,
     polar_nac: PolarNACConfig | None = None,
     ws_symprec: float = 1.0e-5,
 ) -> ForceConstantModel:
@@ -318,7 +461,7 @@ def build_force_constant_model(
     ws_weights_arr = np.stack([weight_by_shift[k] for k in ws_shifts_list], axis=0)
     ws_cell_arr = np.array(ws_cell_list, dtype=np.int32)
 
-    return ForceConstantModel(
+    fc_out = ForceConstantModel(
         mapping=mapping,
         ifc_supercell_ev_ang2=ifc_full,
         masses_amu=masses,
@@ -327,6 +470,9 @@ def build_force_constant_model(
         ws_cell_index=ws_cell_arr,
         polar_nac=polar_nac,
     )
+    if apply_rotational_asr:
+        fc_out = enforce_born_huang_invariance(fc_out)
+    return fc_out
 
 
 # ---------------------------------------------------------------------------

@@ -24,14 +24,17 @@ import numpy as np
 from scipy.linalg import eigh
 
 from generative_h.dft import (
+    EV_ANG3_TO_GPA,
     NormConservingUPF,
     NumericalOrbitalBasis,
     assemble_bloch_jax,
     build_differentiable_ks_context,
     compile_one_electron_context,
+    compile_reciprocal_form_factor_table,
     compute_dft_ad_ifc_and_dh_jax,
     compute_ewald_ion_energy_ev,
     compute_ewald_ion_energy_jax,
+    compute_ks_forces_and_stress_jax,
     compute_ks_forces_jax,
     compute_ml_variational_ifc_and_dh_jax,
     compute_one_electron_matrices,
@@ -40,6 +43,7 @@ from generative_h.dft import (
     parse_abacus_orb,
     parse_upf_v2,
     regular_solid_harmonics_jax,
+    relax_structure_jax,
     run_differentiable_scf,
     solve_bloch_density_matrix_jax,
 )
@@ -649,3 +653,118 @@ def test_moving_nao_epc_exact_theorems_heterogeneous_soc_and_observables(tmp_pat
     assert tr.conductivity_serta_s_m[0, 0, 0] > 0.0
     epc_fig = plot_epc_summary(sc_spinless, se, tmp_path / "epc_summary.png")
     assert epc_fig.is_file()
+
+
+def test_analytical_stress_isif3_relaxation_and_ml_corr_finite() -> None:
+    """Verify pure-JAX analytical stress vs FD free energy, ISIF=3 2D relaxation & NaN-free ML IFCs."""
+    from generative_h.dft.relax import _run_cell_scf
+
+    c_orb = parse_abacus_orb(C_ORB_PATH)
+    c_upf = parse_upf_v2(C_UPF_PATH)
+    basis_map = {6: c_orb}
+    upf_map = {6: c_upf}
+
+    # Slightly compressed monolayer graphene (a = 2.43 A < a_eq ~ 2.47 A)
+    a = 2.43
+    lat = np.array([[a, 0.0, 0.0], [-0.5 * a, 0.5 * np.sqrt(3.0) * a, 0.0], [0.0, 0.0, 12.0]])
+    coords = np.array([[0.0, 0.0, 6.0], [0.0, a / np.sqrt(3.0), 6.0]])
+    st = CrystalStructure(
+        lattice=lat, atomic_numbers=np.array([6, 6], dtype=np.int32), cart_coords=coords
+    )
+
+    raw_g = build_periodic_graph(st, cutoff=8.7, species_table=(6,))
+    dctx = build_differentiable_ks_context(
+        "gr_stress_test",
+        st,
+        raw_g,
+        basis_map,
+        upf_map,
+        species_table=(6,),
+        cutoff_angstrom=8.7,
+        ecut_rho_ry=55.0,
+        kmesh=(6, 6, 1),
+    )
+    rf_tbl = compile_reciprocal_form_factor_table(dctx, upf_map)
+    scf0 = _run_cell_scf(
+        dctx,
+        rf_tbl,
+        basis_map,
+        upf_map,
+        dctx.cart_coords_angstrom,
+        dctx.lattice_angstrom,
+        smearing_ev=0.15,
+        tol_fock_ev=1.0e-8,
+    )
+    _, _, _, stress0 = compute_ks_forces_and_stress_jax(
+        dctx,
+        upf_map,
+        jnp.asarray(scf0.h_onsite_ev),
+        jnp.asarray(scf0.h_offsite_ev),
+        rf_table=rf_tbl,
+        smearing_ev=0.15,
+    )
+    omega = abs(float(np.linalg.det(st.lattice)))
+    eps = 1.0e-4
+    de = np.diag([eps, 0.0, 0.0])
+    lat_p, c_p = st.lattice @ (np.eye(3) + de), st.cart_coords @ (np.eye(3) + de)
+    lat_m, c_m = st.lattice @ (np.eye(3) - de), st.cart_coords @ (np.eye(3) - de)
+    sp = _run_cell_scf(
+        dctx, rf_tbl, basis_map, upf_map, jnp.asarray(c_p), jnp.asarray(lat_p), smearing_ev=0.15, tol_fock_ev=1.0e-8
+    )
+    sm = _run_cell_scf(
+        dctx, rf_tbl, basis_map, upf_map, jnp.asarray(c_m), jnp.asarray(lat_m), smearing_ev=0.15, tol_fock_ev=1.0e-8
+    )
+    _, fp, _, _ = compute_ks_forces_and_stress_jax(
+        dctx, upf_map, jnp.asarray(sp.h_onsite_ev), jnp.asarray(sp.h_offsite_ev),
+        coords_angstrom=jnp.asarray(c_p), lattice_angstrom=jnp.asarray(lat_p), rf_table=rf_tbl, smearing_ev=0.15,
+    )
+    _, fm, _, _ = compute_ks_forces_and_stress_jax(
+        dctx, upf_map, jnp.asarray(sm.h_onsite_ev), jnp.asarray(sm.h_offsite_ev),
+        coords_angstrom=jnp.asarray(c_m), lattice_angstrom=jnp.asarray(lat_m), rf_table=rf_tbl, smearing_ev=0.15,
+    )
+    s_fd_xx_gpa = ((fp - fm) / (2.0 * eps * omega)) * EV_ANG3_TO_GPA
+    np.testing.assert_allclose(stress0[0, 0] * EV_ANG3_TO_GPA, s_fd_xx_gpa, atol=2.0e-3)
+    assert stress0[0, 0] < 0.0  # compressed cell has negative (compressive) Cauchy stress
+
+    # 2D ISIF=3 relaxation must expand lattice toward equilibrium and zero out in-plane stress
+    rel = relax_structure_jax(
+        st,
+        basis_map,
+        upf_map,
+        mode="dft",
+        isif=3,
+        relax_axes=(True, True, False),
+        cutoff_angstrom=8.7,
+        ecut_rho_ry=55.0,
+        kmesh=(6, 6, 1),
+        smearing_ev=0.15,
+        fmax_ev_ang=1.0e-3,
+        smax_gpa=0.05,
+        max_steps=12,
+        verbose=False,
+    )
+    assert rel.converged
+    assert np.linalg.norm(rel.structure.lattice[0]) > a + 0.015
+    np.testing.assert_allclose(rel.structure.lattice[2, 2], 12.0, atol=1.0e-12)
+    assert abs(rel.stress_gpa[0, 0]) < 0.05
+
+    # Verify ML-variational IFCs are finite for both corr=False (default) and corr=True on symmetric crystal
+    m_cfg = GenerativeHConfig(
+        shell_ls=c_orb.shell_ls,
+        species_table=(6,),
+        species_shell_ls=(c_orb.shell_ls,),
+        lmax=4,
+        c_model=8,
+        num_layers=1,
+        num_heads=2,
+        ffn_hidden=12,
+        radial_dim=12,
+        cutoff=8.7,
+    )
+    model = GenerativeHModel(m_cfg, dtype=jnp.float64, key=jax.random.PRNGKey(3))
+    for corr in (False, True):
+        res = compute_ml_variational_ifc_and_dh_jax(
+            dctx, model, selected_atom_indices=[0], smearing_ev=0.15, include_fock_residual_correction=corr
+        )
+        assert np.all(np.isfinite(res.ifc_selected_ev_ang2))
+        assert np.all(np.isfinite(res.dh_onsite_ev_ang))
