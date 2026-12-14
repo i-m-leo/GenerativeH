@@ -2260,12 +2260,25 @@ def _project_grid_potential_to_nao_from_phi_jax(
     return hon, hoff
 
 
-def _can_cache_phi_blocks(dctx: DifferentiableKSContext, max_bytes: int = 2_000_000_000) -> bool:
+def _can_cache_phi_blocks(
+    dctx: DifferentiableKSContext, max_bytes: int | None = None
+) -> bool:
+    import os
+
+    if max_bytes is None:
+        env_gb = os.environ.get("GENH_PHI_CACHE_MAX_GB")
+        if env_gb is not None:
+            limit_bytes = int(float(env_gb) * 1_000_000_000)
+        else:
+            is_gpu = any(d.platform in ("gpu", "cuda", "rocm") for d in jax.devices())
+            limit_bytes = 24_000_000_000 if is_gpu else 2_000_000_000
+    else:
+        limit_bytes = int(max_bytes)
     n_blk = int(dctx.blk_grid_idx.shape[0])
     n_pts = int(dctx.blk_grid_idx.shape[1])
     m_pad = int(dctx.blk_img_atom.shape[1])
     d_orb = int(dctx.smooth_basis_table.d_orb)
-    return (n_blk * m_pad * d_orb * n_pts * 8) <= int(max_bytes)
+    return (n_blk * m_pad * d_orb * n_pts * 8) <= limit_bytes
 
 
 @eqx.filter_jit
