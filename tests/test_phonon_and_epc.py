@@ -768,3 +768,165 @@ def test_analytical_stress_isif3_relaxation_and_ml_corr_finite() -> None:
         )
         assert np.all(np.isfinite(res.ifc_selected_ev_ang2))
         assert np.all(np.isfinite(res.dh_onsite_ev_ang))
+
+
+def test_oncvpsp_psp8_and_upf_gz_parser(tmp_path: Path) -> None:
+    """Verify native ONCVPSP `.psp8`/`.psp8.gz`, `.upf.gz`, XML sanitization, and zero-projector pruning."""
+    import gzip
+
+    from generative_h.dft import (
+        discover_pp_orb_maps,
+        parse_oncvpsp_psp8,
+        parse_pseudopotential,
+        parse_upf_v2,
+    )
+
+    c_upf = parse_upf_v2(C_UPF_PATH)
+    assert c_upf.metadata is not None
+    assert c_upf.metadata.format == "upf_v2"
+
+    # 1. Test .upf.gz + unescaped <PP_INFO> XML characters + zero-amplitude dummy projector pruning
+    raw_upf = C_UPF_PATH.read_text(encoding="utf-8")
+    raw_upf = raw_upf.replace("<PP_INFO>", "<PP_INFO>\n# test <a & b> quirk\n", 1)
+    gz_upf_path = tmp_path / "C_test.upf.gz"
+    with gzip.open(gz_upf_path, "wt", encoding="utf-8") as fh:
+        fh.write(raw_upf)
+    c_upf_gz = parse_pseudopotential(gz_upf_path)
+    np.testing.assert_allclose(c_upf_gz.v_local_ha, c_upf.v_local_ha, atol=1.0e-12)
+    np.testing.assert_allclose(c_upf_gz.dij_ha, c_upf.dij_ha, atol=1.0e-12)
+
+    # 2. Construct a synthetic native ONCVPSP .psp8 file (including f-channel l=3, zero dummy proj, NLCC, atomic rho)
+    mmax = 200
+    dr = 0.03
+    r = np.arange(mmax, dtype=np.float64) * dr
+    b0_1 = r * np.exp(-2.0 * r * r)
+    b0_zero = np.zeros_like(r)
+    b1_1 = (r**2) * np.exp(-2.5 * r * r)
+    b3_1 = (r**4) * np.exp(-3.0 * r * r)
+    vloc = -4.0 / np.sqrt(r * r + 0.5)
+    rho_core_4pi = 4.0 * np.pi * 0.25 * np.exp(-4.0 * r * r)
+    rho_atom_4pi = 4.0 * np.pi * 0.15 * np.exp(-1.5 * r * r)
+
+    lines = [
+        "C   ONCVPSP-4.0.1 synthetic test",
+        "6.0000  4.0000  220130  zatom,zion,pspd",
+        f"8  11  3  4  {mmax}  0  pspcod,pspxc,lmax,lloc,mmax,r2well",
+        f"{r[-1]:.6f}  1.000000  0.000000  rchrg fchrg qchrg",
+        "2  1  0  1  0  nproj",
+        "1  1  extension_switch",
+        "0  5.5000000000000E+00  1.2500000000000E+00",
+    ]
+    for i in range(mmax):
+        lines.append(f"{i+1} {r[i]:.10E} {b0_1[i]:.10E} {b0_zero[i]:.10E}")
+    lines.append("1  -2.2500000000000E+00")
+    for i in range(mmax):
+        lines.append(f"{i+1} {r[i]:.10E} {b1_1[i]:.10E}")
+    lines.append("3  -0.7500000000000E+00")
+    for i in range(mmax):
+        lines.append(f"{i+1} {r[i]:.10E} {b3_1[i]:.10E}")
+    lines.append("4")
+    for i in range(mmax):
+        lines.append(f"{i+1} {r[i]:.10E} {vloc[i]:.10E}")
+    for i in range(mmax):
+        lines.append(f"{i+1} {r[i]:.10E} {rho_core_4pi[i]:.10E} 0.0 0.0 0.0 0.0")
+    for i in range(mmax):
+        lines.append(f"{i+1} {r[i]:.10E} {rho_atom_4pi[i]:.10E} 0.0 0.0")
+
+    psp_dir = tmp_path / "psp_pack"
+    psp_dir.mkdir()
+    psp_gz_path = psp_dir / "C_oncv.psp8.gz"
+    with gzip.open(psp_gz_path, "wt", encoding="utf-8") as fh:
+        fh.write("\n".join(lines) + "\n")
+    (psp_dir / "C.orb").write_text(C_ORB_PATH.read_text(encoding="utf-8"), encoding="utf-8")
+
+    parsed = parse_oncvpsp_psp8(psp_gz_path)
+    assert parsed.element == "C" and parsed.atomic_number == 6
+    assert parsed.z_valence == 4.0 and parsed.functional == "PBE"
+    assert parsed.l_max == 3
+    assert parsed.has_nlcc and parsed.rho_core_bohr3 is not None
+    assert parsed.rho_atom_4pir2 is not None
+    assert parsed.metadata is not None and parsed.metadata.format == "psp8"
+    assert parsed.metadata.n_pruned_zero_projectors == 1
+    assert [p.l for p in parsed.projectors] == [0, 1, 3]
+    np.testing.assert_allclose(np.diag(parsed.dij_ha), [5.5, -2.25, -0.75], atol=1.0e-12)
+    np.testing.assert_allclose(parsed.v_local_ha[:mmax], vloc, atol=1.0e-10)
+    np.testing.assert_allclose(parsed.rho_core_bohr3[:mmax], rho_core_4pi / (4.0 * np.pi), atol=1.0e-10)
+    np.testing.assert_allclose(parsed.rho_atom_4pir2[:mmax], (r**2) * rho_atom_4pi, atol=1.0e-10)
+    # Tail beyond r[-1] must smoothly follow -Z_val / r
+    assert float(parsed.r_grid_bohr[-1]) >= 14.0
+    np.testing.assert_allclose(parsed.v_local_ha[-1], -4.0 / parsed.r_grid_bohr[-1], atol=1.0e-12)
+
+    # Auto-discovery must pick up .psp8.gz alongside .orb seamlessly
+    bm_d, um_d = discover_pp_orb_maps(psp_dir, required_species=(6,))
+    assert 6 in bm_d and 6 in um_d
+    assert um_d[6].l_max == 3
+
+
+def test_general_space_group_symmetry_and_kerker_grid_dfpt() -> None:
+    """Verify general space-group reduction across crystal classes and exact symmetry+Kerker DFPT parity."""
+    from generative_h.physics.symmetry import build_perturbation_symmetry_plan
+
+    # 1. Verify exact perturbation reduction ratios across 4 crystal classes
+    a_fcc = 5.0
+    st_fcc = CrystalStructure(
+        lattice=0.5 * a_fcc * np.array([[0, 1, 1], [1, 0, 1], [1, 1, 0]], dtype=np.float64),
+        atomic_numbers=np.array([82], dtype=np.int32),
+        cart_coords=np.zeros((1, 3), dtype=np.float64),
+    )
+    plan_fcc = build_perturbation_symmetry_plan(build_supercell(st_fcc, (2, 2, 2)).supercell, [0])
+    assert plan_fcc.n_total == 3 and plan_fcc.n_irreducible == 1 and plan_fcc.speedup_factor == 3.0
+
+    a_gr = 2.46
+    lat_gr = np.array([[a_gr, 0.0, 0.0], [0.5 * a_gr, 0.5 * np.sqrt(3.0) * a_gr, 0.0], [0.0, 0.0, 12.0]])
+    st_gr = CrystalStructure(
+        lattice=lat_gr,
+        atomic_numbers=np.array([6, 6], dtype=np.int32),
+        cart_coords=np.array([[0.0, 0.0, 0.0], (lat_gr[0] + lat_gr[1]) / 3.0]),
+    )
+    plan_gr = build_perturbation_symmetry_plan(build_supercell(st_gr, (2, 2, 1)).supercell, [0, 1])
+    assert plan_gr.n_total == 6 and plan_gr.n_irreducible == 2 and plan_gr.speedup_factor == 3.0
+
+    a_si = 5.43
+    st_si = CrystalStructure(
+        lattice=0.5 * a_si * np.array([[0, 1, 1], [1, 0, 1], [1, 1, 0]], dtype=np.float64),
+        atomic_numbers=np.array([14, 14], dtype=np.int32),
+        cart_coords=np.array([[0.0, 0.0, 0.0], [0.25 * a_si, 0.25 * a_si, 0.25 * a_si]]),
+    )
+    plan_si = build_perturbation_symmetry_plan(build_supercell(st_si, (2, 2, 2)).supercell, [0, 1])
+    assert plan_si.n_total == 6 and plan_si.n_irreducible == 1 and plan_si.speedup_factor == 6.0
+
+    st_c1 = CrystalStructure(
+        lattice=np.array([[4.1, 0.2, 0.0], [0.1, 4.5, 0.3], [0.0, 0.2, 5.0]]),
+        atomic_numbers=np.array([6, 14], dtype=np.int32),
+        cart_coords=np.array([[0.0, 0.0, 0.0], [1.2, 2.3, 1.7]]),
+    )
+    plan_c1 = build_perturbation_symmetry_plan(st_c1, [0, 1])
+    assert plan_c1.n_total == 6 and plan_c1.n_irreducible == 6
+
+    # 2. End-to-end DFPT A/B parity: symmetry + grid-space Kerker GMRES vs unsymmetrized H-space GMRES
+    c_orb = parse_abacus_orb(C_ORB_PATH)
+    c_upf = parse_upf_v2(C_UPF_PATH)
+    c_light_orb, c_light_upf = _make_synthetic_species(
+        c_orb, c_upf, z_num=6, element="C", z_valence=4.0, keep_shells=((0, 0), (1, 0))
+    )
+    bm = {6: c_light_orb}
+    um = {6: c_light_upf}
+    raw_g = build_periodic_graph(st_gr, cutoff=8.7, species_table=(6,))
+    # ecut_rho_ry=90 gives grid (18, 18, 72) commensurate with both A (0,0) and B (1/3,1/3) sublattices
+    dctx = build_differentiable_ks_context(
+        "gr_sym_dfpt", st_gr, raw_g, bm, um, species_table=(6,), cutoff_angstrom=8.7, ecut_rho_ry=90.0, kmesh=(4, 4, 1)
+    )
+    scf = run_differentiable_scf(dctx, bm, um, smearing_ev=0.15, tol_fock_ev=1.0e-8)
+
+    res_sym = compute_dft_ad_ifc_and_dh_jax(
+        dctx, bm, um, scf_result=scf, selected_atom_indices=[0, 1], smearing_ev=0.15, dfpt_gmres_tol=1.0e-8,
+        use_symmetry=True, use_grid_space_gmres=True, use_kerker_preconditioner=True,
+    )
+    res_raw = compute_dft_ad_ifc_and_dh_jax(
+        dctx, bm, um, scf_result=scf, selected_atom_indices=[0, 1], smearing_ev=0.15, dfpt_gmres_tol=1.0e-8,
+        use_symmetry=False, use_grid_space_gmres=False, use_kerker_preconditioner=False,
+    )
+    assert res_sym.symmetry_reduction_factor == 3.0
+    np.testing.assert_allclose(res_sym.ifc_selected_ev_ang2, res_raw.ifc_selected_ev_ang2, atol=1.0e-5)
+    np.testing.assert_allclose(res_sym.dh_onsite_ev_ang, res_raw.dh_onsite_ev_ang, atol=1.0e-5)
+    np.testing.assert_allclose(res_sym.dh_offsite_ev_ang, res_raw.dh_offsite_ev_ang, atol=1.0e-5)

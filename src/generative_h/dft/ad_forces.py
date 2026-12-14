@@ -904,6 +904,7 @@ class CompiledSmoothOrbitalBasisTable(eqx.Module):
     """`C^2`-smooth reduced radial spline table `u_{l,zeta}(r) = R_{l,zeta}(r) / r^l` for grid NAOs."""
 
     species_table: tuple[int, ...] = eqx.field(static=True)
+    shell_ls_by_sp: tuple[tuple[int, ...], ...] = eqx.field(static=True)
     lmax: int = eqx.field(static=True)
     d_orb: int = eqx.field(static=True)
     rcut_by_sp: Array
@@ -959,6 +960,7 @@ def compile_smooth_orbital_basis_table(
 
     return CompiledSmoothOrbitalBasisTable(
         species_table=sp_tuple,
+        shell_ls_by_sp=tuple(tuple(basis_map[z].shell_ls) for z in sp_tuple),
         lmax=lmax,
         d_orb=d_orb,
         rcut_by_sp=jnp.asarray(rcut_arr),
@@ -1574,7 +1576,7 @@ def build_differentiable_ks_context(
     ewald_ctx = compile_ewald_context(structure, upf_map, disp_margin_bohr=disp_margin_bohr)
     smooth_tbl = compile_smooth_orbital_basis_table(basis_map, sp_tuple)
 
-    target_pts = 2048 if otf_block_config is None else otf_block_config.target_block_points
+    target_pts = 256 if otf_block_config is None else otf_block_config.target_block_points
     (
         blk_grid_idx,
         blk_point_mask,
@@ -2258,7 +2260,7 @@ def _project_grid_potential_to_nao_from_phi_jax(
     return hon, hoff
 
 
-def _can_cache_phi_blocks(dctx: DifferentiableKSContext, max_bytes: int = 1_200_000_000) -> bool:
+def _can_cache_phi_blocks(dctx: DifferentiableKSContext, max_bytes: int = 2_000_000_000) -> bool:
     n_blk = int(dctx.blk_grid_idx.shape[0])
     n_pts = int(dctx.blk_grid_idx.shape[1])
     m_pad = int(dctx.blk_img_atom.shape[1])
@@ -2317,10 +2319,13 @@ def _jit_fock_from_rho_cached_phi(
 
 
 class _LinearizedDFPTCache(eqx.Module):
-    """Precomputed fixed-geometry Bloch eigenbasis, Daleckii-Krein kernel & grid orbitals for fast GMRES."""
+    """Precomputed fixed-geometry Bloch eigenbasis, occupied-subspace Daleckii-Krein kernel & grid orbitals."""
 
     w_evecs: Array  # (N_k, N_valid, N_valid) complex128 = L^{-H} @ U
-    k_rho: Array  # (N_k, N_valid, N_valid) float64 Daleckii-Krein kernel
+    w_evecs_occ: Array  # (N_k, N_valid, N_occ) complex128 occupied/partially-occupied slice
+    k_rho_half: Array  # (N_k, N_valid, N_occ) float64 half-weighted Daleckii-Krein kernel
+    df_de_occ: Array  # (N_k, N_occ) float64
+    f_occ: Array  # (N_k, N_valid) float64
     df_de: Array  # (N_k, N_valid) float64
     dos_tot: Array  # scalar float64
     n_full_0: Array  # (N1, N2, N3) float64 converged density
@@ -2329,7 +2334,7 @@ class _LinearizedDFPTCache(eqx.Module):
 
 
 @eqx.filter_jit
-def _build_linearized_dfpt_cache(
+def _build_linearized_dfpt_cache_full(
     dctx: DifferentiableKSContext,
     h_star: tuple[Array, Array],
     r0: Array,
@@ -2338,7 +2343,7 @@ def _build_linearized_dfpt_cache(
     phi_blocks: Array,
     smearing_ev: float = 0.02,
     spin_degeneracy: float = 2.0,
-) -> _LinearizedDFPTCache:
+) -> tuple[Array, Array, Array, Array, Array, Array, Array | None]:
     """Factorize Bloch `(H*, S0)` and evaluate primal `n_full_0` ONCE for all DFPT GMRES solves."""
     hk = assemble_bloch_jax(
         h_star[0],
@@ -2405,9 +2410,38 @@ def _build_linearized_dfpt_cache(
     )
     n_full_0 = _eval_grid_density_from_phi_jax(dctx, phi_blocks, r_on0, r_off0)
     _, rho_core_r = _eval_vloc_and_nlcc_jax(dctx, r0, dctx.lattice_angstrom)
+    return w_evecs, k_rho, f_occ, df_de, dos_tot, n_full_0, rho_core_r
+
+
+def _build_linearized_dfpt_cache(
+    dctx: DifferentiableKSContext,
+    h_star: tuple[Array, Array],
+    r0: Array,
+    s_on0: Array,
+    s_off0: Array,
+    phi_blocks: Array,
+    smearing_ev: float = 0.02,
+    spin_degeneracy: float = 2.0,
+) -> _LinearizedDFPTCache:
+    """Build occupied-subspace-compressed `_LinearizedDFPTCache` (exact to machine precision)."""
+    w_evecs, k_rho, f_occ, df_de, dos_tot, n_full_0, rho_core_r = _build_linearized_dfpt_cache_full(
+        dctx, h_star, r0, s_on0, s_off0, phi_blocks, smearing_ev, spin_degeneracy
+    )
+    f_np = np.asarray(f_occ)
+    df_np = np.asarray(df_de)
+    active_cols = np.where(np.any((f_np > 1.0e-12) | (np.abs(df_np) > 1.0e-14), axis=0))[0]
+    n_valid = int(w_evecs.shape[-1])
+    n_occ = int(active_cols[-1]) + 1 if len(active_cols) > 0 else n_valid
+    n_occ = max(1, min(n_occ, n_valid))
+
+    k_sub = k_rho[:, :, :n_occ]
+    k_half = k_sub.at[:, :n_occ, :].multiply(0.5)
     return _LinearizedDFPTCache(
         w_evecs=w_evecs,
-        k_rho=k_rho,
+        w_evecs_occ=w_evecs[:, :, :n_occ],
+        k_rho_half=k_half,
+        df_de_occ=df_de[:, :n_occ],
+        f_occ=f_occ,
         df_de=df_de,
         dos_tot=dos_tot,
         n_full_0=n_full_0,
@@ -2416,14 +2450,12 @@ def _build_linearized_dfpt_cache(
     )
 
 
-@eqx.filter_jit
-def _jit_linearized_dielectric_matvec(
+def _linearized_dn_from_dh_core(
     dctx: DifferentiableKSContext,
     cache: _LinearizedDFPTCache,
     dh: tuple[Array, Array],
-    xc_functional: XCFunctionalName = "PBE",
-) -> tuple[Array, Array]:
-    """Ultra-fast exact `(I - dF_Fock / dH) dh` reusing pre-factorized eigenbasis & grid orbitals."""
+) -> Array:
+    """Exact occupied-subspace Bloch susceptibility `dn = M(dH)` (`4 N_ao^2 N_occ` FLOPs)."""
     dh_k = assemble_bloch_jax(
         dh[0],
         dh[1],
@@ -2435,19 +2467,25 @@ def _jit_linearized_dielectric_matvec(
         valid_orb_indices=dctx.valid_orb_indices,
     )
     dh_k = 0.5 * (dh_k + jnp.conj(jnp.swapaxes(dh_k, -1, -2)))
-    w_ev = cache.w_evecs
-    w_ev_dag = jnp.conj(jnp.swapaxes(w_ev, -1, -2))
-    dh_eig = w_ev_dag @ dh_k @ w_ev
-    de_diag = jnp.real(jnp.diagonal(dh_eig, axis1=-2, axis2=-1))
-    num_mu = jnp.sum(dctx.k_weights[:, None] * (-cache.df_de) * de_diag)
+    w_all = cache.w_evecs
+    w_occ = cache.w_evecs_occ
+    w_all_dag = jnp.conj(jnp.swapaxes(w_all, -1, -2))
+    w_occ_dag = jnp.conj(jnp.swapaxes(w_occ, -1, -2))
+
+    # Occupied-subspace projection: O(N_ao^2 * N_occ) instead of O(N_ao^3)
+    t_occ = dh_k @ w_occ  # (N_k, N_ao, N_occ)
+    a_mat = w_all_dag @ t_occ  # (N_k, N_ao, N_occ)
+    n_occ = w_occ.shape[-1]
+    idx_occ = jnp.arange(n_occ)
+    de_diag = jnp.real(a_mat[:, idx_occ, idx_occ])
+    num_mu = jnp.sum(dctx.k_weights[:, None] * (-cache.df_de_occ) * de_diag)
     dmu = jnp.where(cache.dos_tot > 1.0e-20, num_mu / jnp.maximum(cache.dos_tot, 1.0e-20), 0.0)
 
-    idx = jnp.arange(dh_eig.shape[-1])
-    drho_eig = (cache.k_rho.astype(dh_eig.dtype) * dh_eig).at[:, idx, idx].add(
-        (-cache.df_de * dmu).astype(dh_eig.dtype)
+    b_half = (cache.k_rho_half.astype(a_mat.dtype) * a_mat).at[:, idx_occ, idx_occ].add(
+        (-0.5 * cache.df_de_occ * dmu).astype(a_mat.dtype)
     )
-    drho_ao = w_ev @ drho_eig @ w_ev_dag
-    drho_ao = 0.5 * (drho_ao + jnp.conj(jnp.swapaxes(drho_ao, -1, -2)))
+    drho_half = (w_all @ b_half) @ w_occ_dag
+    drho_ao = drho_half + jnp.conj(jnp.swapaxes(drho_half, -1, -2))
 
     dr_on, dr_off = bloch_to_real_space_density_jax(
         drho_ao,
@@ -2461,8 +2499,16 @@ def _jit_linearized_dielectric_matvec(
         d_orb=dctx.d_orb,
         valid_orb_indices=dctx.valid_orb_indices,
     )
-    dn_full = _eval_grid_density_from_phi_jax(dctx, cache.phi_blocks, dr_on, dr_off)
+    return _eval_grid_density_from_phi_jax(dctx, cache.phi_blocks, dr_on, dr_off)
 
+
+def _linearized_dv_from_dn_core(
+    dctx: DifferentiableKSContext,
+    cache: _LinearizedDFPTCache,
+    dn_full: Array,
+    xc_functional: XCFunctionalName = "PBE",
+) -> Array:
+    """Exact linearized Hartree + XC potential kernel `dv_Hxc = K_Hxc(dn)`."""
     lat_bohr = dctx.lattice_angstrom / BOHR_TO_ANGSTROM
     omega = jnp.abs(jnp.linalg.det(lat_bohr))
     n1, n2, n3 = dctx.grid_shape
@@ -2484,6 +2530,54 @@ def _jit_linearized_dielectric_matvec(
         return jax.grad(_e_hxc)(n_arr)
 
     _, dv_hxc = jax.jvp(_v_hxc_from_n, (cache.n_full_0,), (dn_full,))
+    return dv_hxc
+
+
+@eqx.filter_jit
+def _jit_linearized_dv_from_dh(
+    dctx: DifferentiableKSContext,
+    cache: _LinearizedDFPTCache,
+    dh: tuple[Array, Array],
+    xc_functional: XCFunctionalName = "PBE",
+) -> Array:
+    """Compute `K_Hxc(M(dH))` on the 3D FFT grid."""
+    dn = _linearized_dn_from_dh_core(dctx, cache, dh)
+    return _linearized_dv_from_dn_core(dctx, cache, dn, xc_functional)
+
+
+@eqx.filter_jit
+def _jit_linearized_grid_matvec(
+    dctx: DifferentiableKSContext,
+    cache: _LinearizedDFPTCache,
+    dv_in: Array,
+    xc_functional: XCFunctionalName = "PBE",
+) -> Array:
+    """Compact `N_grid`-dimensional exact DFPT operator `(I - K_Hxc M P) dv_in`."""
+    dh_tmp = _project_grid_potential_to_nao_from_phi_jax(dctx, cache.phi_blocks, dv_in)
+    dn_tmp = _linearized_dn_from_dh_core(dctx, cache, dh_tmp)
+    dv_out = _linearized_dv_from_dn_core(dctx, cache, dn_tmp, xc_functional)
+    return dv_in - dv_out
+
+
+@eqx.filter_jit
+def _jit_project_dv_to_dh(
+    dctx: DifferentiableKSContext,
+    cache: _LinearizedDFPTCache,
+    dv_in: Array,
+) -> tuple[Array, Array]:
+    """Project converged induced grid potential `dv_ind` back onto `(dH_on, dH_off)`."""
+    return _project_grid_potential_to_nao_from_phi_jax(dctx, cache.phi_blocks, dv_in)
+
+
+@eqx.filter_jit
+def _jit_linearized_dielectric_matvec(
+    dctx: DifferentiableKSContext,
+    cache: _LinearizedDFPTCache,
+    dh: tuple[Array, Array],
+    xc_functional: XCFunctionalName = "PBE",
+) -> tuple[Array, Array]:
+    """Ultra-fast exact `(I - dF_Fock / dH) dh` reusing occupied-subspace eigenbasis & grid orbitals."""
+    dv_hxc = _jit_linearized_dv_from_dh(dctx, cache, dh, xc_functional)
     jh_on, jh_off = _project_grid_potential_to_nao_from_phi_jax(dctx, cache.phi_blocks, dv_hxc)
     return dh[0] - jh_on, dh[1] - jh_off
 
@@ -2584,6 +2678,48 @@ class ADForceConstantResult:
     s_onsite: np.ndarray  # (N_nodes_pad, D, D)
     s_offsite: np.ndarray  # (N_edges_pad, D, D)
     ds_dd_offsite_ang_inv: np.ndarray  # (N_edges_pad, 3, D, D)
+    symmetry_reduction_factor: float = 1.0
+
+
+def _dctx_to_crystal_structure(dctx: DifferentiableKSContext) -> CrystalStructure:
+    """Reconstruct a `CrystalStructure` view from `dctx` for space-group symmetry analysis."""
+    return CrystalStructure(
+        lattice=np.asarray(dctx.lattice_angstrom, dtype=np.float64),
+        atomic_numbers=np.asarray(dctx.atomic_numbers_tuple, dtype=np.int32),
+        cart_coords=np.asarray(dctx.cart_coords_angstrom, dtype=np.float64)[: dctx.n_real_atoms],
+    )
+
+
+def _build_kerker_right_preconditioner_fn(
+    dctx: DifferentiableKSContext,
+    dos_tot_ev: float,
+):
+    """Analytic G-space Thomas-Fermi / Kerker preconditioner `M^{-1}(G) = G^2 / (G^2 + q_TF^2)`.
+
+    Returns a callable `(N_grid,) -> (N_grid,)` for metals (`dos_tot_ev > 1e-6`), or `None` for
+    insulators/semiconductors where no `G -> 0` metallic charge sloshing occurs.
+    """
+    if dos_tot_ev <= 1.0e-6:
+        return None
+    lat_bohr = np.asarray(dctx.lattice_angstrom, dtype=np.float64) / BOHR_TO_ANGSTROM
+    omega_bohr3 = abs(float(np.linalg.det(lat_bohr)))
+    dos_ha = float(dos_tot_ev) * HARTREE_TO_EV
+    q_tf2 = 4.0 * math.pi * dos_ha / max(omega_bohr3, 1.0e-12)
+    if q_tf2 <= 1.0e-8:
+        return None
+
+    n1, n2, n3 = dctx.grid_shape
+    g_cart = np.asarray(dctx.g_cart_masked, dtype=np.float64)
+    g2 = np.sum(g_cart * g_cart, axis=-1)
+    g2_r = g2[:, :, : n3 // 2 + 1]
+    kerker_r = np.where(g2_r > 1.0e-12, g2_r / (g2_r + q_tf2), 1.0)
+
+    def _apply_kerker(vec: np.ndarray) -> np.ndarray:
+        arr = vec.reshape((n1, n2, n3))
+        arr_g = np.fft.rfftn(arr)
+        return np.fft.irfftn(arr_g * kerker_r, s=(n1, n2, n3)).ravel()
+
+    return _apply_kerker
 
 
 def compute_dft_ad_ifc_and_dh_jax(
@@ -2599,8 +2735,22 @@ def compute_dft_ad_ifc_and_dh_jax(
     scf_max_iter: int = 55,
     dfpt_gmres_tol: float = 1.0e-7,
     dfpt_gmres_maxiter: int = 35,
+    use_symmetry: bool = True,
+    symprec: float = 1.0e-4,
+    use_grid_space_gmres: bool = True,
+    use_kerker_preconditioner: bool = True,
 ) -> ADForceConstantResult:
-    """Analytical Matrix-Free JAX-DFPT computing exact Force Constants `Phi` AND `dH_SCF / dR`."""
+    """Analytical Matrix-Free JAX-DFPT computing exact Force Constants `Phi` AND `dH_SCF / dR`.
+
+    Accelerations (all exact to machine/GMRES precision):
+    - General space-group symmetry reduction (`use_symmetry=True`) with Hamiltonian-invariance
+      self-verification guard, reducing `3 * N_sel` perturbations to the minimal irreducible basis
+      (e.g., 3x on fcc Pb and graphene, 6x on diamond Si) and reconstructing BOTH `Phi` and
+      `dH_SCF/dR` via exact orthogonal Cartesian + real-SH Wigner-D equivariance.
+    - Occupied-subspace Bloch susceptibility factorization (`4 N_ao^2 N_occ` FLOPs).
+    - Compact `N_grid`-dimensional induced-potential GMRES (`use_grid_space_gmres=True`) with
+      analytic G-space Thomas-Fermi/Kerker right-preconditioning for metals.
+    """
     scf = (
         run_differentiable_scf(
             dctx,
@@ -2643,18 +2793,71 @@ def compute_dft_ad_ifc_and_dh_jax(
             jnp.asarray(vec[n_on_flat:].reshape(shape_off)),
         )
 
-    if _can_cache_phi_blocks(dctx):
+    # General space-group perturbation reduction (verified against converged H_star)
+    sym_plan = None
+    sym_ep: list[np.ndarray] = []
+    sym_d: list[np.ndarray] = []
+    struct_view = _dctx_to_crystal_structure(dctx)
+    if use_symmetry and len(sel_atoms) > 0:
+        from generative_h.physics.symmetry import (
+            prepare_verified_symmetry_plan,
+            unfold_ifc_and_dh_by_symmetry,
+        )
+
+        sym_plan, sym_ep, sym_d = prepare_verified_symmetry_plan(
+            struct_view,
+            dctx.graph,
+            sel_atoms,
+            scf.h_onsite_ev,
+            scf.h_offsite_ev,
+            basis_map,
+            dctx.species_table,
+            symprec=symprec,
+            ham_tol_ev=max(1.0e-3, 100.0 * float(scf.max_fock_residual_ev)),
+        )
+        perts_to_solve = list(sym_plan.irreducible_perturbations)
+        sym_factor = float(sym_plan.speedup_factor)
+    else:
+        perts_to_solve = [(s_i, alpha) for s_i in range(len(sel_atoms)) for alpha in range(3)]
+        sym_factor = 1.0
+
+    use_cached = _can_cache_phi_blocks(dctx)
+    dfpt_cache: _LinearizedDFPTCache | None = None
+    grid_shape = dctx.grid_shape
+    n_grid_flat = int(np.prod(grid_shape))
+    kerker_fn = None
+
+    if use_cached:
         phi_blocks_0 = _precompute_block_phi_jax(dctx, r0, dctx.lattice_angstrom)
         dfpt_cache = _build_linearized_dfpt_cache(
             dctx, h_star, r0, s_on0, s_off0, phi_blocks_0, smearing_ev=smearing_ev
         )
+        if use_grid_space_gmres:
+            if use_kerker_preconditioner:
+                kerker_fn = _build_kerker_right_preconditioner_fn(dctx, float(dfpt_cache.dos_tot))
 
-        def _matvec_np(vec: np.ndarray) -> np.ndarray:
-            dh_pair = _unpack_h(vec)
-            out_on, out_off = _jit_linearized_dielectric_matvec(
-                dctx, dfpt_cache, dh_pair, xc_functional
+            def _grid_matvec_np(vec: np.ndarray) -> np.ndarray:
+                v_in = kerker_fn(vec) if kerker_fn is not None else vec
+                out_g = _jit_linearized_grid_matvec(
+                    dctx, dfpt_cache, jnp.asarray(v_in.reshape(grid_shape)), xc_functional
+                )
+                return np.array(out_g, dtype=np.float64, copy=True).ravel()
+
+            grid_lin_op = LinearOperator(
+                (n_grid_flat, n_grid_flat), matvec=_grid_matvec_np, dtype=np.float64
             )
-            return _pack_h(out_on, out_off)
+            lin_op = None
+        else:
+
+            def _matvec_np(vec: np.ndarray) -> np.ndarray:
+                dh_pair = _unpack_h(vec)
+                out_on, out_off = _jit_linearized_dielectric_matvec(
+                    dctx, dfpt_cache, dh_pair, xc_functional
+                )
+                return _pack_h(out_on, out_off)
+
+            lin_op = LinearOperator((n_tot_flat, n_tot_flat), matvec=_matvec_np, dtype=np.float64)
+            grid_lin_op = None
     else:
 
         def _matvec_np(vec: np.ndarray) -> np.ndarray:
@@ -2664,24 +2867,47 @@ def compute_dft_ad_ifc_and_dh_jax(
             )
             return _pack_h(out_on, out_off)
 
-    lin_op = LinearOperator((n_tot_flat, n_tot_flat), matvec=_matvec_np, dtype=np.float64)
+        lin_op = LinearOperator((n_tot_flat, n_tot_flat), matvec=_matvec_np, dtype=np.float64)
+        grid_lin_op = None
 
-    n_sel = len(sel_atoms)
-    ifc_sel = np.zeros((n_sel, 3, dctx.n_real_atoms, 3), dtype=np.float64)
-    dh_on_all = np.zeros((n_sel, 3, *shape_on), dtype=np.float64)
-    dh_off_all = np.zeros((n_sel, 3, *shape_off), dtype=np.float64)
+    n_irred = len(perts_to_solve)
+    ifc_irred = np.zeros((n_irred, dctx.n_real_atoms, 3), dtype=np.float64)
+    dh_on_irred = np.zeros((n_irred, *shape_on), dtype=np.float64)
+    dh_off_irred = np.zeros((n_irred, *shape_off), dtype=np.float64)
 
-    for s_i, atom_idx in enumerate(sel_atoms):
-        for alpha in range(3):
-            dr = jnp.zeros_like(r0).at[int(atom_idx), alpha].set(1.0)
-            rhs_on, rhs_off = _jit_fock_jvp_wrt_r(
-                dctx, h_star, r0, dr, xc_functional, smearing_ev
+    for ir_idx, (s_i, alpha) in enumerate(perts_to_solve):
+        atom_idx = int(sel_atoms[s_i])
+        dr = jnp.zeros_like(r0).at[atom_idx, alpha].set(1.0)
+        rhs_on, rhs_off = _jit_fock_jvp_wrt_r(dctx, h_star, r0, dr, xc_functional, smearing_ev)
+        if not (bool(jnp.all(jnp.isfinite(rhs_on))) and bool(jnp.all(jnp.isfinite(rhs_off)))):
+            raise FloatingPointError(
+                "Non-finite DFPT RHS encountered (verify overlap S(k) positive-definiteness and cutoff)."
             )
-            rhs_vec = _pack_h(rhs_on, rhs_off)
-            if not np.all(np.isfinite(rhs_vec)):
-                raise FloatingPointError(
-                    "Non-finite DFPT RHS encountered (verify overlap S(k) positive-definiteness and cutoff)."
+
+        if grid_lin_op is not None and dfpt_cache is not None:
+            dv_rhs = np.array(
+                _jit_linearized_dv_from_dh(dctx, dfpt_cache, (rhs_on, rhs_off), xc_functional),
+                dtype=np.float64,
+                copy=True,
+            ).ravel()
+            if float(np.linalg.norm(dv_rhs)) < 1.0e-15:
+                dh_star = (rhs_on, rhs_off)
+            else:
+                y_sol, _info = gmres(
+                    grid_lin_op,
+                    dv_rhs,
+                    rtol=dfpt_gmres_tol,
+                    atol=dfpt_gmres_tol,
+                    maxiter=dfpt_gmres_maxiter,
                 )
+                dv_ind = kerker_fn(y_sol) if kerker_fn is not None else y_sol
+                dh_ind_on, dh_ind_off = _jit_project_dv_to_dh(
+                    dctx, dfpt_cache, jnp.asarray(dv_ind.reshape(grid_shape))
+                )
+                dh_star = (rhs_on + dh_ind_on, rhs_off + dh_ind_off)
+        else:
+            assert lin_op is not None
+            rhs_vec = _pack_h(rhs_on, rhs_off)
             if float(np.linalg.norm(rhs_vec)) < 1.0e-15:
                 dh_star = (jnp.zeros_like(h_star[0]), jnp.zeros_like(h_star[1]))
             else:
@@ -2693,12 +2919,29 @@ def compute_dft_ad_ifc_and_dh_jax(
                     maxiter=dfpt_gmres_maxiter,
                 )
                 dh_star = _unpack_h(sol_vec)
-            d_grad = _jit_grad_jvp_wrt_hr(
-                dctx, h_star, r0, dh_star, dr, xc_functional, smearing_ev
-            )
-            ifc_sel[s_i, alpha] = np.asarray(d_grad)
-            dh_on_all[s_i, alpha] = np.asarray(dh_star[0])
-            dh_off_all[s_i, alpha] = np.asarray(dh_star[1])
+
+        d_grad = _jit_grad_jvp_wrt_hr(dctx, h_star, r0, dh_star, dr, xc_functional, smearing_ev)
+        ifc_irred[ir_idx] = np.asarray(d_grad)
+        dh_on_irred[ir_idx] = np.asarray(dh_star[0])
+        dh_off_irred[ir_idx] = np.asarray(dh_star[1])
+
+    if sym_plan is not None:
+        ifc_sel, dh_on_all, dh_off_all = unfold_ifc_and_dh_by_symmetry(
+            sym_plan,
+            struct_view,
+            dctx.graph,
+            ifc_irred,
+            dh_on_irred,
+            dh_off_irred,
+            edge_perms=sym_ep,
+            d_per_species=sym_d,
+            species_table=dctx.species_table,
+        )
+    else:
+        n_sel = len(sel_atoms)
+        ifc_sel = ifc_irred.reshape((n_sel, 3, dctx.n_real_atoms, 3))
+        dh_on_all = dh_on_irred.reshape((n_sel, 3, *shape_on))
+        dh_off_all = dh_off_irred.reshape((n_sel, 3, *shape_off))
 
     return ADForceConstantResult(
         mode="dft_ad",
@@ -2714,6 +2957,7 @@ def compute_dft_ad_ifc_and_dh_jax(
         s_onsite=np.asarray(s_on0),
         s_offsite=np.asarray(s_off0),
         ds_dd_offsite_ang_inv=np.asarray(ds_dd),
+        symmetry_reduction_factor=sym_factor,
     )
 
 
@@ -2850,6 +3094,8 @@ def compute_ml_variational_ifc_and_dh_jax(
     include_fock_residual_correction: bool = False,
     fock_residual_fd_step_ang: float = 5.0e-4,
     jvp_batch_size: int = 1,
+    use_symmetry: bool = True,
+    symprec: float = 1.0e-4,
 ) -> ADForceConstantResult:
     """SCF-Free Variational Kohn-Sham Force Constants & `dH_theta/dR` from a trained `GenerativeHModel`.
 
@@ -2882,40 +3128,86 @@ def compute_ml_variational_ifc_and_dh_jax(
     hon0_np = np.asarray(hon0_j)
     hoff0_np = np.asarray(hoff0_j)
 
-    n_sel = len(sel_atoms)
-    ifc_sel = np.zeros((n_sel, 3, dctx.n_real_atoms, 3), dtype=np.float64)
-    dh_on_all = np.zeros((n_sel, 3, *hon0_np.shape), dtype=np.float64)
-    dh_off_all = np.zeros((n_sel, 3, *hoff0_np.shape), dtype=np.float64)
+    sym_plan = None
+    sym_ep: list[np.ndarray] = []
+    sym_d: list[np.ndarray] = []
+    struct_view = _dctx_to_crystal_structure(dctx)
+    if use_symmetry and len(sel_atoms) > 0:
+        from generative_h.physics.symmetry import (
+            prepare_verified_symmetry_plan,
+            unfold_ifc_and_dh_by_symmetry,
+        )
+
+        sym_plan, sym_ep, sym_d = prepare_verified_symmetry_plan(
+            struct_view,
+            dctx.graph,
+            sel_atoms,
+            hon0_np,
+            hoff0_np,
+            None,
+            dctx.species_table,
+            shell_ls_by_sp=dctx.smooth_basis_table.shell_ls_by_sp,
+            symprec=symprec,
+            ham_tol_ev=1.0e-3,
+        )
+        perts_to_solve = list(sym_plan.irreducible_perturbations)
+        sym_factor = float(sym_plan.speedup_factor)
+    else:
+        perts_to_solve = [(s_i, alpha) for s_i in range(len(sel_atoms)) for alpha in range(3)]
+        sym_factor = 1.0
+
+    n_irred = len(perts_to_solve)
+    ifc_irred = np.zeros((n_irred, dctx.n_real_atoms, 3), dtype=np.float64)
+    dh_on_irred = np.zeros((n_irred, *hon0_np.shape), dtype=np.float64)
+    dh_off_irred = np.zeros((n_irred, *hoff0_np.shape), dtype=np.float64)
 
     r0 = dctx.cart_coords_angstrom
     if not include_fock_residual_correction:
-        for s_i, atom_idx in enumerate(sel_atoms):
-            for alpha in range(3):
-                dr = jnp.zeros_like(r0).at[int(atom_idx), alpha].set(1.0)
-                dg, dhon, dhoff = _jit_ml_single_jvp(
-                    dctx, model, dr, xc_functional, smearing_ev, False
-                )
-                ifc_sel[s_i, alpha] = np.asarray(dg)
-                dh_on_all[s_i, alpha] = np.asarray(dhon)
-                dh_off_all[s_i, alpha] = np.asarray(dhoff)
+        for ir_idx, (s_i, alpha) in enumerate(perts_to_solve):
+            atom_idx = int(sel_atoms[s_i])
+            dr = jnp.zeros_like(r0).at[atom_idx, alpha].set(1.0)
+            dg, dhon, dhoff = _jit_ml_single_jvp(
+                dctx, model, dr, xc_functional, smearing_ev, False
+            )
+            ifc_irred[ir_idx] = np.asarray(dg)
+            dh_on_irred[ir_idx] = np.asarray(dhon)
+            dh_off_irred[ir_idx] = np.asarray(dhoff)
     else:
         eps = float(fock_residual_fd_step_ang)
-        for s_i, atom_idx in enumerate(sel_atoms):
-            for alpha in range(3):
-                dr = jnp.zeros_like(r0).at[int(atom_idx), alpha].set(1.0)
-                gp = _jit_ml_grad_at_coords(
-                    dctx, model, r0 + eps * dr, xc_functional, smearing_ev, True
-                )
-                gm = _jit_ml_grad_at_coords(
-                    dctx, model, r0 - eps * dr, xc_functional, smearing_ev, True
-                )
-                dhon, dhoff = _jit_model_single_jvp(
-                    model, dctx.graph, r0, dctx.lattice_angstrom, dctx.cutoff_angstrom, dr
-                )
-                d_ctx = dctx.d_orb
-                ifc_sel[s_i, alpha] = (np.asarray(gp) - np.asarray(gm)) / (2.0 * eps)
-                dh_on_all[s_i, alpha] = np.asarray(dhon[:, :d_ctx, :d_ctx])
-                dh_off_all[s_i, alpha] = np.asarray(dhoff[:, :d_ctx, :d_ctx])
+        d_ctx = dctx.d_orb
+        for ir_idx, (s_i, alpha) in enumerate(perts_to_solve):
+            atom_idx = int(sel_atoms[s_i])
+            dr = jnp.zeros_like(r0).at[atom_idx, alpha].set(1.0)
+            gp = _jit_ml_grad_at_coords(
+                dctx, model, r0 + eps * dr, xc_functional, smearing_ev, True
+            )
+            gm = _jit_ml_grad_at_coords(
+                dctx, model, r0 - eps * dr, xc_functional, smearing_ev, True
+            )
+            dhon, dhoff = _jit_model_single_jvp(
+                model, dctx.graph, r0, dctx.lattice_angstrom, dctx.cutoff_angstrom, dr
+            )
+            ifc_irred[ir_idx] = (np.asarray(gp) - np.asarray(gm)) / (2.0 * eps)
+            dh_on_irred[ir_idx] = np.asarray(dhon[:, :d_ctx, :d_ctx])
+            dh_off_irred[ir_idx] = np.asarray(dhoff[:, :d_ctx, :d_ctx])
+
+    if sym_plan is not None:
+        ifc_sel, dh_on_all, dh_off_all = unfold_ifc_and_dh_by_symmetry(
+            sym_plan,
+            struct_view,
+            dctx.graph,
+            ifc_irred,
+            dh_on_irred,
+            dh_off_irred,
+            edge_perms=sym_ep,
+            d_per_species=sym_d,
+            species_table=dctx.species_table,
+        )
+    else:
+        n_sel = len(sel_atoms)
+        ifc_sel = ifc_irred.reshape((n_sel, 3, dctx.n_real_atoms, 3))
+        dh_on_all = dh_on_irred.reshape((n_sel, 3, *hon0_np.shape))
+        dh_off_all = dh_off_irred.reshape((n_sel, 3, *hoff0_np.shape))
 
     s_on, s_off, ds_dd = compute_overlap_and_pair_grad_jax(
         dctx.one_e_ctx, dctx.cart_coords_angstrom, dctx.lattice_angstrom
@@ -2934,6 +3226,7 @@ def compute_ml_variational_ifc_and_dh_jax(
         s_onsite=np.asarray(s_on),
         s_offsite=np.asarray(s_off),
         ds_dd_offsite_ang_inv=np.asarray(ds_dd),
+        symmetry_reduction_factor=sym_factor,
     )
 
 
