@@ -1719,6 +1719,7 @@ def _eval_dynamic_otf_grid_density_jax(
     n2_i, n3_i = int(n2), int(n3)
     n23_i = n2_i * n3_i
 
+    @jax.checkpoint
     def _scan_block(
         n_acc: Array,
         xs: tuple[Array, Array, Array, Array, Array, Array, Array, Array, Array],
