@@ -10,6 +10,7 @@ top-level `eqx.filter_jit`), and `O(N_prim)` translational JVP reduction.
 
 from __future__ import annotations
 
+import hashlib
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -25,10 +26,14 @@ from scipy.sparse.linalg import LinearOperator, gmres
 from scipy.special import erf, spherical_jn
 
 from generative_h.dft.density_matrix import (
+    SmearingType,
+    _find_fermi_level_bisection,
     assemble_bloch_jax,
     bloch_to_real_space_density_jax,
     build_valid_orbital_indices,
     make_monkhorst_pack_kmesh,
+    normalize_smearing_type,
+    smearing_occ_deriv_entropy_jax,
 )
 from generative_h.dft.integrals import (
     _YLM_ALPHA_CACHE,
@@ -200,7 +205,22 @@ def _compile_two_center_pair_table(
     cache_tag: tuple | None = None,
 ) -> _TwoCenterPairTable:
     if cache_tag is not None:
-        full_tag = (*cache_tag, ls_a, ls_b, bool(kinetic), round(float(rcut_sum_bohr), 8), round(float(dr_table), 6))
+        h_a = hashlib.blake2b(digest_size=12)
+        for arr in fk_a:
+            h_a.update(np.ascontiguousarray(arr, dtype=np.float64).tobytes())
+        h_b = hashlib.blake2b(digest_size=12)
+        for arr in fk_b:
+            h_b.update(np.ascontiguousarray(arr, dtype=np.float64).tobytes())
+        full_tag = (
+            *cache_tag,
+            ls_a,
+            ls_b,
+            bool(kinetic),
+            round(float(rcut_sum_bohr), 8),
+            round(float(dr_table), 6),
+            h_a.digest(),
+            h_b.digest(),
+        )
         if full_tag in _TWO_CENTER_TABLE_CACHE:
             return _TWO_CENTER_TABLE_CACHE[full_tag]
     da = sum(2 * l + 1 for l in ls_a)
@@ -1013,22 +1033,14 @@ def _find_fermi_level_bisection_jax(
     n_electrons: float,
     kt: Array,
     spin_degeneracy: float,
+    smearing_type: SmearingType = "fd",
 ) -> Array:
-    lo = jnp.min(eigvals) - 30.0 * kt - 5.0
-    hi = jnp.max(eigvals) + 30.0 * kt + 5.0
-
-    def _body(_i: int, bounds: tuple[Array, Array]) -> tuple[Array, Array]:
-        low, high = bounds
-        mid = 0.5 * (low + high)
-        occ = spin_degeneracy * jax.nn.sigmoid((mid - eigvals) / kt)
-        ne_mid = jnp.sum(k_weights[:, None] * occ)
-        return (jnp.where(ne_mid < n_electrons, mid, low), jnp.where(ne_mid >= n_electrons, mid, high))
-
-    lo_f, hi_f = jax.lax.fori_loop(0, 64, _body, (lo, hi))
-    return 0.5 * (lo_f + hi_f)
+    return _find_fermi_level_bisection(
+        eigvals, k_weights, n_electrons, kt, spin_degeneracy, smearing_type
+    )
 
 
-@partial(jax.custom_jvp, nondiff_argnums=(3, 4, 5))
+@partial(jax.custom_jvp, nondiff_argnums=(3, 4, 5, 6))
 def _ortho_rho_and_ew_jvp_boundary(
     h_re: Array,
     h_im: Array,
@@ -1036,13 +1048,17 @@ def _ortho_rho_and_ew_jvp_boundary(
     n_electrons: float,
     smearing_ev: float,
     spin_degeneracy: float,
+    smearing_type: SmearingType = "fd",
 ) -> tuple[Array, Array, Array, Array, Array]:
     h_mat = 0.5 * ((h_re + jnp.swapaxes(h_re, -1, -2)) + 1.0j * (h_im - jnp.swapaxes(h_im, -1, -2)))
     eigvals, evecs = jax.vmap(jnp.linalg.eigh)(h_mat)
     kt = jnp.asarray(smearing_ev, dtype=eigvals.dtype)
-    mu = _find_fermi_level_bisection_jax(eigvals, k_weights, n_electrons, kt, spin_degeneracy)
-    p = jax.nn.sigmoid((mu - eigvals) / kt)
-    f_occ = spin_degeneracy * p
+    mu = _find_fermi_level_bisection_jax(
+        eigvals, k_weights, n_electrons, kt, spin_degeneracy, smearing_type
+    )
+    f_occ, _, _ = smearing_occ_deriv_entropy_jax(
+        eigvals, mu, kt, spin_degeneracy, smearing_type
+    )
     ew_occ = f_occ * eigvals
 
     rho = jnp.einsum("kmn,kn,kln->kml", evecs, f_occ.astype(evecs.dtype), jnp.conj(evecs))
@@ -1057,6 +1073,7 @@ def _ortho_rho_and_ew_jvp_rule(
     n_electrons: float,
     smearing_ev: float,
     spin_degeneracy: float,
+    smearing_type: SmearingType,
     primals: tuple[Array, Array, Array],
     tangents: tuple[Array, Array, Array],
 ):
@@ -1068,9 +1085,12 @@ def _ortho_rho_and_ew_jvp_rule(
     )
     eigvals, evecs = jax.vmap(jnp.linalg.eigh)(h_mat)
     kt = jnp.asarray(smearing_ev, dtype=eigvals.dtype)
-    mu = _find_fermi_level_bisection_jax(eigvals, k_weights, n_electrons, kt, spin_degeneracy)
-    p = jax.nn.sigmoid((mu - eigvals) / kt)
-    f_occ = spin_degeneracy * p
+    mu = _find_fermi_level_bisection_jax(
+        eigvals, k_weights, n_electrons, kt, spin_degeneracy, smearing_type
+    )
+    f_occ, df_de, _ = smearing_occ_deriv_entropy_jax(
+        eigvals, mu, kt, spin_degeneracy, smearing_type
+    )
     ew_occ = f_occ * eigvals
 
     rho = jnp.einsum("kmn,kn,kln->kml", evecs, f_occ.astype(evecs.dtype), jnp.conj(evecs))
@@ -1079,13 +1099,13 @@ def _ortho_rho_and_ew_jvp_rule(
     ew = 0.5 * (ew + jnp.conj(jnp.swapaxes(ew, -1, -2)))
     primal_out = (jnp.real(rho), jnp.imag(rho), jnp.real(ew), jnp.imag(ew), mu)
 
-    df_de = -(spin_degeneracy / kt) * p * (1.0 - p)
     dh_eig = jnp.einsum("kmn,kml,klp->knp", jnp.conj(evecs), dh_mat, evecs)
     de_diag = jnp.real(jnp.diagonal(dh_eig, axis1=-2, axis2=-1))
 
     dos_tot = jnp.sum(k_weights[:, None] * (-df_de))
     num_mu = jnp.sum(k_weights[:, None] * (-df_de) * de_diag) - jnp.sum(dk_w[:, None] * f_occ)
-    dmu = jnp.where(dos_tot > 1.0e-20, num_mu / jnp.maximum(dos_tot, 1.0e-20), 0.0)
+    safe_dos = jnp.where(jnp.abs(dos_tot) > 1.0e-20, dos_tot, 1.0)
+    dmu = jnp.where(jnp.abs(dos_tot) > 1.0e-20, num_mu / safe_dos, 0.0)
 
     de_mat = eigvals[:, :, None] - eigvals[:, None, :]
     near = jnp.abs(de_mat) < (1.0e-6 * kt)
@@ -1136,8 +1156,10 @@ def solve_realspace_rho_and_ew_jax(
     n_electrons: float,
     smearing_ev: float = 0.02,
     spin_degeneracy: float = 2.0,
+    smearing_type: SmearingType = "fd",
 ) -> tuple[Array, Array, Array, Array, Array]:
     """Solve `(H(k), S(k))` for real-space `(rho_on, rho_off, ew_on, ew_off, mu)` with dynamic `S(R)`."""
+    sm_type = normalize_smearing_type(smearing_type)
     hk = assemble_bloch_jax(
         h_onsite,
         h_offsite,
@@ -1174,6 +1196,7 @@ def solve_realspace_rho_and_ew_jax(
         float(n_electrons),
         float(smearing_ev),
         float(spin_degeneracy),
+        sm_type,
     )
     rho_ao = w_dag @ (r_re + 1.0j * r_im) @ w_k
     ew_ao = w_dag @ (ew_re + 1.0j * ew_im) @ w_k
@@ -1843,6 +1866,7 @@ def _jit_rho_from_h(
     s_on: Array,
     s_off: Array,
     smearing_ev: float = 0.02,
+    smearing_type: SmearingType = "fd",
 ) -> tuple[Array, Array, Array]:
     r_on, r_off, _, _, mu_v = solve_realspace_rho_and_ew_jax(
         hon,
@@ -1860,6 +1884,7 @@ def _jit_rho_from_h(
         dctx.valid_orb_indices,
         n_electrons=dctx.n_electrons,
         smearing_ev=smearing_ev,
+        smearing_type=smearing_type,
     )
     return r_on, r_off, mu_v
 
@@ -1872,6 +1897,7 @@ def evaluate_coord_fock_map_jax(
     *,
     xc_functional: XCFunctionalName = "PBE",
     smearing_ev: float = 0.02,
+    smearing_type: SmearingType = "fd",
 ) -> tuple[Array, Array, Array]:
     """Self-consistent Fock operator `(H_in, R) -> (E_tot, H_out_on, H_out_off)` differentiable in `(H, R)`."""
     lat_ang = dctx.lattice_angstrom
@@ -1894,6 +1920,7 @@ def evaluate_coord_fock_map_jax(
         dctx.valid_orb_indices,
         n_electrons=dctx.n_electrons,
         smearing_ev=smearing_ev,
+        smearing_type=smearing_type,
     )
     return _jit_fock_from_rho(dctx, rho_on, rho_off, coords_angstrom, h1e_on, h1e_off, xc_functional)
 
@@ -1906,6 +1933,7 @@ def _negative_force_hf_pulay_jax(
     *,
     xc_functional: XCFunctionalName = "PBE",
     smearing_ev: float = 0.02,
+    smearing_type: SmearingType = "fd",
 ) -> tuple[Array, Array]:
     """Exact Hellmann-Feynman + Pulay energy gradient `G(H, R) = dF_KS/dR = -Forces` (`(N_real, 3)`)."""
     lat_ang = dctx.lattice_angstrom
@@ -1937,6 +1965,7 @@ def _negative_force_hf_pulay_jax(
         dctx.valid_orb_indices,
         n_electrons=dctx.n_electrons,
         smearing_ev=smearing_ev,
+        smearing_type=smearing_type,
     )
 
     def _geom_proxy(r_coords: Array, r_on_fixed: Array, r_off_fixed: Array, ew_off_fixed: Array) -> tuple[Array, Array]:
@@ -1968,9 +1997,16 @@ def _jit_neg_force_and_energy(
     coords: Array,
     xc_functional: XCFunctionalName = "PBE",
     smearing_ev: float = 0.02,
+    smearing_type: SmearingType = "fd",
 ) -> tuple[Array, Array]:
     return _negative_force_hf_pulay_jax(
-        dctx, h_onsite_ev, h_offsite_ev, coords, xc_functional=xc_functional, smearing_ev=smearing_ev
+        dctx,
+        h_onsite_ev,
+        h_offsite_ev,
+        coords,
+        xc_functional=xc_functional,
+        smearing_ev=smearing_ev,
+        smearing_type=smearing_type,
     )
 
 
@@ -1982,11 +2018,13 @@ def compute_ks_forces_jax(
     coords_angstrom: Array | None = None,
     xc_functional: XCFunctionalName = "PBE",
     smearing_ev: float = 0.02,
+    smearing_type: SmearingType = "fd",
 ) -> tuple[Array, Array]:
     """Compute `(total_energy_ev, forces_ev_per_angstrom)` (`(N_real, 3)`) via exact HF + Pulay AD."""
+    sm_type = normalize_smearing_type(smearing_type)
     coords = dctx.cart_coords_angstrom if coords_angstrom is None else coords_angstrom
     grad_r, e_tot = _jit_neg_force_and_energy(
-        dctx, h_onsite_ev, h_offsite_ev, coords, xc_functional, smearing_ev
+        dctx, h_onsite_ev, h_offsite_ev, coords, xc_functional, smearing_ev, sm_type
     )
     return e_tot, -grad_r
 
@@ -1999,12 +2037,14 @@ def run_differentiable_scf(
     coords_angstrom: Array | None = None,
     xc_functional: XCFunctionalName = "PBE",
     smearing_ev: float = 0.02,
+    smearing_type: SmearingType = "fd",
     max_iter: int = 50,
     mix_beta: float = 0.35,
     diis_history: int = 6,
     tol_fock_ev: float = 1.0e-5,
 ) -> SCFResult:
     """Pulay-DIIS SCF reusing single-compiled top-level PyTree XLA kernels across any geometry."""
+    sm_type = normalize_smearing_type(smearing_type)
     coords = dctx.cart_coords_angstrom if coords_angstrom is None else coords_angstrom
     s_on, s_off, h1_on, h1_off = compute_one_electron_matrices_jax(
         dctx.one_e_ctx, coords, dctx.lattice_angstrom
@@ -2059,7 +2099,9 @@ def run_differentiable_scf(
     it_done = 0
     for it in range(1, max_iter + 1):
         it_done = it
-        rho_on_out, rho_off_out, mu_j = _jit_rho_from_h(dctx, h_on, h_off, s_on, s_off, smearing_ev)
+        rho_on_out, rho_off_out, mu_j = _jit_rho_from_h(
+            dctx, h_on, h_off, s_on, s_off, smearing_ev, sm_type
+        )
         mu_val = float(mu_j)
         e_tot, h_on_new, h_off_new = _eval_fock(rho_on_out, rho_off_out)
 
@@ -2357,6 +2399,7 @@ def _build_linearized_dfpt_cache_full(
     phi_blocks: Array,
     smearing_ev: float = 0.02,
     spin_degeneracy: float = 2.0,
+    smearing_type: SmearingType = "fd",
 ) -> tuple[Array, Array, Array, Array, Array, Array, Array | None]:
     """Factorize Bloch `(H*, S0)` and evaluate primal `n_full_0` ONCE for all DFPT GMRES solves."""
     hk = assemble_bloch_jax(
@@ -2391,11 +2434,11 @@ def _build_linearized_dfpt_cache_full(
     eigvals, evecs = jax.vmap(jnp.linalg.eigh)(h_ortho)
     kt = jnp.asarray(smearing_ev, dtype=eigvals.dtype)
     mu = _find_fermi_level_bisection_jax(
-        eigvals, dctx.k_weights, float(dctx.n_electrons), kt, float(spin_degeneracy)
+        eigvals, dctx.k_weights, float(dctx.n_electrons), kt, float(spin_degeneracy), smearing_type
     )
-    p = jax.nn.sigmoid((mu - eigvals) / kt)
-    f_occ = spin_degeneracy * p
-    df_de = -(spin_degeneracy / kt) * p * (1.0 - p)
+    f_occ, df_de, _ = smearing_occ_deriv_entropy_jax(
+        eigvals, mu, kt, float(spin_degeneracy), smearing_type
+    )
     dos_tot = jnp.sum(dctx.k_weights[:, None] * (-df_de))
 
     de_mat = eigvals[:, :, None] - eigvals[:, None, :]
@@ -2436,14 +2479,17 @@ def _build_linearized_dfpt_cache(
     phi_blocks: Array,
     smearing_ev: float = 0.02,
     spin_degeneracy: float = 2.0,
+    smearing_type: SmearingType = "fd",
 ) -> _LinearizedDFPTCache:
     """Build occupied-subspace-compressed `_LinearizedDFPTCache` (exact to machine precision)."""
+    sm_type = normalize_smearing_type(smearing_type)
     w_evecs, k_rho, f_occ, df_de, dos_tot, n_full_0, rho_core_r = _build_linearized_dfpt_cache_full(
-        dctx, h_star, r0, s_on0, s_off0, phi_blocks, smearing_ev, spin_degeneracy
+        dctx, h_star, r0, s_on0, s_off0, phi_blocks, smearing_ev, spin_degeneracy, sm_type
     )
     f_np = np.asarray(f_occ)
     df_np = np.asarray(df_de)
-    active_cols = np.where(np.any((f_np > 1.0e-12) | (np.abs(df_np) > 1.0e-14), axis=0))[0]
+    # Include |f_np| > 1e-12 so negative MP1 occupation wings above E_F are never truncated.
+    active_cols = np.where(np.any((np.abs(f_np) > 1.0e-12) | (np.abs(df_np) > 1.0e-14), axis=0))[0]
     n_valid = int(w_evecs.shape[-1])
     n_occ = int(active_cols[-1]) + 1 if len(active_cols) > 0 else n_valid
     n_occ = max(1, min(n_occ, n_valid))
@@ -2493,7 +2539,8 @@ def _linearized_dn_from_dh_core(
     idx_occ = jnp.arange(n_occ)
     de_diag = jnp.real(a_mat[:, idx_occ, idx_occ])
     num_mu = jnp.sum(dctx.k_weights[:, None] * (-cache.df_de_occ) * de_diag)
-    dmu = jnp.where(cache.dos_tot > 1.0e-20, num_mu / jnp.maximum(cache.dos_tot, 1.0e-20), 0.0)
+    safe_dos = jnp.where(jnp.abs(cache.dos_tot) > 1.0e-20, cache.dos_tot, 1.0)
+    dmu = jnp.where(jnp.abs(cache.dos_tot) > 1.0e-20, num_mu / safe_dos, 0.0)
 
     b_half = (cache.k_rho_half.astype(a_mat.dtype) * a_mat).at[:, idx_occ, idx_occ].add(
         (-0.5 * cache.df_de_occ * dmu).astype(a_mat.dtype)
@@ -2604,10 +2651,17 @@ def _jit_fock_jvp_wrt_r(
     dr: Array,
     xc_functional: XCFunctionalName = "PBE",
     smearing_ev: float = 0.02,
+    smearing_type: SmearingType = "fd",
 ) -> tuple[Array, Array]:
     def _fn(c: Array) -> tuple[Array, Array]:
         _, hon, hoff = evaluate_coord_fock_map_jax(
-            dctx, h_star[0], h_star[1], c, xc_functional=xc_functional, smearing_ev=smearing_ev
+            dctx,
+            h_star[0],
+            h_star[1],
+            c,
+            xc_functional=xc_functional,
+            smearing_ev=smearing_ev,
+            smearing_type=smearing_type,
         )
         return hon, hoff
 
@@ -2627,6 +2681,7 @@ def _jit_dielectric_matvec_h(
     dh: tuple[Array, Array],
     xc_functional: XCFunctionalName = "PBE",
     smearing_ev: float = 0.02,
+    smearing_type: SmearingType = "fd",
 ) -> tuple[Array, Array]:
     """Fast fixed-geometry dielectric response `(I - dF_Fock / dH) dh` reusing static `(S_0, H_{1e,0})`."""
 
@@ -2647,6 +2702,7 @@ def _jit_dielectric_matvec_h(
             dctx.valid_orb_indices,
             n_electrons=dctx.n_electrons,
             smearing_ev=smearing_ev,
+            smearing_type=smearing_type,
         )
         _, hon, hoff = _jit_fock_from_rho(dctx, r_on, r_off, r0, h1_on0, h1_off0, xc_functional)
         return hon, hoff
@@ -2664,10 +2720,17 @@ def _jit_grad_jvp_wrt_hr(
     dr: Array,
     xc_functional: XCFunctionalName = "PBE",
     smearing_ev: float = 0.02,
+    smearing_type: SmearingType = "fd",
 ) -> Array:
     def _grad_fn(hp: tuple[Array, Array], c: Array) -> Array:
         g_r, _ = _negative_force_hf_pulay_jax(
-            dctx, hp[0], hp[1], c, xc_functional=xc_functional, smearing_ev=smearing_ev
+            dctx,
+            hp[0],
+            hp[1],
+            c,
+            xc_functional=xc_functional,
+            smearing_ev=smearing_ev,
+            smearing_type=smearing_type,
         )
         return g_r
 
@@ -2731,7 +2794,7 @@ def _build_kerker_right_preconditioner_fn(
     def _apply_kerker(vec: np.ndarray) -> np.ndarray:
         arr = vec.reshape((n1, n2, n3))
         arr_g = np.fft.rfftn(arr)
-        return np.fft.irfftn(arr_g * kerker_r, s=(n1, n2, n3)).ravel()
+        return np.fft.irfftn(arr_g * kerker_r, s=(n1, n2, n3), axes=(0, 1, 2)).ravel()
 
     return _apply_kerker
 
@@ -2745,6 +2808,7 @@ def compute_dft_ad_ifc_and_dh_jax(
     selected_atom_indices: Sequence[int] | None = None,
     xc_functional: XCFunctionalName = "PBE",
     smearing_ev: float = 0.02,
+    smearing_type: SmearingType = "fd",
     scf_tol_fock_ev: float = 1.0e-6,
     scf_max_iter: int = 55,
     dfpt_gmres_tol: float = 1.0e-7,
@@ -2765,6 +2829,7 @@ def compute_dft_ad_ifc_and_dh_jax(
     - Compact `N_grid`-dimensional induced-potential GMRES (`use_grid_space_gmres=True`) with
       analytic G-space Thomas-Fermi/Kerker right-preconditioning for metals.
     """
+    sm_type = normalize_smearing_type(smearing_type)
     scf = (
         run_differentiable_scf(
             dctx,
@@ -2772,6 +2837,7 @@ def compute_dft_ad_ifc_and_dh_jax(
             upf_map,
             xc_functional=xc_functional,
             smearing_ev=smearing_ev,
+            smearing_type=sm_type,
             tol_fock_ev=scf_tol_fock_ev,
             max_iter=scf_max_iter,
         )
@@ -2790,7 +2856,9 @@ def compute_dft_ad_ifc_and_dh_jax(
         dctx.one_e_ctx, r0, dctx.lattice_angstrom
     )
     _, _, ds_dd = compute_overlap_and_pair_grad_jax(dctx.one_e_ctx, r0, dctx.lattice_angstrom)
-    g0_j, _ = _jit_neg_force_and_energy(dctx, h_star[0], h_star[1], r0, xc_functional, smearing_ev)
+    g0_j, _ = _jit_neg_force_and_energy(
+        dctx, h_star[0], h_star[1], r0, xc_functional, smearing_ev, sm_type
+    )
     g0 = np.asarray(g0_j)
 
     shape_on = scf.h_onsite_ev.shape
@@ -2844,7 +2912,14 @@ def compute_dft_ad_ifc_and_dh_jax(
     if use_cached:
         phi_blocks_0 = _precompute_block_phi_jax(dctx, r0, dctx.lattice_angstrom)
         dfpt_cache = _build_linearized_dfpt_cache(
-            dctx, h_star, r0, s_on0, s_off0, phi_blocks_0, smearing_ev=smearing_ev
+            dctx,
+            h_star,
+            r0,
+            s_on0,
+            s_off0,
+            phi_blocks_0,
+            smearing_ev=smearing_ev,
+            smearing_type=sm_type,
         )
         if use_grid_space_gmres:
             if use_kerker_preconditioner:
@@ -2877,7 +2952,17 @@ def compute_dft_ad_ifc_and_dh_jax(
         def _matvec_np(vec: np.ndarray) -> np.ndarray:
             dh_pair = _unpack_h(vec)
             out_on, out_off = _jit_dielectric_matvec_h(
-                dctx, h_star, r0, s_on0, s_off0, h1_on0, h1_off0, dh_pair, xc_functional, smearing_ev
+                dctx,
+                h_star,
+                r0,
+                s_on0,
+                s_off0,
+                h1_on0,
+                h1_off0,
+                dh_pair,
+                xc_functional,
+                smearing_ev,
+                sm_type,
             )
             return _pack_h(out_on, out_off)
 
@@ -2892,7 +2977,9 @@ def compute_dft_ad_ifc_and_dh_jax(
     for ir_idx, (s_i, alpha) in enumerate(perts_to_solve):
         atom_idx = int(sel_atoms[s_i])
         dr = jnp.zeros_like(r0).at[atom_idx, alpha].set(1.0)
-        rhs_on, rhs_off = _jit_fock_jvp_wrt_r(dctx, h_star, r0, dr, xc_functional, smearing_ev)
+        rhs_on, rhs_off = _jit_fock_jvp_wrt_r(
+            dctx, h_star, r0, dr, xc_functional, smearing_ev, sm_type
+        )
         if not (bool(jnp.all(jnp.isfinite(rhs_on))) and bool(jnp.all(jnp.isfinite(rhs_off)))):
             raise FloatingPointError(
                 "Non-finite DFPT RHS encountered (verify overlap S(k) positive-definiteness and cutoff)."
@@ -2934,7 +3021,9 @@ def compute_dft_ad_ifc_and_dh_jax(
                 )
                 dh_star = _unpack_h(sol_vec)
 
-        d_grad = _jit_grad_jvp_wrt_hr(dctx, h_star, r0, dh_star, dr, xc_functional, smearing_ev)
+        d_grad = _jit_grad_jvp_wrt_hr(
+            dctx, h_star, r0, dh_star, dr, xc_functional, smearing_ev, sm_type
+        )
         ifc_irred[ir_idx] = np.asarray(d_grad)
         dh_on_irred[ir_idx] = np.asarray(dh_star[0])
         dh_off_irred[ir_idx] = np.asarray(dh_star[1])
@@ -2991,11 +3080,18 @@ def _ml_grad_and_aux_core(
     xc_functional: XCFunctionalName = "PBE",
     smearing_ev: float = 0.02,
     include_fock_residual_correction: bool = True,
+    smearing_type: SmearingType = "fd",
 ) -> tuple[Array, tuple[Array, Array, Array, Array]]:
     lat_ang = dctx.lattice_angstrom
     hon, hoff = _ml_predict_h_sliced(dctx, model, coords)
     g_hf, e_tot = _negative_force_hf_pulay_jax(
-        dctx, hon, hoff, coords, xc_functional=xc_functional, smearing_ev=smearing_ev
+        dctx,
+        hon,
+        hoff,
+        coords,
+        xc_functional=xc_functional,
+        smearing_ev=smearing_ev,
+        smearing_type=smearing_type,
     )
     s_on, s_off, h1_on, h1_off = compute_one_electron_matrices_jax(dctx.one_e_ctx, coords, lat_ang)
     r_on, r_off, _, _, mu_v = solve_realspace_rho_and_ew_jax(
@@ -3014,6 +3110,7 @@ def _ml_grad_and_aux_core(
         dctx.valid_orb_indices,
         n_electrons=dctx.n_electrons,
         smearing_ev=smearing_ev,
+        smearing_type=smearing_type,
     )
     if not include_fock_residual_correction:
         return g_hf, (e_tot, mu_v, hon, hoff)
@@ -3043,6 +3140,7 @@ def _ml_grad_and_aux_core(
             dctx.valid_orb_indices,
             n_electrons=dctx.n_electrons,
             smearing_ev=smearing_ev,
+            smearing_type=smearing_type,
         )
         return jnp.sum(res_on * r_on_c) + jnp.sum(res_off * r_off_c)
 
@@ -3057,9 +3155,16 @@ def _jit_ml_primal(
     xc_functional: XCFunctionalName = "PBE",
     smearing_ev: float = 0.02,
     include_fock_residual_correction: bool = True,
+    smearing_type: SmearingType = "fd",
 ):
     return _ml_grad_and_aux_core(
-        dctx, model, dctx.cart_coords_angstrom, xc_functional, smearing_ev, include_fock_residual_correction
+        dctx,
+        model,
+        dctx.cart_coords_angstrom,
+        xc_functional,
+        smearing_ev,
+        include_fock_residual_correction,
+        smearing_type,
     )
 
 
@@ -3071,11 +3176,12 @@ def _jit_ml_single_jvp(
     xc_functional: XCFunctionalName = "PBE",
     smearing_ev: float = 0.02,
     include_fock_residual_correction: bool = True,
+    smearing_type: SmearingType = "fd",
 ) -> tuple[Array, Array, Array]:
     r0 = dctx.cart_coords_angstrom
     _, dg = jax.jvp(
         lambda c: _ml_grad_and_aux_core(
-            dctx, model, c, xc_functional, smearing_ev, include_fock_residual_correction
+            dctx, model, c, xc_functional, smearing_ev, include_fock_residual_correction, smearing_type
         )[0],
         (r0,),
         (dr,),
@@ -3092,9 +3198,10 @@ def _jit_ml_grad_at_coords(
     xc_functional: XCFunctionalName = "PBE",
     smearing_ev: float = 0.02,
     include_fock_residual_correction: bool = False,
+    smearing_type: SmearingType = "fd",
 ) -> Array:
     return _ml_grad_and_aux_core(
-        dctx, model, coords, xc_functional, smearing_ev, include_fock_residual_correction
+        dctx, model, coords, xc_functional, smearing_ev, include_fock_residual_correction, smearing_type
     )[0]
 
 
@@ -3105,6 +3212,7 @@ def compute_ml_variational_ifc_and_dh_jax(
     selected_atom_indices: Sequence[int] | None = None,
     xc_functional: XCFunctionalName = "PBE",
     smearing_ev: float = 0.02,
+    smearing_type: SmearingType = "fd",
     include_fock_residual_correction: bool = False,
     fock_residual_fd_step_ang: float = 5.0e-4,
     jvp_batch_size: int = 1,
@@ -3130,13 +3238,14 @@ def compute_ml_variational_ifc_and_dh_jax(
       `include_fock_residual_correction=False` is recommended for phonon dispersions.
     """
     del jvp_batch_size
+    sm_type = normalize_smearing_type(smearing_type)
     sel_atoms = (
         np.arange(dctx.n_real_atoms, dtype=np.int32)
         if selected_atom_indices is None
         else np.asarray(selected_atom_indices, dtype=np.int32)
     )
     g0_j, (e0_j, mu0_j, hon0_j, hoff0_j) = _jit_ml_primal(
-        dctx, model, xc_functional, smearing_ev, include_fock_residual_correction
+        dctx, model, xc_functional, smearing_ev, include_fock_residual_correction, sm_type
     )
     g0_np = np.asarray(g0_j)
     hon0_np = np.asarray(hon0_j)
@@ -3181,7 +3290,7 @@ def compute_ml_variational_ifc_and_dh_jax(
             atom_idx = int(sel_atoms[s_i])
             dr = jnp.zeros_like(r0).at[atom_idx, alpha].set(1.0)
             dg, dhon, dhoff = _jit_ml_single_jvp(
-                dctx, model, dr, xc_functional, smearing_ev, False
+                dctx, model, dr, xc_functional, smearing_ev, False, sm_type
             )
             ifc_irred[ir_idx] = np.asarray(dg)
             dh_on_irred[ir_idx] = np.asarray(dhon)
@@ -3193,10 +3302,10 @@ def compute_ml_variational_ifc_and_dh_jax(
             atom_idx = int(sel_atoms[s_i])
             dr = jnp.zeros_like(r0).at[atom_idx, alpha].set(1.0)
             gp = _jit_ml_grad_at_coords(
-                dctx, model, r0 + eps * dr, xc_functional, smearing_ev, True
+                dctx, model, r0 + eps * dr, xc_functional, smearing_ev, True, sm_type
             )
             gm = _jit_ml_grad_at_coords(
-                dctx, model, r0 - eps * dr, xc_functional, smearing_ev, True
+                dctx, model, r0 - eps * dr, xc_functional, smearing_ev, True, sm_type
             )
             dhon, dhoff = _jit_model_single_jvp(
                 model, dctx.graph, r0, dctx.lattice_angstrom, dctx.cutoff_angstrom, dr

@@ -26,10 +26,12 @@ from scipy.linalg import solve_triangular
 from scipy.special import erf
 
 from generative_h.dft.density_matrix import (
+    SmearingType,
     assemble_bloch_jax,
     bloch_to_real_space_density_jax,
     build_valid_orbital_indices,
     make_monkhorst_pack_kmesh,
+    normalize_smearing_type,
     solve_bloch_density_matrix_jax,
 )
 from generative_h.dft.geometry_io import DFTBackend, validate_dft_backend_options
@@ -1159,7 +1161,10 @@ def evaluate_ks_energy_and_fock_jit(
     )
 
 
-@partial(jax.jit, static_argnames=("n_real_atoms", "n_nodes_pad", "n_electrons", "smearing_ev", "d_orb"))
+@partial(
+    jax.jit,
+    static_argnames=("n_real_atoms", "n_nodes_pad", "n_electrons", "smearing_ev", "d_orb", "smearing_type"),
+)
 def _jit_diag_density_step(
     h_on: Array,
     h_off: Array,
@@ -1175,6 +1180,7 @@ def _jit_diag_density_step(
     smearing_ev: float,
     valid_orb_indices: Array | None = None,
     d_orb: int | None = None,
+    smearing_type: SmearingType = "fd",
 ) -> tuple[Array, Array, Array, Array]:
     hk = assemble_bloch_jax(
         h_on,
@@ -1187,7 +1193,12 @@ def _jit_diag_density_step(
         valid_orb_indices=valid_orb_indices,
     )
     rk, minus_ts, mu = solve_bloch_density_matrix_jax(
-        hk, chol_inv_sk, k_weights, n_electrons=n_electrons, smearing_ev=smearing_ev
+        hk,
+        chol_inv_sk,
+        k_weights,
+        n_electrons=n_electrons,
+        smearing_ev=smearing_ev,
+        smearing_type=smearing_type,
     )
     r_on, r_off = bloch_to_real_space_density_jax(
         rk,
@@ -1359,12 +1370,14 @@ def run_nao_scf(
     *,
     xc_functional: XCFunctionalName = "PBE",
     smearing_ev: float = 0.02,
+    smearing_type: SmearingType = "fd",
     max_iter: int = 45,
     mix_beta: float = 0.35,
     diis_history: int = 6,
     tol_fock_ev: float = 1e-4,
 ) -> SCFResult:
     """Standalone Pulay-DIIS periodic NAO Kohn-Sham SCF solver supporting both `dense` and `otf` contexts."""
+    sm_type = normalize_smearing_type(smearing_type)
     backend_name: DFTBackend = "otf" if isinstance(ctx, PeriodicOTFContext) else "dense"
     validate_dft_backend_options(backend_name, xc_functional=xc_functional, dtype=jnp.float64)
 
@@ -1408,6 +1421,7 @@ def run_nao_scf(
             smearing_ev,
             ctx.valid_orb_indices,
             ctx.d_orb,
+            sm_type,
         )
         mu_val = float(mu_j)
         e_tot, h_on_new, h_off_new = evaluate_ks_energy_and_fock_jit(

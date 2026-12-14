@@ -9,14 +9,92 @@ electron-conserving chemical potential `mu`.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping, Sequence
 from functools import partial
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 import jax
 import jax.numpy as jnp
 import numpy as np
 from jax import Array
+
+SmearingType = Literal["fd", "gaussian", "mp1"]
+
+
+def normalize_smearing_type(smearing_type: str) -> SmearingType:
+    """Normalize user smearing aliases into canonical `'fd'`, `'gaussian'`, or `'mp1'`."""
+    key = smearing_type.strip().lower().replace("-", "").replace("_", "")
+    if key in ("fd", "fermidirac", "fermi"):
+        return "fd"
+    if key in ("gaussian", "gauss"):
+        return "gaussian"
+    if key in ("mp1", "mp", "methfesselpaxton", "methfesselpaxton1"):
+        return "mp1"
+    raise ValueError(
+        f"Unsupported smearing_type={smearing_type!r}; expected 'fd', 'gaussian', or 'mp1'."
+    )
+
+
+def smearing_occ_per_spin_jax(
+    eigvals: Array,
+    mu: Array,
+    sigma: Array,
+    smearing_type: SmearingType = "fd",
+) -> Array:
+    """Per-spin occupation `p(x)` for `x = (E - mu) / sigma` (`fd`, `gaussian`, or `mp1`)."""
+    if smearing_type == "fd":
+        return jax.nn.sigmoid((mu - eigvals) / sigma)
+    x = (eigvals - mu) / sigma
+    if smearing_type == "gaussian":
+        return 0.5 * jax.scipy.special.erfc(x)
+    if smearing_type == "mp1":
+        inv_sqrt_pi = 1.0 / math.sqrt(math.pi)
+        return 0.5 * jax.scipy.special.erfc(x) - (0.5 * inv_sqrt_pi) * x * jnp.exp(-x * x)
+    raise ValueError(f"Unsupported smearing_type={smearing_type!r}")
+
+
+def smearing_occ_deriv_entropy_jax(
+    eigvals: Array,
+    mu: Array,
+    sigma: Array,
+    spin_degeneracy: float,
+    smearing_type: SmearingType = "fd",
+) -> tuple[Array, Array, Array]:
+    """Return `(f_occ, df_de, minus_ts_per_state_ev)` satisfying `d(E*f - T*S)/dE|_mu = f + mu*df/dE`."""
+    if smearing_type == "fd":
+        y = (mu - eigvals) / sigma
+        p = jax.nn.sigmoid(y)
+        f_occ = spin_degeneracy * p
+        df_de = -(spin_degeneracy / sigma) * p * (1.0 - p)
+        log_p = jax.nn.log_sigmoid(y)
+        log_1mp = jax.nn.log_sigmoid(-y)
+        ent = jnp.where((p > 1e-15) & (p < 1.0 - 1e-15), p * log_p + (1.0 - p) * log_1mp, 0.0)
+        return f_occ, df_de, sigma * spin_degeneracy * ent
+
+    x = (eigvals - mu) / sigma
+    inv_sqrt_pi = 1.0 / math.sqrt(math.pi)
+    x2 = x * x
+    exp_mx2 = jnp.exp(-x2)
+    if smearing_type == "gaussian":
+        p = 0.5 * jax.scipy.special.erfc(x)
+        f_occ = spin_degeneracy * p
+        df_de = -(spin_degeneracy / sigma) * inv_sqrt_pi * exp_mx2
+        ent_ev = -spin_degeneracy * (0.5 * sigma * inv_sqrt_pi) * exp_mx2
+        return f_occ, df_de, ent_ev
+
+    if smearing_type == "mp1":
+        # Methfessel-Paxton order-1 (PRB 40, 3616 (1989); matches QE `m-p` / `w1gauss`):
+        #   p(x) = 0.5 * erfc(x) - (1 / (2*sqrt(pi))) * x * exp(-x^2)
+        #   p'(x) = -(1 / sqrt(pi)) * (3/2 - x^2) * exp(-x^2)
+        #   (-TS)_state = -g_s * (sigma / (4*sqrt(pi))) * (1 - 2*x^2) * exp(-x^2)
+        p = 0.5 * jax.scipy.special.erfc(x) - (0.5 * inv_sqrt_pi) * x * exp_mx2
+        f_occ = spin_degeneracy * p
+        df_de = -(spin_degeneracy / sigma) * inv_sqrt_pi * (1.5 - x2) * exp_mx2
+        ent_ev = -spin_degeneracy * (0.25 * sigma * inv_sqrt_pi) * (1.0 - 2.0 * x2) * exp_mx2
+        return f_occ, df_de, ent_ev
+
+    raise ValueError(f"Unsupported smearing_type={smearing_type!r}")
 
 if TYPE_CHECKING:
     from generative_h.dft.orb_upf import NumericalOrbitalBasis
@@ -158,10 +236,11 @@ def _find_fermi_level_bisection(
     eigvals: Array,
     k_weights: Array,
     n_electrons: float,
-    smearing_ev: float,
+    smearing_ev: float | Array,
     spin_degeneracy: float,
+    smearing_type: SmearingType = "fd",
 ) -> Array:
-    """Solve `sum_{k,n} w_k * g_s / (1 + exp((E_{nk} - mu) / kT)) = N_e` to 64-bit precision."""
+    """Solve `sum_{k,n} w_k * g_s * p((E_{nk} - mu) / sigma) = N_e` to 64-bit precision."""
     kt = jnp.asarray(smearing_ev, dtype=eigvals.dtype)
     lo = jnp.min(eigvals) - 30.0 * kt - 5.0
     hi = jnp.max(eigvals) + 30.0 * kt + 5.0
@@ -169,7 +248,7 @@ def _find_fermi_level_bisection(
     def _body(_i: int, bounds: tuple[Array, Array]) -> tuple[Array, Array]:
         low, high = bounds
         mid = 0.5 * (low + high)
-        occ = spin_degeneracy * jax.nn.sigmoid((mid - eigvals) / kt)
+        occ = spin_degeneracy * smearing_occ_per_spin_jax(eigvals, mid, kt, smearing_type)
         ne_mid = jnp.sum(k_weights[:, None] * occ)
         new_low = jnp.where(ne_mid < n_electrons, mid, low)
         new_high = jnp.where(ne_mid >= n_electrons, mid, high)
@@ -179,7 +258,7 @@ def _find_fermi_level_bisection(
     return 0.5 * (lo_f + hi_f)
 
 
-@partial(jax.custom_vjp, nondiff_argnums=(3, 4, 5))
+@partial(jax.custom_vjp, nondiff_argnums=(3, 4, 5, 6))
 def _orthonormal_fermi_dirac_real_boundary(
     h_re: Array,
     h_im: Array,
@@ -187,23 +266,19 @@ def _orthonormal_fermi_dirac_real_boundary(
     n_electrons: float,
     smearing_ev: float,
     spin_degeneracy: float,
+    smearing_type: SmearingType = "fd",
 ) -> tuple[Array, Array, Array, Array]:
     """Real-array custom-VJP boundary `(H_re, H_im, w_k) -> (rho_re, rho_im, -T*S_ent, mu)`."""
     h_mat = 0.5 * ((h_re + jnp.swapaxes(h_re, -1, -2)) + 1.0j * (h_im - jnp.swapaxes(h_im, -1, -2)))
     eigvals, evecs = jax.vmap(jnp.linalg.eigh)(h_mat)
-    mu = _find_fermi_level_bisection(eigvals, k_weights, n_electrons, smearing_ev, spin_degeneracy)
-
     kt = jnp.asarray(smearing_ev, dtype=eigvals.dtype)
-    x = (mu - eigvals) / kt
-    p = jax.nn.sigmoid(x)
-    f_occ = spin_degeneracy * p
-
-    # Electronic Mermin entropy term -T * S_ent = kT * g_s * sum w_k [p ln p + (1-p) ln(1-p)]
-    # Note: p ln p + (1-p) ln(1-p) = -softplus(x) + x * p - ... stably via log_sigmoid!
-    log_p = jax.nn.log_sigmoid(x)
-    log_1mp = jax.nn.log_sigmoid(-x)
-    ent_per_state = jnp.where((p > 1e-15) & (p < 1.0 - 1e-15), p * log_p + (1.0 - p) * log_1mp, 0.0)
-    minus_ts = kt * spin_degeneracy * jnp.sum(k_weights[:, None] * ent_per_state)
+    mu = _find_fermi_level_bisection(
+        eigvals, k_weights, n_electrons, kt, spin_degeneracy, smearing_type
+    )
+    f_occ, _, ent_per_state_ev = smearing_occ_deriv_entropy_jax(
+        eigvals, mu, kt, spin_degeneracy, smearing_type
+    )
+    minus_ts = jnp.sum(k_weights[:, None] * ent_per_state_ev)
 
     rho_ortho = jnp.einsum("kmn,kn,kln->kml", evecs, f_occ.astype(evecs.dtype), jnp.conj(evecs))
     rho_ortho = 0.5 * (rho_ortho + jnp.conj(jnp.swapaxes(rho_ortho, -1, -2)))
@@ -217,25 +292,23 @@ def _fermi_dirac_fwd(
     n_electrons: float,
     smearing_ev: float,
     spin_degeneracy: float,
+    smearing_type: SmearingType = "fd",
 ):
     h_mat = 0.5 * ((h_re + jnp.swapaxes(h_re, -1, -2)) + 1.0j * (h_im - jnp.swapaxes(h_im, -1, -2)))
     eigvals, evecs = jax.vmap(jnp.linalg.eigh)(h_mat)
-    mu = _find_fermi_level_bisection(eigvals, k_weights, n_electrons, smearing_ev, spin_degeneracy)
-
     kt = jnp.asarray(smearing_ev, dtype=eigvals.dtype)
-    x = (mu - eigvals) / kt
-    p = jax.nn.sigmoid(x)
-    f_occ = spin_degeneracy * p
-
-    log_p = jax.nn.log_sigmoid(x)
-    log_1mp = jax.nn.log_sigmoid(-x)
-    ent_per_state = jnp.where((p > 1e-15) & (p < 1.0 - 1e-15), p * log_p + (1.0 - p) * log_1mp, 0.0)
-    minus_ts = kt * spin_degeneracy * jnp.sum(k_weights[:, None] * ent_per_state)
+    mu = _find_fermi_level_bisection(
+        eigvals, k_weights, n_electrons, kt, spin_degeneracy, smearing_type
+    )
+    f_occ, df_de, ent_per_state_ev = smearing_occ_deriv_entropy_jax(
+        eigvals, mu, kt, spin_degeneracy, smearing_type
+    )
+    minus_ts = jnp.sum(k_weights[:, None] * ent_per_state_ev)
 
     rho_ortho = jnp.einsum("kmn,kn,kln->kml", evecs, f_occ.astype(evecs.dtype), jnp.conj(evecs))
     rho_ortho = 0.5 * (rho_ortho + jnp.conj(jnp.swapaxes(rho_ortho, -1, -2)))
     out = (jnp.real(rho_ortho), jnp.imag(rho_ortho), minus_ts, mu)
-    saved = (eigvals, evecs, f_occ, p, mu, k_weights)
+    saved = (eigvals, evecs, f_occ, df_de, mu, k_weights)
     return out, saved
 
 
@@ -243,16 +316,15 @@ def _fermi_dirac_bwd(
     n_electrons: float,
     smearing_ev: float,
     spin_degeneracy: float,
+    smearing_type: SmearingType,
     saved,
     cotangents,
 ):
-    del n_electrons
-    eigvals, evecs, f_occ, p, mu, k_weights = saved
+    del n_electrons, spin_degeneracy, smearing_type
+    eigvals, evecs, f_occ, df_de, mu, k_weights = saved
     g_rho_re, g_rho_im, g_ent, g_mu = cotangents
 
     kt = jnp.asarray(smearing_ev, dtype=eigvals.dtype)
-    # df / dE = -(g_s / kT) * p * (1 - p) <= 0
-    df_de = -(spin_degeneracy / kt) * p * (1.0 - p)
 
     # Hermitianize incoming real/imag density-matrix cotangents so sum(g_re*dr_re + g_im*dr_im) = Tr(G * d_rho)
     g_mat = 0.5 * (
@@ -270,10 +342,11 @@ def _fermi_dirac_bwd(
     safe_de = jnp.where(near_deg, jnp.ones_like(de_mat), de_mat)
     k_mat = jnp.where(near_deg, avg_df, df_mat / safe_de)
 
-    # Implicit chemical-potential conservation term (plus any direct cotangent g_mu on mu)
+    # Implicit chemical-potential conservation term (exact for all variational smearings)
     dos_tot = jnp.sum(k_weights[:, None] * (-df_de))
     c_mu = jnp.sum((-df_de) * (g_diag + g_ent * k_weights[:, None] * (mu - eigvals))) + g_mu
-    ratio_mu = jnp.where(dos_tot > 1e-20, c_mu / jnp.maximum(dos_tot, 1e-20), 0.0)
+    safe_dos = jnp.where(jnp.abs(dos_tot) > 1e-20, dos_tot, 1.0)
+    ratio_mu = jnp.where(jnp.abs(dos_tot) > 1e-20, c_mu / safe_dos, 0.0)
 
     diag_corr = df_de * (g_ent * k_weights[:, None] * (mu - eigvals) - k_weights[:, None] * ratio_mu)
 
@@ -297,6 +370,7 @@ def solve_bloch_density_matrix_jax(
     n_electrons: float,
     smearing_ev: float = 0.05,
     spin_degeneracy: float = 2.0,
+    smearing_type: SmearingType = "fd",
 ) -> tuple[Array, Array, Array]:
     """Solve `H(k) C = S(k) C E` -> `(rho_k, minus_ts_ev, mu_ev)` with degenerate-safe AD.
 
@@ -308,7 +382,11 @@ def solve_bloch_density_matrix_jax(
         `(N_k, M, M)` precomputed inverse Cholesky factors `W_k = L_k^{-1}` where `S(k) = L_k L_k^dagger`.
     k_weights:
         `(N_k,)` normalized Brillouin-zone weights (`sum(k_weights) = 1`).
+    smearing_type:
+        Electronic smearing function: `'fd'` (Fermi-Dirac, default), `'gaussian'`, or `'mp1'`
+        (Methfessel-Paxton order-1).
     """
+    sm_type = normalize_smearing_type(smearing_type)
     w_dag = jnp.conj(jnp.swapaxes(chol_inv_sk, -1, -2))
     h_ortho = chol_inv_sk @ hk @ w_dag
     h_ortho = 0.5 * (h_ortho + jnp.conj(jnp.swapaxes(h_ortho, -1, -2)))
@@ -320,6 +398,7 @@ def solve_bloch_density_matrix_jax(
         float(n_electrons),
         float(smearing_ev),
         float(spin_degeneracy),
+        sm_type,
     )
     rho_ortho = rho_re + 1.0j * rho_im
     rho_ao = w_dag @ rho_ortho @ chol_inv_sk

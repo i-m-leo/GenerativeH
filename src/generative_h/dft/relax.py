@@ -35,7 +35,12 @@ from generative_h.dft.ad_forces import (
     compute_one_electron_matrices_jax,
     solve_realspace_rho_and_ew_jax,
 )
-from generative_h.dft.density_matrix import assemble_bloch_jax, solve_bloch_density_matrix_jax
+from generative_h.dft.density_matrix import (
+    SmearingType,
+    assemble_bloch_jax,
+    normalize_smearing_type,
+    solve_bloch_density_matrix_jax,
+)
 from generative_h.dft.ks_engine import (
     SCFResult,
     build_label_free_atomic_density,
@@ -324,6 +329,7 @@ def _jit_cell_forces_and_stress(
     lattice_angstrom: Array,
     xc_functional: XCFunctionalName = "PBE",
     smearing_ev: float = 0.05,
+    smearing_type: SmearingType = "fd",
 ) -> tuple[Array, Array, Array, Array]:
     """Compute `(total_energy_ev, free_energy_ev, forces_ev_ang, stress_ev_ang3)` in one AD pass."""
     s_on0 = dctx.one_e_ctx.s_on_const
@@ -354,6 +360,7 @@ def _jit_cell_forces_and_stress(
         dctx.valid_orb_indices,
         n_electrons=dctx.n_electrons,
         smearing_ev=smearing_ev,
+        smearing_type=smearing_type,
     )
 
     # Exact electronic entropy -T*S_el for Mermin free energy F = E_KS - T*S_el
@@ -383,7 +390,12 @@ def _jit_cell_forces_and_stress(
         chol, eye_m
     )
     _, minus_ts_ev, _ = solve_bloch_density_matrix_jax(
-        hk, wk, dctx.k_weights, n_electrons=dctx.n_electrons, smearing_ev=smearing_ev
+        hk,
+        wk,
+        dctx.k_weights,
+        n_electrons=dctx.n_electrons,
+        smearing_ev=smearing_ev,
+        smearing_type=smearing_type,
     )
 
     def _geom_strain_proxy(u_disp: Array, strain: Array) -> tuple[Array, Array]:
@@ -426,12 +438,14 @@ def compute_ks_forces_and_stress_jax(
     rf_table: ReciprocalFormFactorTable | None = None,
     xc_functional: XCFunctionalName = "PBE",
     smearing_ev: float = 0.05,
+    smearing_type: SmearingType = "fd",
 ) -> tuple[float, float, np.ndarray, np.ndarray]:
     """Compute `(E_tot, F_free, forces_ev_ang, stress_ev_ang3)` analytically via pure-JAX AD.
 
     Stress sign convention (Cauchy / ASE): `sigma_{ab} = (1 / Omega) * dF_free / d(eps_{ab})`,
     so compressive stress (`a < a_eq`) is negative and hydrostatic pressure is `P = -Tr(sigma) / 3`.
     """
+    sm_type = normalize_smearing_type(smearing_type)
     tbl = compile_reciprocal_form_factor_table(dctx, upf_map) if rf_table is None else rf_table
     coords = dctx.cart_coords_angstrom if coords_angstrom is None else coords_angstrom
     lat = dctx.lattice_angstrom if lattice_angstrom is None else lattice_angstrom
@@ -444,6 +458,7 @@ def compute_ks_forces_and_stress_jax(
         jnp.asarray(lat, dtype=jnp.float64),
         xc_functional,
         float(smearing_ev),
+        sm_type,
     )
     return float(e_tot), float(f_free), np.asarray(forces), np.asarray(stress)
 
@@ -458,6 +473,7 @@ def _run_cell_scf(
     *,
     xc_functional: XCFunctionalName = "PBE",
     smearing_ev: float = 0.05,
+    smearing_type: SmearingType = "fd",
     max_iter: int = 55,
     mix_beta: float = 0.35,
     diis_history: int = 6,
@@ -465,6 +481,7 @@ def _run_cell_scf(
     init_h: tuple[Array, Array] | None = None,
 ) -> SCFResult:
     """Pulay-DIIS SCF at arbitrary `(coords, lattice)` reusing a single compiled context."""
+    sm_type = normalize_smearing_type(smearing_type)
     s_on, s_off, h1_on, h1_off = compute_one_electron_matrices_jax(dctx.one_e_ctx, coords, lattice)
     if init_h is None:
 
@@ -507,6 +524,7 @@ def _run_cell_scf(
             dctx.valid_orb_indices,
             n_electrons=dctx.n_electrons,
             smearing_ev=smearing_ev,
+            smearing_type=sm_type,
         )
         return r_on_o, r_off_o, mu_o
 
@@ -685,6 +703,7 @@ def relax_structure_jax(
     kmesh: tuple[int, int, int] = (6, 6, 1),
     xc_functional: XCFunctionalName = "PBE",
     smearing_ev: float = 0.05,
+    smearing_type: SmearingType = "fd",
     fmax_ev_ang: float = 1.0e-3,
     smax_gpa: float = 0.05,
     max_steps: int = 40,
@@ -712,6 +731,7 @@ def relax_structure_jax(
         raise ValueError("`model` is required when `mode='ml'`.")
     if isif not in (2, 3, 4):
         raise ValueError(f"Unsupported isif={isif}; expected 2, 3, or 4.")
+    sm_type = normalize_smearing_type(smearing_type)
 
     uniq_z = tuple(sorted({int(z) for z in structure.atomic_numbers}))
     rcut = (
@@ -790,6 +810,7 @@ def relax_structure_jax(
                 lat_j,
                 xc_functional=xc_functional,
                 smearing_ev=smearing_ev,
+                smearing_type=sm_type,
                 tol_fock_ev=scf_tol_fock_ev,
                 init_h=last_h,
             )
@@ -811,6 +832,7 @@ def relax_structure_jax(
             rf_table=rf_tbl,
             xc_functional=xc_functional,
             smearing_ev=smearing_ev,
+            smearing_type=sm_type,
         )
         return e_tot, f_free, forces, stress
 

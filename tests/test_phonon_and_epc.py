@@ -930,3 +930,165 @@ def test_general_space_group_symmetry_and_kerker_grid_dfpt() -> None:
     np.testing.assert_allclose(res_sym.ifc_selected_ev_ang2, res_raw.ifc_selected_ev_ang2, atol=1.0e-5)
     np.testing.assert_allclose(res_sym.dh_onsite_ev_ang, res_raw.dh_onsite_ev_ang, atol=1.0e-5)
     np.testing.assert_allclose(res_sym.dh_offsite_ev_ang, res_raw.dh_offsite_ev_ang, atol=1.0e-5)
+
+
+def test_mp1_and_gaussian_smearing_ad_forces_stress_and_dfpt() -> None:
+    """Verify exact VJP/JVP, variational forces/stress (`dF_free`), and DFPT IFC for MP1 & Gaussian."""
+    from generative_h.dft.ad_forces import _ortho_rho_and_ew_jvp_boundary
+    from generative_h.dft.density_matrix import _orthonormal_fermi_dirac_real_boundary
+    from generative_h.dft.relax import (
+        _run_cell_scf,
+        compile_reciprocal_form_factor_table,
+        compute_ks_forces_and_stress_jax,
+    )
+
+    # 1. Exact VJP & JVP checks on random Hermitian matrices with near-degeneracy
+    rng = np.random.default_rng(42)
+    nk, m_dim = 3, 6
+    a_r = rng.normal(size=(nk, m_dim, m_dim))
+    a_i = rng.normal(size=(nk, m_dim, m_dim))
+    h_re = jnp.asarray(0.5 * (a_r + np.swapaxes(a_r, -1, -2)), dtype=jnp.float64)
+    h_im = jnp.asarray(0.5 * (a_i - np.swapaxes(a_i, -1, -2)), dtype=jnp.float64)
+    d_r = rng.normal(size=(nk, m_dim, m_dim))
+    d_i = rng.normal(size=(nk, m_dim, m_dim))
+    dh_re = jnp.asarray(0.5 * (d_r + np.swapaxes(d_r, -1, -2)), dtype=jnp.float64)
+    dh_im = jnp.asarray(0.5 * (d_i - np.swapaxes(d_i, -1, -2)), dtype=jnp.float64)
+    kw = jnp.asarray([0.2, 0.5, 0.3], dtype=jnp.float64)
+    w_rho_re = jnp.asarray(rng.normal(size=(nk, m_dim, m_dim)), dtype=jnp.float64)
+    w_rho_im = jnp.asarray(rng.normal(size=(nk, m_dim, m_dim)), dtype=jnp.float64)
+    eps = 1.0e-6
+
+    for sm_type in ("gaussian", "mp1"):
+        # VJP scalar loss combining rho, -TS, and mu
+        def _loss_vjp(hr: jnp.ndarray, hi: jnp.ndarray, st: str = sm_type) -> jnp.ndarray:
+            rr, ri, mts, mu = _orthonormal_fermi_dirac_real_boundary(
+                hr, hi, kw, 5.0, 0.45, 2.0, st
+            )
+            return jnp.sum(w_rho_re * rr) + jnp.sum(w_rho_im * ri) + 1.7 * mts - 0.9 * mu
+
+        g_re, g_im = jax.grad(_loss_vjp, argnums=(0, 1))(h_re, h_im)
+        dir_ad = float(jnp.sum(g_re * dh_re) + jnp.sum(g_im * dh_im))
+        dir_fd = float(
+            (_loss_vjp(h_re + eps * dh_re, h_im + eps * dh_im)
+             - _loss_vjp(h_re - eps * dh_re, h_im - eps * dh_im))
+            / (2.0 * eps)
+        )
+        np.testing.assert_allclose(dir_ad, dir_fd, rtol=1.0e-6, atol=1.0e-7)
+
+        # JVP of (rho, W, mu)
+        def _fn_jvp(hr: jnp.ndarray, hi: jnp.ndarray, st: str = sm_type):
+            return _ortho_rho_and_ew_jvp_boundary(hr, hi, kw, 5.0, 0.45, 2.0, st)
+
+        _, tang = jax.jvp(_fn_jvp, (h_re, h_im), (dh_re, dh_im))
+        out_p = _fn_jvp(h_re + eps * dh_re, h_im + eps * dh_im)
+        out_m = _fn_jvp(h_re - eps * dh_re, h_im - eps * dh_im)
+        for t_ad, op, om in zip(tang, out_p, out_m, strict=True):
+            t_fd = (op - om) / (2.0 * eps)
+            np.testing.assert_allclose(np.asarray(t_ad), np.asarray(t_fd), atol=2.0e-6)
+
+    # 2. Periodic crystal test: exact variational force = -dF_free/dR, stress = (1/Omega) dF_free/deps,
+    #    and DFPT IFC = d(-Force)/dR under Methfessel-Paxton order-1 ("mp1") smearing
+    c_orb = parse_abacus_orb(C_ORB_PATH)
+    c_upf = parse_upf_v2(C_UPF_PATH)
+    c_light_orb, c_light_upf = _make_synthetic_species(
+        c_orb, c_upf, z_num=6, element="C", z_valence=4.0, keep_shells=((0, 0), (1, 0))
+    )
+    bm = {6: c_light_orb}
+    um = {6: c_light_upf}
+    a_gr = 2.52  # slightly stretched so stress != 0
+    lat = np.array([[a_gr, 0.0, 0.0], [0.5 * a_gr, 0.5 * np.sqrt(3.0) * a_gr, 0.0], [0.0, 0.0, 11.0]])
+    coords = np.array([[0.03, -0.02, 0.0], (lat[0] + lat[1]) / 3.0], dtype=np.float64)
+    st = CrystalStructure(lattice=lat, atomic_numbers=np.array([6, 6], dtype=np.int32), cart_coords=coords)
+    raw_g = build_periodic_graph(st, cutoff=8.7, species_table=(6,))
+    dctx = build_differentiable_ks_context(
+        "gr_mp1", st, raw_g, bm, um, species_table=(6,), cutoff_angstrom=8.7, ecut_rho_ry=60.0, kmesh=(3, 3, 1)
+    )
+    rf_tbl = compile_reciprocal_form_factor_table(dctx, um)
+    sigma_mp1 = 0.55
+
+    scf0 = _run_cell_scf(
+        dctx, rf_tbl, bm, um, dctx.cart_coords_angstrom, dctx.lattice_angstrom,
+        smearing_ev=sigma_mp1, smearing_type="mp1", tol_fock_ev=1.0e-9,
+    )
+    _, _, f0, stress0 = compute_ks_forces_and_stress_jax(
+        dctx, um, jnp.asarray(scf0.h_onsite_ev), jnp.asarray(scf0.h_offsite_ev),
+        rf_table=rf_tbl, smearing_ev=sigma_mp1, smearing_type="mp1",
+    )
+
+    # Check Force_x on atom 0 vs -dF_free/dR_{0,x}
+    du = 2.0e-4
+    c_p = dctx.cart_coords_angstrom.at[0, 0].add(du)
+    c_m = dctx.cart_coords_angstrom.at[0, 0].add(-du)
+    scf_p = _run_cell_scf(
+        dctx, rf_tbl, bm, um, c_p, dctx.lattice_angstrom,
+        smearing_ev=sigma_mp1, smearing_type="mp1", tol_fock_ev=1.0e-9,
+        init_h=(jnp.asarray(scf0.h_onsite_ev), jnp.asarray(scf0.h_offsite_ev)),
+    )
+    scf_m = _run_cell_scf(
+        dctx, rf_tbl, bm, um, c_m, dctx.lattice_angstrom,
+        smearing_ev=sigma_mp1, smearing_type="mp1", tol_fock_ev=1.0e-9,
+        init_h=(jnp.asarray(scf0.h_onsite_ev), jnp.asarray(scf0.h_offsite_ev)),
+    )
+    _, ff_p, fp, _ = compute_ks_forces_and_stress_jax(
+        dctx, um, jnp.asarray(scf_p.h_onsite_ev), jnp.asarray(scf_p.h_offsite_ev),
+        coords_angstrom=c_p, rf_table=rf_tbl, smearing_ev=sigma_mp1, smearing_type="mp1",
+    )
+    _, ff_m, fm, _ = compute_ks_forces_and_stress_jax(
+        dctx, um, jnp.asarray(scf_m.h_onsite_ev), jnp.asarray(scf_m.h_offsite_ev),
+        coords_angstrom=c_m, rf_table=rf_tbl, smearing_ev=sigma_mp1, smearing_type="mp1",
+    )
+    np.testing.assert_allclose(f0[0, 0], -(ff_p - ff_m) / (2.0 * du), atol=2.0e-5)
+
+    # Check Stress_xx vs (1/Omega) * dF_free/deps_xx
+    de = 2.0e-4
+    def_p = np.diag([1.0 + de, 1.0, 1.0])
+    def_m = np.diag([1.0 - de, 1.0, 1.0])
+    lat_p, lat_m = jnp.asarray(lat @ def_p), jnp.asarray(lat @ def_m)
+    cp_s, cm_s = jnp.asarray(coords @ def_p), jnp.asarray(coords @ def_m)
+    scf_sp = _run_cell_scf(
+        dctx, rf_tbl, bm, um, cp_s, lat_p, smearing_ev=sigma_mp1, smearing_type="mp1", tol_fock_ev=1.0e-9,
+        init_h=(jnp.asarray(scf0.h_onsite_ev), jnp.asarray(scf0.h_offsite_ev)),
+    )
+    scf_sm = _run_cell_scf(
+        dctx, rf_tbl, bm, um, cm_s, lat_m, smearing_ev=sigma_mp1, smearing_type="mp1", tol_fock_ev=1.0e-9,
+        init_h=(jnp.asarray(scf0.h_onsite_ev), jnp.asarray(scf0.h_offsite_ev)),
+    )
+    _, ff_sp, _, _ = compute_ks_forces_and_stress_jax(
+        dctx, um, jnp.asarray(scf_sp.h_onsite_ev), jnp.asarray(scf_sp.h_offsite_ev),
+        coords_angstrom=cp_s, lattice_angstrom=lat_p, rf_table=rf_tbl, smearing_ev=sigma_mp1, smearing_type="mp1",
+    )
+    _, ff_sm, _, _ = compute_ks_forces_and_stress_jax(
+        dctx, um, jnp.asarray(scf_sm.h_onsite_ev), jnp.asarray(scf_sm.h_offsite_ev),
+        coords_angstrom=cm_s, lattice_angstrom=lat_m, rf_table=rf_tbl, smearing_ev=sigma_mp1, smearing_type="mp1",
+    )
+    omega = abs(float(np.linalg.det(lat)))
+    np.testing.assert_allclose(stress0[0, 0], (ff_sp - ff_sm) / (2.0 * de * omega), atol=1.0e-5)
+
+    # Check DFPT IFC column (atom 0, x) vs FD of fixed-cell SCF forces under MP1 smearing!
+    du_dfpt = 2.0e-5
+    c_dp = dctx.cart_coords_angstrom.at[0, 0].add(du_dfpt)
+    c_dm = dctx.cart_coords_angstrom.at[0, 0].add(-du_dfpt)
+    scf_d0 = run_differentiable_scf(
+        dctx, bm, um, smearing_ev=sigma_mp1, smearing_type="mp1", tol_fock_ev=1.0e-10
+    )
+    scf_dp = run_differentiable_scf(
+        dctx, bm, um, coords_angstrom=c_dp, smearing_ev=sigma_mp1, smearing_type="mp1", tol_fock_ev=1.0e-10
+    )
+    scf_dm = run_differentiable_scf(
+        dctx, bm, um, coords_angstrom=c_dm, smearing_ev=sigma_mp1, smearing_type="mp1", tol_fock_ev=1.0e-10
+    )
+    _, fp_d = compute_ks_forces_jax(
+        dctx, jnp.asarray(scf_dp.h_onsite_ev), jnp.asarray(scf_dp.h_offsite_ev),
+        coords_angstrom=c_dp, smearing_ev=sigma_mp1, smearing_type="mp1",
+    )
+    _, fm_d = compute_ks_forces_jax(
+        dctx, jnp.asarray(scf_dm.h_onsite_ev), jnp.asarray(scf_dm.h_offsite_ev),
+        coords_angstrom=c_dm, smearing_ev=sigma_mp1, smearing_type="mp1",
+    )
+    dfpt_mp1 = compute_dft_ad_ifc_and_dh_jax(
+        dctx, bm, um, scf_result=scf_d0, selected_atom_indices=[0],
+        smearing_ev=sigma_mp1, smearing_type="mp1", dfpt_gmres_tol=1.0e-9,
+        use_symmetry=False, use_grid_space_gmres=True, use_kerker_preconditioner=True,
+    )
+    ifc_fd_0x = -(np.asarray(fp_d) - np.asarray(fm_d)) / (2.0 * du_dfpt)
+    np.testing.assert_allclose(dfpt_mp1.ifc_selected_ev_ang2[0, 0], ifc_fd_0x, atol=2.0e-5)
