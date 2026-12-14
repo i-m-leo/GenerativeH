@@ -5,6 +5,7 @@ Norm-Conserving Pseudopotential (`.upf` v2.0.1, `.psp8`, and `.gz` compressed) f
 from __future__ import annotations
 
 import gzip
+import hashlib
 import math
 import re
 import xml.etree.ElementTree as ET
@@ -13,8 +14,9 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
+from scipy.linalg import eigh
 
-from generative_h.io.abacus import BOHR_TO_ANGSTROM, PERIODIC_TABLE
+from generative_h.io.abacus import BOHR_TO_ANGSTROM, HARTREE_TO_EV, PERIODIC_TABLE
 
 _Z_TO_ELEMENT: dict[int, str] = {int(z): sym for sym, z in PERIODIC_TABLE.items()}
 
@@ -71,6 +73,7 @@ class NumericalOrbitalBasis:
     dr_bohr: float
     r_grid_bohr: np.ndarray  # (N_mesh,)
     shells: tuple[OrbitalShellRadial, ...]
+    source_path: str = ""
 
     @property
     def shell_ls(self) -> tuple[int, ...]:
@@ -120,6 +123,7 @@ class NormConservingUPF:
     rho_core_bohr3: np.ndarray | None = None  # (N_mesh,) nonlinear core density rho_core(r) in Bohr^{-3}
     rho_atom_4pir2: np.ndarray | None = None  # (N_mesh,) atomic density 4*pi*r^2*rho_atom(r) in Bohr^{-1}
     metadata: ONCVPSPMetadata | None = None
+    source_path: str = ""
 
     @property
     def max_projector_rcut_bohr(self) -> float:
@@ -176,6 +180,7 @@ def parse_abacus_orb(path: str | Path) -> NumericalOrbitalBasis:
         dr_bohr=dr_bohr,
         r_grid_bohr=r_grid,
         shells=tuple(parsed_shells),
+        source_path=str(orb_path),
     )
 
 
@@ -351,6 +356,7 @@ def parse_upf_v2(
         rho_core_bohr3=rho_core,
         rho_atom_4pir2=rho_atom,
         metadata=meta,
+        source_path=str(upf_path),
     )
 
 
@@ -553,6 +559,7 @@ def parse_oncvpsp_psp8(
         rho_core_bohr3=rho_core,
         rho_atom_4pir2=rho_atom_4pir2,
         metadata=meta,
+        source_path=str(psp_path),
     )
 
 
@@ -589,12 +596,277 @@ def parse_pseudopotential(
     )
 
 
+class PPOrbMismatchError(ValueError):
+    """Raised when a pseudopotential (`.upf`/`.psp8`) and NAO orbital (`.orb`) pair are incompatible."""
+
+
+@dataclass(frozen=True)
+class PPOrbCompatibilityReport:
+    """First-principles isolated-atom radial variational diagnostic for a `(basis, upf)` pair."""
+
+    element: str
+    atomic_number: int
+    s_shell_err_ev: float
+    max_occ_err_ev: float
+    err_per_electron_ev: float
+    shell_errors_ev: tuple[tuple[int, float, float], ...]  # (l, occ, dE_ev)
+
+
+_PP_ORB_COMPAT_CACHE: dict[tuple, PPOrbCompatibilityReport] = {}
+
+
+def _pp_orb_content_fingerprint(basis: NumericalOrbitalBasis, upf: NormConservingUPF) -> bytes:
+    h = hashlib.blake2b(digest_size=16)
+    h.update(f"{basis.atomic_number}:{upf.atomic_number}:{upf.z_valence:.6f}:{basis.rcut_bohr:.6f}".encode())
+    h.update(np.ascontiguousarray(basis.r_grid_bohr, dtype=np.float64).tobytes())
+    for sh in basis.shells:
+        h.update(f"s{sh.l},{sh.zeta}".encode())
+        h.update(np.ascontiguousarray(sh.values, dtype=np.float64).tobytes())
+    h.update(np.ascontiguousarray(upf.r_grid_bohr, dtype=np.float64).tobytes())
+    h.update(np.ascontiguousarray(upf.v_local_ha, dtype=np.float64).tobytes())
+    h.update(np.ascontiguousarray(upf.dij_ha, dtype=np.float64).tobytes())
+    for p in upf.projectors:
+        h.update(f"p{p.l}".encode())
+        h.update(np.ascontiguousarray(p.r_beta, dtype=np.float64).tobytes())
+    if upf.rho_core_bohr3 is not None:
+        h.update(np.ascontiguousarray(upf.rho_core_bohr3, dtype=np.float64).tobytes())
+    if upf.rho_atom_4pir2 is not None:
+        h.update(np.ascontiguousarray(upf.rho_atom_4pir2, dtype=np.float64).tobytes())
+    return h.digest()
+
+
+def validate_pp_orb_pair(
+    basis: NumericalOrbitalBasis,
+    upf: NormConservingUPF,
+    *,
+    max_s_err_ev: float = 0.05,
+    max_occ_err_ev: float = 0.35,
+    max_err_per_e_ev: float = 0.15,
+) -> PPOrbCompatibilityReport:
+    """Strictly verify that an ABACUS `.orb` radial basis matches a norm-conserving pseudopotential.
+
+    Numerical atomic orbitals encode core-region pseudo-wavefunction shapes tailored to the exact
+    pseudopotential (`V_loc(r)`, KB projectors `D_ij`, `r_c`, NLCC) they were generated from.
+    Pairing an `.orb` from one PP family/version with a different PP (e.g., PseudoDojo `v0.4` `.orb`
+    with `v0.5` `.upf`/`.psp8`, or `SG15` with `PseudoDojo`) creates large variational core errors
+    (`> 1 eV/atom`) and systematic phonon/stress softening.
+
+    Performs two checks:
+      1. Structural invariants: identical element/Z, `basis.lmax >= upf.l_max`, and sufficient
+         orbital electron capacity `>= z_valence`.
+      2. First-principles 4th-order 1D confined isolated-atom radial Kohn-Sham variational test
+         comparing exact grid eigenvalues vs NAO subspace eigenvalues across all occupied shells.
+
+    Raises `PPOrbMismatchError` (subclass of `ValueError`) if any invariant or threshold fails.
+    """
+    orb_label = basis.source_path or f"{basis.element}({basis.rcut_bohr:g}au,{basis.shell_ls})"
+    pp_label = upf.source_path or f"{upf.element}(Z_val={upf.z_valence:g},lmax={upf.l_max})"
+
+    if int(basis.atomic_number) != int(upf.atomic_number) or basis.element != upf.element:
+        raise PPOrbMismatchError(
+            f"Element mismatch between orbital [{orb_label}: {basis.element}, Z={basis.atomic_number}] "
+            f"and pseudopotential [{pp_label}: {upf.element}, Z={upf.atomic_number}]."
+        )
+
+    if int(basis.lmax) < int(upf.l_max):
+        raise PPOrbMismatchError(
+            f"Angular-momentum mismatch for {basis.element} (Z={basis.atomic_number}): "
+            f"pseudopotential [{pp_label}] has nonlocal projector up to l_max={upf.l_max}, "
+            f"but orbital [{orb_label}] only reaches lmax={basis.lmax}."
+        )
+
+    elec_cap = sum(2.0 * (2 * s.l + 1) for s in basis.shells)
+    if elec_cap + 1.0e-9 < float(upf.z_valence):
+        raise PPOrbMismatchError(
+            f"Valence capacity mismatch for {basis.element} (Z={basis.atomic_number}): "
+            f"pseudopotential [{pp_label}] requires Z_val={upf.z_valence:g} electrons, "
+            f"but orbital [{orb_label}] holds at most {elec_cap:g} electrons."
+        )
+
+    cache_key = (
+        _pp_orb_content_fingerprint(basis, upf),
+        round(float(max_s_err_ev), 6),
+        round(float(max_occ_err_ev), 6),
+        round(float(max_err_per_e_ev), 6),
+    )
+    cached = _PP_ORB_COMPAT_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    r_orb = basis.r_grid_bohr
+    step = 2 if len(r_orb) > 650 else 1
+    r = r_orb[step:-1:step]
+    if len(r) < 16:
+        raise PPOrbMismatchError(
+            f"Radial grid too coarse ({len(r_orb)} pts) in orbital [{orb_label}] for compatibility check."
+        )
+    dr = float(r[1] - r[0])
+    n = len(r)
+
+    vloc = np.interp(r, upf.r_grid_bohr, upf.v_local_ha)
+    if upf.rho_atom_4pir2 is not None and float(np.max(upf.rho_atom_4pir2)) > 0.0:
+        rho4pi = np.interp(r, upf.r_grid_bohr, upf.rho_atom_4pir2, right=0.0)
+        q_in = float(np.trapezoid(rho4pi, r))
+        if q_in > 1.0e-6:
+            rho4pi = rho4pi * (float(upf.z_valence) / q_in)
+        q_enc = np.cumsum(rho4pi) * dr - 0.5 * rho4pi * dr
+        tail_int = np.cumsum((rho4pi / r)[::-1])[::-1] * dr - 0.5 * (rho4pi / r) * dr
+        vh = q_enc / r + tail_int
+        rho_val = rho4pi / (4.0 * math.pi * r * r)
+    else:
+        vh = np.zeros_like(r)
+        rho_val = np.zeros_like(r)
+
+    rho_c = (
+        np.interp(r, upf.r_grid_bohr, upf.rho_core_bohr3, right=0.0)
+        if (upf.has_nlcc and upf.rho_core_bohr3 is not None)
+        else np.zeros_like(r)
+    )
+    rho_tot = np.maximum(rho_val + rho_c, 1.0e-18)
+    rs = (3.0 / (4.0 * math.pi * rho_tot)) ** (1.0 / 3.0)
+    vx = -((3.0 / math.pi) * rho_tot) ** (1.0 / 3.0)
+    vc = np.where(
+        rs >= 1.0,
+        -0.1423
+        * (1.0 + (7.0 / 6.0) * 1.0529 * np.sqrt(rs) + (4.0 / 3.0) * 0.3334 * rs)
+        / (1.0 + 1.0529 * np.sqrt(rs) + 0.3334 * rs) ** 2,
+        0.0311 * np.log(rs)
+        - 0.0480
+        - 0.0311 / 3.0
+        + (2.0 / 3.0) * 0.0020 * rs * np.log(rs)
+        + (2.0 * (-0.0116) - 0.0020) * rs / 3.0,
+    )
+    v_eff = vloc + vh + vx + vc
+
+    # 4th-order finite-difference radial kinetic operator -0.5 d^2/dr^2 on u(r) = r*R(r)
+    t_mat = np.zeros((n, n), dtype=np.float64)
+    idx = np.arange(n)
+    t_mat[idx, idx] = 1.25 / (dr * dr)
+    t_mat[idx[:-1], idx[1:]] = t_mat[idx[1:], idx[:-1]] = (-2.0 / 3.0) / (dr * dr)
+    t_mat[idx[:-2], idx[2:]] = t_mat[idx[2:], idx[:-2]] = (1.0 / 24.0) / (dr * dr)
+    t_mat[0, :3] = [1.0 / (dr * dr), -0.5 / (dr * dr), 0.0]
+    t_mat[n - 1, n - 3 :] = [0.0, -0.5 / (dr * dr), 1.0 / (dr * dr)]
+    t_mat = 0.5 * (t_mat + t_mat.T)
+
+    cand_states: list[tuple[float, int, int, float]] = []
+    for l_ch in range(min(int(basis.lmax), 3) + 1):
+        sh_l = [s for s in basis.shells if s.l == l_ch]
+        if not sh_l:
+            continue
+        h_l = t_mat.copy()
+        h_l[idx, idx] += 0.5 * l_ch * (l_ch + 1) / (r * r) + v_eff
+        p_idx = [i for i, p in enumerate(upf.projectors) if p.l == l_ch]
+        if p_idx:
+            betas = np.stack(
+                [np.interp(r, upf.r_grid_bohr, upf.projectors[i].r_beta, right=0.0) for i in p_idx],
+                axis=1,
+            )
+            h_l += (betas @ upf.dij_ha[np.ix_(p_idx, p_idx)] @ betas.T) * dr
+        ev_grid = eigh(h_l, eigvals_only=True)
+        u_nao = np.stack(
+            [r * np.interp(r, r_orb, s.values) * math.sqrt(dr) for s in sh_l], axis=1
+        )
+        s_nao = u_nao.T @ u_nao
+        h_nao = u_nao.T @ h_l @ u_nao
+        ev_nao = eigh(h_nao, s_nao, eigvals_only=True)
+        for m_i in range(len(sh_l)):
+            de_ev = float((ev_nao[m_i] - ev_grid[m_i]) * HARTREE_TO_EV)
+            cand_states.append((float(ev_grid[m_i]), l_ch, m_i, de_ev))
+
+    cand_states.sort(key=lambda x: x[0])
+    rem = float(upf.z_valence)
+    s_err_ev: float | None = None
+    max_occ_ev = 0.0
+    tot_err_ev = 0.0
+    shell_errs: list[tuple[int, float, float]] = []
+    for _eg, l_ch, m_i, de_ev in cand_states:
+        if rem <= 1.0e-9:
+            break
+        occ = min(rem, 2.0 * (2 * l_ch + 1))
+        if l_ch == 0 and m_i == 0 and s_err_ev is None:
+            s_err_ev = de_ev
+        max_occ_ev = max(max_occ_ev, de_ev)
+        tot_err_ev += occ * de_ev
+        shell_errs.append((l_ch, occ, de_ev))
+        rem -= occ
+
+    s_val = 0.0 if s_err_ev is None else float(s_err_ev)
+    per_e = tot_err_ev / max(float(upf.z_valence), 1.0)
+    report = PPOrbCompatibilityReport(
+        element=basis.element,
+        atomic_number=int(basis.atomic_number),
+        s_shell_err_ev=s_val,
+        max_occ_err_ev=max_occ_ev,
+        err_per_electron_ev=per_e,
+        shell_errors_ev=tuple(shell_errs),
+    )
+
+    reasons: list[str] = []
+    if s_val > max_s_err_ev:
+        reasons.append(f"s-channel core error dE(l=0)={s_val:+.3f} eV > {max_s_err_ev:.3f} eV")
+    if max_occ_ev > max_occ_err_ev:
+        reasons.append(f"max occupied shell error={max_occ_ev:+.3f} eV > {max_occ_err_ev:.3f} eV")
+    if per_e > max_err_per_e_ev:
+        reasons.append(f"variational error/electron={per_e:+.3f} eV/e > {max_err_per_e_ev:.3f} eV/e")
+
+    if reasons:
+        shell_str = ", ".join(f"l={l}(occ={o:g}):{de:+.3f}eV" for l, o, de in shell_errs)
+        gen_str = f", generator={upf.metadata.generator!r}" if (upf.metadata and upf.metadata.generator) else ""
+        raise PPOrbMismatchError(
+            f"Pseudopotential/orbital mismatch detected for {basis.element} (Z={basis.atomic_number})!\n"
+            f"  Orbital:         {orb_label}\n"
+            f"  Pseudopotential: {pp_label}{gen_str}\n"
+            f"  Failed checks:   {'; '.join(reasons)}\n"
+            f"  Occupied shells: {shell_str}\n"
+            f"Each ABACUS `.orb` radial basis must match the exact pseudopotential family/version "
+            f"it was generated for (e.g., SG15_v1.0 `.upf` with SG15_v1.0 `.orb`, or PseudoDojo v0.4 "
+            f"with Dojo-NC-SR `.orb`). Mixing versions (such as v0.4 `.orb` with v0.5 `.upf`/`.psp8`) "
+            f"introduces severe core variational and phonon errors."
+        )
+
+    _PP_ORB_COMPAT_CACHE[cache_key] = report
+    return report
+
+
+def validate_pp_orb_maps(
+    basis_map: Mapping[int, NumericalOrbitalBasis],
+    upf_map: Mapping[int, NormConservingUPF],
+    *,
+    species: Sequence[int] | None = None,
+    max_s_err_ev: float = 0.05,
+    max_occ_err_ev: float = 0.35,
+    max_err_per_e_ev: float = 0.15,
+) -> dict[int, PPOrbCompatibilityReport]:
+    """Validate every `(basis_map[Z], upf_map[Z])` pair for `species` (or all shared `Z`)."""
+    zs = sorted(set(basis_map.keys()) & set(upf_map.keys())) if species is None else sorted({int(z) for z in species})
+    reports: dict[int, PPOrbCompatibilityReport] = {}
+    for z in zs:
+        if z not in basis_map or z not in upf_map:
+            raise FileNotFoundError(
+                f"Incomplete PP/ORB maps for Z={z}: in basis_map={z in basis_map}, in upf_map={z in upf_map}."
+            )
+        reports[z] = validate_pp_orb_pair(
+            basis_map[z],
+            upf_map[z],
+            max_s_err_ev=max_s_err_ev,
+            max_occ_err_ev=max_occ_err_ev,
+            max_err_per_e_ev=max_err_per_e_ev,
+        )
+    return reports
+
+
 def discover_pp_orb_maps(
     pp_orb_dir: str | Path,
     *,
     required_species: Sequence[int] | None = None,
+    verify_pp_orb_match: bool = True,
 ) -> tuple[dict[int, NumericalOrbitalBasis], dict[int, NormConservingUPF]]:
-    """Auto-discover ABACUS `.orb` and UPF v2 `.upf` files in `pp_orb_dir` keyed by atomic number `Z`."""
+    """Auto-discover ABACUS `.orb` and UPF/PSP8 files in `pp_orb_dir` keyed by atomic number `Z`.
+
+    When `verify_pp_orb_match=True` (default), strictly validates that every discovered `.orb`
+    matches its element's pseudopotential via `validate_pp_orb_maps`, raising `PPOrbMismatchError`
+    on any mismatched family/version pair.
+    """
     root = Path(pp_orb_dir)
     if not root.is_dir():
         raise FileNotFoundError(f"Pseudopotential/orbital directory not found: {root}")
@@ -637,6 +909,8 @@ def discover_pp_orb_maps(
                 f"Incomplete PP/ORB assets in {root}: missing .orb for Z={missing_orb}, "
                 f"missing .upf for Z={missing_upf}."
             )
+    if verify_pp_orb_match:
+        validate_pp_orb_maps(basis_map, upf_map, species=required_species)
     return basis_map, upf_map
 
 

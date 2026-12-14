@@ -296,6 +296,7 @@ def test_heterogeneous_dft_dense_otf_scf_and_bloch_autodiff() -> None:
         ecut_rho_ry=45.0,
         base_kmesh=(2, 2, 1),
         backend="dense",
+        verify_pp_orb_match=False,
     )[0]
     otf_ctx = build_single_otf_ks_context(
         "bc_het",
@@ -308,6 +309,7 @@ def test_heterogeneous_dft_dense_otf_scf_and_bloch_autodiff() -> None:
         ecut_rho_ry=45.0,
         kmesh=(2, 2, 1),
         block_cfg=OTFBlockConfig(target_block_points=512),
+        verify_pp_orb_match=False,
     )
 
     # Compact valid orbital space must be 4 + 13 = 17 (NOT 2 * 13 = 26)

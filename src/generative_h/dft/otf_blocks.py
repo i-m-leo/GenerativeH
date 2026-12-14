@@ -35,7 +35,11 @@ from generative_h.dft.integrals import (
     compute_one_electron_matrices,
     real_ylm_quantum,
 )
-from generative_h.dft.orb_upf import NormConservingUPF, NumericalOrbitalBasis
+from generative_h.dft.orb_upf import (
+    NormConservingUPF,
+    NumericalOrbitalBasis,
+    validate_pp_orb_maps,
+)
 from generative_h.dft.xc import XCFunctionalName, lda_pw92_exc_density, pbe_exc_density
 from generative_h.graph import (
     CrystalStructure,
@@ -1199,11 +1203,15 @@ def build_single_otf_ks_context(
     grid_shape_override: tuple[int, int, int] | None = None,
     block_cfg: OTFBlockConfig | None = None,
     shared_cache: RunSharedCache | None = None,
+    verify_pp_orb_match: bool = True,
 ) -> PeriodicOTFContext:
     """Prepare a single `PeriodicOTFContext` directly from geometry without ever building dense `psi_grid`."""
     from generative_h.dft.ks_engine import _choose_fft_grid_shape, _pad_periodic_graph_fast_np
 
     validate_dft_backend_options("otf", xc_functional="PBE", dtype=jnp.float64)
+    if verify_pp_orb_match:
+        uniq_z = sorted({int(z) for z in structure.atomic_numbers})
+        validate_pp_orb_maps(basis_map, upf_map, species=uniq_z)
 
     sp_tuple = (
         tuple(sorted({int(z) for z in basis_map.keys()}))

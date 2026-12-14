@@ -248,6 +248,7 @@ def test_heterogeneous_nlcc_jax_dfpt_and_ml_variational_forces_and_ifcs() -> Non
         cutoff_angstrom=8.7,
         ecut_rho_ry=45.0,
         kmesh=(2, 2, 1),
+        verify_pp_orb_match=False,
     )
     assert dctx.has_nlcc
     assert dctx.valid_orb_indices.shape == (17,)  # 4 (B) + 13 (C) compact Bloch dimension
@@ -856,8 +857,8 @@ def test_oncvpsp_psp8_and_upf_gz_parser(tmp_path: Path) -> None:
     assert float(parsed.r_grid_bohr[-1]) >= 14.0
     np.testing.assert_allclose(parsed.v_local_ha[-1], -4.0 / parsed.r_grid_bohr[-1], atol=1.0e-12)
 
-    # Auto-discovery must pick up .psp8.gz alongside .orb seamlessly
-    bm_d, um_d = discover_pp_orb_maps(psp_dir, required_species=(6,))
+    # Auto-discovery must pick up .psp8.gz alongside .orb seamlessly (synthetic toy psp8 -> skip atomic match)
+    bm_d, um_d = discover_pp_orb_maps(psp_dir, required_species=(6,), verify_pp_orb_match=False)
     assert 6 in bm_d and 6 in um_d
     assert um_d[6].l_max == 3
 
@@ -914,7 +915,16 @@ def test_general_space_group_symmetry_and_kerker_grid_dfpt() -> None:
     raw_g = build_periodic_graph(st_gr, cutoff=8.7, species_table=(6,))
     # ecut_rho_ry=90 gives grid (18, 18, 72) commensurate with both A (0,0) and B (1/3,1/3) sublattices
     dctx = build_differentiable_ks_context(
-        "gr_sym_dfpt", st_gr, raw_g, bm, um, species_table=(6,), cutoff_angstrom=8.7, ecut_rho_ry=90.0, kmesh=(4, 4, 1)
+        "gr_sym_dfpt",
+        st_gr,
+        raw_g,
+        bm,
+        um,
+        species_table=(6,),
+        cutoff_angstrom=8.7,
+        ecut_rho_ry=90.0,
+        kmesh=(4, 4, 1),
+        verify_pp_orb_match=False,
     )
     scf = run_differentiable_scf(dctx, bm, um, smearing_ev=0.15, tol_fock_ev=1.0e-8)
 
@@ -1001,7 +1011,16 @@ def test_mp1_and_gaussian_smearing_ad_forces_stress_and_dfpt() -> None:
     st = CrystalStructure(lattice=lat, atomic_numbers=np.array([6, 6], dtype=np.int32), cart_coords=coords)
     raw_g = build_periodic_graph(st, cutoff=8.7, species_table=(6,))
     dctx = build_differentiable_ks_context(
-        "gr_mp1", st, raw_g, bm, um, species_table=(6,), cutoff_angstrom=8.7, ecut_rho_ry=60.0, kmesh=(3, 3, 1)
+        "gr_mp1",
+        st,
+        raw_g,
+        bm,
+        um,
+        species_table=(6,),
+        cutoff_angstrom=8.7,
+        ecut_rho_ry=60.0,
+        kmesh=(3, 3, 1),
+        verify_pp_orb_match=False,
     )
     rf_tbl = compile_reciprocal_form_factor_table(dctx, um)
     sigma_mp1 = 0.55
@@ -1092,3 +1111,68 @@ def test_mp1_and_gaussian_smearing_ad_forces_stress_and_dfpt() -> None:
     )
     ifc_fd_0x = -(np.asarray(fp_d) - np.asarray(fm_d)) / (2.0 * du_dfpt)
     np.testing.assert_allclose(dfpt_mp1.ifc_selected_ev_ang2[0, 0], ifc_fd_0x, atol=2.0e-5)
+
+
+def test_strict_pp_orb_compatibility_enforcement() -> None:
+    """Verify matched PP+ORB pairs pass and mismatched PP/ORB families/versions raise PPOrbMismatchError."""
+    from dataclasses import replace as dc_replace
+
+    import pytest
+
+    from generative_h.dft.orb_upf import (
+        PPOrbMismatchError,
+        discover_pp_orb_maps,
+        parse_pseudopotential,
+        validate_pp_orb_pair,
+    )
+
+    c_orb = parse_abacus_orb(C_ORB_PATH)
+    c_upf = parse_upf_v2(C_UPF_PATH)
+
+    # 1. Matched SG15 Carbon must pass with tight atomic core accuracy
+    rep_c = validate_pp_orb_pair(c_orb, c_upf)
+    assert rep_c.s_shell_err_ev < 0.05
+    assert rep_c.max_occ_err_ev < 0.35
+
+    # 2. Element mismatch must fail immediately
+    b_orb, _ = _make_synthetic_species(c_orb, c_upf, z_num=5, element="B", z_valence=3.0)
+    with pytest.raises(PPOrbMismatchError, match="Element mismatch"):
+        validate_pp_orb_pair(b_orb, c_upf)
+
+    # 3. Corrupted core local potential (simulating wrong PP version/family) must fail in both
+    #    validate_pp_orb_pair AND build_differentiable_ks_context by default!
+    bad_vloc = c_upf.v_local_ha.copy()
+    bad_vloc[c_upf.r_grid_bohr < 1.5] -= 1.2
+    bad_c_upf = dc_replace(c_upf, v_local_ha=bad_vloc)
+    with pytest.raises(PPOrbMismatchError, match="Pseudopotential/orbital mismatch"):
+        validate_pp_orb_pair(c_orb, bad_c_upf)
+
+    lat = np.array([[2.46, 0.0, 0.0], [1.23, 2.13, 0.0], [0.0, 0.0, 10.0]], dtype=np.float64)
+    st = CrystalStructure(lattice=lat, atomic_numbers=np.array([6], dtype=np.int32), cart_coords=np.zeros((1, 3)))
+    raw_g = build_periodic_graph(st, cutoff=8.7, species_table=(6,))
+    with pytest.raises(PPOrbMismatchError):
+        build_differentiable_ks_context("bad_pair", st, raw_g, {6: c_orb}, {6: bad_c_upf}, cutoff_angstrom=8.7)
+
+    # 4. If real Pb SG15 + PseudoDojo v0.4/v0.5 assets are present locally, verify real-world cases too
+    sg15_dir = REPO_ROOT / "data" / "pp_orb_pb_sg15_dzp8"
+    v04_dir = REPO_ROOT / "data" / "pp_orb_pb_dzp9"
+    v05_dir = REPO_ROOT / "data" / "pp_orb_pb_dzp9_v05"
+    v05_psp_dir = REPO_ROOT / "data" / "pp_orb_pb_dzp9_v05_psp8"
+    if sg15_dir.is_dir() and v04_dir.is_dir():
+        bm_sg, um_sg = discover_pp_orb_maps(sg15_dir, required_species=(82,))
+        bm_v4, um_v4 = discover_pp_orb_maps(v04_dir, required_species=(82,))
+        assert 82 in bm_sg and 82 in bm_v4
+        with pytest.raises(PPOrbMismatchError):
+            validate_pp_orb_pair(bm_sg[82], um_v4[82])
+        with pytest.raises(PPOrbMismatchError):
+            validate_pp_orb_pair(bm_v4[82], um_sg[82])
+    if v05_dir.is_dir():
+        with pytest.raises(PPOrbMismatchError):
+            discover_pp_orb_maps(v05_dir, required_species=(82,))
+    if v05_psp_dir.is_dir():
+        with pytest.raises(PPOrbMismatchError):
+            discover_pp_orb_maps(v05_psp_dir, required_species=(82,))
+        orb_v4 = parse_abacus_orb(next(v05_psp_dir.glob("*.orb")))
+        psp_v5 = parse_pseudopotential(next(v05_psp_dir.glob("*.psp8")))
+        with pytest.raises(PPOrbMismatchError):
+            validate_pp_orb_pair(orb_v4, psp_v5)

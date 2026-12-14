@@ -40,7 +40,11 @@ from generative_h.dft.integrals import (
     compute_one_electron_matrices,
     real_ylm_quantum,
 )
-from generative_h.dft.orb_upf import NormConservingUPF, NumericalOrbitalBasis
+from generative_h.dft.orb_upf import (
+    NormConservingUPF,
+    NumericalOrbitalBasis,
+    validate_pp_orb_maps,
+)
 from generative_h.dft.otf_blocks import (
     _JIT_OTF_FOCK_TENSORS,
     EnergyBreakdown,
@@ -390,6 +394,7 @@ def build_periodic_ks_contexts(
     otf_block_config: OTFBlockConfig | None = None,
     species_table: Sequence[int] | None = None,
     shared_cache: RunSharedCache | None = None,
+    verify_pp_orb_match: bool = True,
 ) -> list[AnyKSContext]:
     """Precompute bucket-aligned periodic Kohn-Sham contexts (`backend='dense'` or `'otf'`)."""
     resolved_backend = validate_dft_backend_options(backend, xc_functional="PBE", dtype=jnp.float64)
@@ -409,6 +414,8 @@ def build_periodic_ks_contexts(
         by_n_atoms.setdefault(len(st.atomic_numbers), []).append(idx)
 
     uniq_z_all = sorted({int(z) for _, st, _ in items for z in st.atomic_numbers})
+    if verify_pp_orb_match:
+        validate_pp_orb_maps(basis_map, upf_map, species=uniq_z_all)
     sp_tuple = tuple(uniq_z_all) if species_table is None else tuple(int(z) for z in species_table)
 
     if resolved_backend == "otf":
@@ -452,6 +459,7 @@ def build_periodic_ks_contexts(
                     grid_shape_override=grid_shape,
                     block_cfg=base_bcfg,
                     shared_cache=shared_cache,
+                    verify_pp_orb_match=verify_pp_orb_match,
                 )
                 for i in group_indices
             ]
@@ -482,6 +490,7 @@ def build_periodic_ks_contexts(
                         grid_shape_override=grid_shape,
                         block_cfg=aligned_cfg,
                         shared_cache=shared_cache,
+                        verify_pp_orb_match=verify_pp_orb_match,
                     )
                     for i in group_indices
                 ]

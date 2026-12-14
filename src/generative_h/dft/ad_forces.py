@@ -48,7 +48,11 @@ from generative_h.dft.ks_engine import (
     _pad_periodic_graph_fast_np,
     build_label_free_atomic_density,
 )
-from generative_h.dft.orb_upf import NormConservingUPF, NumericalOrbitalBasis
+from generative_h.dft.orb_upf import (
+    NormConservingUPF,
+    NumericalOrbitalBasis,
+    validate_pp_orb_maps,
+)
 from generative_h.dft.otf_blocks import (
     OTFBlockConfig,
     compute_active_grid_indices,
@@ -1478,10 +1482,13 @@ def build_differentiable_ks_context(
     kmesh: tuple[int, int, int] = (6, 6, 1),
     disp_margin_bohr: float = 0.45,
     otf_block_config: OTFBlockConfig | None = None,
+    verify_pp_orb_match: bool = True,
 ) -> DifferentiableKSContext:
     """Build a PyTree coordinate-differentiable periodic NAO Kohn-Sham context."""
     n_real = len(structure.atomic_numbers)
     uniq_z = tuple(sorted({int(z) for z in structure.atomic_numbers}))
+    if verify_pp_orb_match:
+        validate_pp_orb_maps(basis_map, upf_map, species=uniq_z)
     sp_tuple = uniq_z if species_table is None else tuple(int(z) for z in species_table)
     min_req_cut = 2.0 * max(basis_map[z].rcut_bohr for z in uniq_z) * BOHR_TO_ANGSTROM
     if cutoff_angstrom < min_req_cut - 1.0e-3:

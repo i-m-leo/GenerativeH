@@ -67,12 +67,16 @@ from generative_h.dft.orb_upf import (
     NumericalOrbitalBasis,
     ONCVPSPMetadata,
     OrbitalShellRadial,
+    PPOrbCompatibilityReport,
+    PPOrbMismatchError,
     discover_pp_orb_maps,
     parse_abacus_orb,
     parse_oncvpsp_psp8,
     parse_pseudopotential,
     parse_upf_v2,
     recommended_cutoff_angstrom,
+    validate_pp_orb_maps,
+    validate_pp_orb_pair,
 )
 from generative_h.dft.otf_blocks import (
     CompiledOrbitalBasisTable,
@@ -158,6 +162,8 @@ __all__ = [
     "OTFBucketStats",
     "OTFCapacityOverflowError",
     "OrbitalShellRadial",
+    "PPOrbCompatibilityReport",
+    "PPOrbMismatchError",
     "OuterEvalOutput",
     "PeriodicKSContext",
     "PeriodicOTFContext",
@@ -244,4 +250,6 @@ __all__ = [
     "train_unsupervised_dft_streaming",
     "update_graph_coords_jax",
     "validate_dft_backend_options",
+    "validate_pp_orb_maps",
+    "validate_pp_orb_pair",
 ]
