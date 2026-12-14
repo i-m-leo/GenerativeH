@@ -252,8 +252,8 @@ class GenerativeHModel(eqx.Module):
         new_onsite = self.head.onsite_ls0_even.with_initialized_scalar_bias(mean_onsite_blocks)
         return eqx.tree_at(lambda m: m.head.onsite_ls0_even, self, new_onsite)
 
-    def __call__(self, graph: PeriodicCrystalGraph) -> tuple[Array, Array]:
-        """Predict Hermitian `(H_onsite, H_offsite)` blocks in eV for a `PeriodicCrystalGraph`."""
+    def encode_graph(self, graph: PeriodicCrystalGraph) -> tuple[IrrepTuple, IrrepTuple]:
+        """Extract `O(2) x Z_2^T` equivariant node and edge irreps `(v, e)` before readout."""
         cfg = self.config
         dtype = self.node_species_emb.dtype
         n_sectors = cfg.n_sectors
@@ -350,8 +350,11 @@ class GenerativeHModel(eqx.Module):
             return (v_next, e_next), None
 
         (v, e), _ = jax.lax.scan(_scan_step, (v, e), dyn_blocks)
+        return v, e
 
-        # 6. Reconstruct Hermitian orbital blocks via Wigner-Eckart Clebsch-Gordan head
+    def __call__(self, graph: PeriodicCrystalGraph) -> tuple[Array, Array]:
+        """Predict Hermitian `(H_onsite, H_offsite)` blocks in eV for a `PeriodicCrystalGraph`."""
+        v, e = self.encode_graph(graph)
         return self.head(
             v=v,
             e=e,
