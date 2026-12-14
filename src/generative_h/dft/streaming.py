@@ -39,7 +39,6 @@ import jax.numpy as jnp
 import numpy as np
 import optax
 from jax import Array
-from scipy.linalg import solve_triangular
 
 from generative_h.dft.density_matrix import (
     assemble_bloch_jax,
@@ -54,10 +53,7 @@ from generative_h.dft.geometry_io import (
     load_geometry_dataset,
     validate_dft_backend_options,
 )
-from generative_h.dft.integrals import (
-    compute_ewald_ion_energy_ev,
-    compute_one_electron_matrices,
-)
+from generative_h.dft.integrals import compute_ewald_ion_energy_ev
 from generative_h.dft.ks_engine import (
     AnyKSContext,
     _choose_fft_grid_shape,
@@ -677,7 +673,12 @@ class BoundedStaticContextCache:
             self.stats.edge_bucket_promotions += 1
 
         p_graph = _pad_periodic_graph_fast_np(raw_graph, nodes_pad, edges_pad, self.cutoff_angstrom)
-        s_on, s_off, h1_on, h1_off = compute_one_electron_matrices(
+        from generative_h.dft.ad_forces import (
+            assemble_bloch_overlap_chol_inv_np,
+            compute_one_electron_matrices_cached_np,
+        )
+
+        s_on, s_off, h1_on, h1_off = compute_one_electron_matrices_cached_np(
             st, p_graph, self.basis_map, self.upf_map
         )
         e_ewald = float(compute_ewald_ion_energy_ev(st, self.upf_map))
@@ -702,30 +703,9 @@ class BoundedStaticContextCache:
 
         struct_species = tuple(sorted({int(z) for z in st.atomic_numbers}))
         d_max = max(self.basis_map[z].num_orbitals for z in struct_species)
-        n_k = len(k_frac_np)
-        m_tot = n_real * d_max
-        sk_np = np.zeros((n_k, m_tot, m_tot), dtype=np.complex128)
-        for ia in range(n_real):
-            r0, r1 = ia * d_max, (ia + 1) * d_max
-            sk_np[:, r0:r1, r0:r1] = s_on[ia][None, :, :]
-        for ia in range(n_real):
-            r0, r1 = ia * d_max, (ia + 1) * d_max
-            for ja in range(n_real):
-                c0, c1 = ja * d_max, (ja + 1) * d_max
-                sel = emask_e & (src_e == ia) & (dst_e == ja)
-                if np.any(sel):
-                    sk_np[:, r0:r1, c0:c1] += np.einsum("ke,eab->kab", phases_fwd_np[:, sel], s_off[sel])
-        sk_np = 0.5 * (sk_np + np.conj(np.swapaxes(sk_np, -1, -2)))
         valid_orb_idx_np = build_valid_orbital_indices(st.atomic_numbers, self.basis_map, d_max)
-        if len(valid_orb_idx_np) != m_tot:
-            sk_packed = sk_np[:, valid_orb_idx_np, :][:, :, valid_orb_idx_np]
-        else:
-            sk_packed = sk_np
-        m_valid = int(sk_packed.shape[-1])
-        eye_1 = np.eye(m_valid, dtype=np.complex128)
-        chol_inv_np = np.stack(
-            [solve_triangular(np.linalg.cholesky(sk_packed[ik]), eye_1, lower=True) for ik in range(n_k)],
-            axis=0,
+        chol_inv_np = assemble_bloch_overlap_chol_inv_np(
+            s_on, s_off, phases_fwd_np, src_e, dst_e, emask_e, valid_orb_idx_np, n_real, d_max
         )
         w_reg_np = np.asarray(
             _compute_regularized_lowdin_metric(
