@@ -1953,6 +1953,7 @@ def train_unsupervised_dft_streaming(
             spectral_extra_bands=cfg.spectral_extra_bands,
             eig_target_low_sg=eig_target_low_sg,
             valid_orb_indices=valid_orb_indices,
+            smearing_type=cfg.smearing_type,
         )
         updates, new_o_state = optimizer.update(
             grads, o_state, eqx.filter(m, eqx.is_inexact_array)
@@ -2000,6 +2001,7 @@ def train_unsupervised_dft_streaming(
                 cfg.smearing_ev,
                 ctx.valid_orb_indices,
                 ctx.d_orb,
+                cfg.smearing_type,
             )
             e_tot, ht_on, ht_off = evaluate_ks_energy_and_fock_jit(
                 ctx, r_on, r_off, xc_functional=cfg.xc_functional

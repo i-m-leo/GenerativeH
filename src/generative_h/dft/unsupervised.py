@@ -26,8 +26,10 @@ import optax
 from jax import Array
 
 from generative_h.dft.density_matrix import (
+    SmearingType,
     assemble_bloch_jax,
     bloch_to_real_space_density_jax,
+    normalize_smearing_type,
     solve_bloch_density_matrix_jax,
 )
 from generative_h.dft.geometry_io import validate_dft_backend_options
@@ -58,6 +60,7 @@ class UnsupervisedDFTConfig:
     loss_mode: UnsupervisedLossMode = "generalized_variational"
     xc_functional: XCFunctionalName = "PBE"
     smearing_ev: float = 0.03
+    smearing_type: SmearingType = "fd"
     variational_weight: float = 0.03
     fock_weight: float = 1.0
     ortho_kspace_weight: float = 0.25
@@ -397,6 +400,7 @@ def _variational_inner_loss_against_target(
     spectral_extra_bands: int = 8,
     eig_target_low_sg: Array | None = None,
     valid_orb_indices: Array | None = None,
+    smearing_type: SmearingType = "fd",
 ) -> tuple[Array, tuple[Array, Array, Array, Array]]:
     """Fast inner loss against a stabilized/damped Fock target `H_bar` (zero 3D-FFT grid ops)."""
     pred_on, pred_off = model(graph)
@@ -428,6 +432,7 @@ def _variational_inner_loss_against_target(
             k_weights,
             n_electrons=n_electrons,
             smearing_ev=smearing_ev,
+            smearing_type=smearing_type,
         )
         rho_on, rho_off = bloch_to_real_space_density_jax(
             rho_k,
@@ -561,6 +566,7 @@ def unsupervised_dft_loss_tensors(
     onsite_loss_weight: float = 0.5,
     valid_orb_indices: Array | None = None,
     rho_core_full: Array | None = None,
+    smearing_type: SmearingType = "fd",
 ) -> tuple[Array, tuple[Array, Array, Array, Array]]:
     """Compute switchable single-step unsupervised Kohn-Sham DFT loss & physical diagnostics (`dense`)."""
     validate_dft_backend_options(
@@ -587,6 +593,7 @@ def unsupervised_dft_loss_tensors(
         k_weights,
         n_electrons=n_electrons,
         smearing_ev=smearing_ev,
+        smearing_type=smearing_type,
     )
     rho_on, rho_off = bloch_to_real_space_density_jax(
         rho_k,
@@ -747,6 +754,7 @@ def unsupervised_dft_loss_otf_tensors(
     onsite_loss_weight: float = 0.5,
     valid_orb_indices: Array | None = None,
     rho_core_full: Array | None = None,
+    smearing_type: SmearingType = "fd",
 ) -> tuple[Array, tuple[Array, Array, Array, Array]]:
     """Compute single-step unsupervised Kohn-Sham DFT loss on `PeriodicOTFContext` (`otf` backend)."""
     validate_dft_backend_options(
@@ -774,6 +782,7 @@ def unsupervised_dft_loss_otf_tensors(
         k_weights,
         n_electrons=n_electrons,
         smearing_ev=smearing_ev,
+        smearing_type=smearing_type,
     )
     rho_on, rho_off = bloch_to_real_space_density_jax(
         rho_k,
@@ -864,6 +873,7 @@ def unsupervised_dft_loss_otf_tensors(
         mae_loss_weight=mae_loss_weight,
         onsite_loss_weight=onsite_loss_weight,
         valid_orb_indices=valid_orb_indices,
+        smearing_type=smearing_type,
     )
     e_per_atom = jax.lax.stop_gradient(e_tot_ev + minus_ts_ev) / float(n_real_atoms)
     return total_loss, (e_per_atom, mae_on, mae_off, mae_all)
@@ -925,6 +935,7 @@ def compute_unsupervised_dft_loss(
             onsite_loss_weight=config.onsite_loss_weight,
             valid_orb_indices=ctx.valid_orb_indices,
             rho_core_full=ctx.rho_core_full_bohr3,
+            smearing_type=normalize_smearing_type(config.smearing_type),
         )
 
     validate_dft_backend_options(
@@ -976,6 +987,7 @@ def compute_unsupervised_dft_loss(
         onsite_loss_weight=config.onsite_loss_weight,
         valid_orb_indices=ctx.valid_orb_indices,
         rho_core_full=ctx.rho_core_full_bohr3,
+        smearing_type=normalize_smearing_type(config.smearing_type),
     )
 
 
@@ -1174,6 +1186,7 @@ def train_unsupervised_dft(
             mae_loss_weight=cfg.mae_loss_weight,
             onsite_loss_weight=cfg.onsite_loss_weight,
             valid_orb_indices=valid_orb_indices,
+            smearing_type=normalize_smearing_type(cfg.smearing_type),
         )
         updates, new_o_state = optimizer.update(
             grads, o_state, eqx.filter(m, eqx.is_inexact_array)
@@ -1261,6 +1274,7 @@ def train_unsupervised_dft(
             onsite_loss_weight=cfg.onsite_loss_weight,
             valid_orb_indices=valid_orb_indices,
             rho_core_full=rho_core_full,
+            smearing_type=normalize_smearing_type(cfg.smearing_type),
         )
         updates, new_o_state = optimizer.update(
             grads, o_state, eqx.filter(m, eqx.is_inexact_array)
@@ -1315,6 +1329,7 @@ def train_unsupervised_dft(
                     cfg.smearing_ev,
                     ctx.valid_orb_indices,
                     ctx.d_orb,
+                    normalize_smearing_type(cfg.smearing_type),
                 )
                 e_tot, ht_on, ht_off = evaluate_ks_energy_and_fock_jit(
                     ctx, r_on, r_off, xc_functional=cfg.xc_functional
@@ -1442,6 +1457,7 @@ def train_unsupervised_dft(
                     cfg.smearing_ev,
                     ctx.valid_orb_indices,
                     ctx.d_orb,
+                    normalize_smearing_type(cfg.smearing_type),
                 )
                 e_tot, ht_on, ht_off = evaluate_ks_energy_and_fock_jit(
                     ctx, r_on, r_off, xc_functional=cfg.xc_functional
