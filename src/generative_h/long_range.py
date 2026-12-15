@@ -42,6 +42,7 @@ Following variational & tight-binding electrostatics (`HamGNN-LR` `arXiv:2603.20
 from __future__ import annotations
 
 import math
+from typing import Literal
 
 import equinox as eqx
 import jax
@@ -224,6 +225,63 @@ def _asinh_vector(vec: Array, ref_scale: float = 1.0) -> Array:
     return vec * (jnp.arcsinh(norm / s) / (norm / s))
 
 
+def compute_bond_conserved_charges(
+    chi: Array,
+    species_idx: Array,
+    edge_src: Array,
+    edge_dst: Array,
+    edge_dist: Array,
+    node_mask: Array,
+    edge_mask: Array,
+    pair_conductance_raw: Array,
+    *,
+    bond_cutoff: float = 3.5,
+    max_bond_flux: float = 1.0,
+) -> Array:
+    """Compute strictly locally conserved split-charge monopoles `q_i = sum_{j in N(i)} Delta q_{i->j}`.
+
+    Uses antisymmetric bond fluxes `Delta q_{i->j} = soft_cap(env(d_ij) * g_{Z_i Z_j} * (chi_i - chi_j))`
+    with symmetric species-pair conductance `g_{AB} = g_{BA} > 0` and smooth `C^1` cosine envelope
+    `env(d)` vanishing for `d >= bond_cutoff`.
+
+    Guarantees:
+      1. Exact charge conservation `sum_i q_i == 0` to machine precision across arbitrary
+         stoichiometries (e.g. neutral vacancies `Si_16 O_31` vs host `Si_16 O_32`) without
+         global `1/N` mean-subtraction artifacts.
+      2. Infrared stability in disordered amorphous solids: Fourier fluctuations scale as
+         `delta q(G) = O(|G|)` as `G -> 0`, preventing `sqrt(L)` Coulomb noise divergence.
+      3. Exact `O(3)` invariance, `Z_2^T` evenness, and intensive supercell invariance.
+    """
+    dt = chi.dtype
+    n_mask_f = node_mask.astype(dt)
+    e_mask_f = edge_mask.astype(dt)
+    r_cut = jnp.asarray(float(bond_cutoff), dtype=dt)
+
+    # Smooth C^1 cosine envelope vanishing at r_cut
+    u = jnp.clip(edge_dist.astype(dt) / r_cut, jnp.zeros((), dtype=dt), jnp.ones((), dtype=dt))
+    env = (
+        0.5
+        * (1.0 + jnp.cos(math.pi * u))
+        * (edge_dist.astype(dt) < r_cut).astype(dt)
+        * e_mask_f
+    )  # (E,)
+
+    # Strictly symmetric positive pair conductance g_{AB} == g_{BA}
+    g_sym = jax.nn.softplus(
+        0.5 * (pair_conductance_raw + jnp.swapaxes(pair_conductance_raw, 0, 1))
+    )
+    g_e = g_sym[species_idx[edge_src], species_idx[edge_dst]]  # (E,) or (E, C)
+    d_chi = chi[edge_src] - chi[edge_dst]  # (E,) or (E, C), strictly antisymmetric
+
+    env_b = env if chi.ndim == 1 else env[:, None]
+    raw_flux = env_b * g_e * d_chi
+    # _soft_cap_scalar is strictly odd => preserves exact flux_{j->i} == -flux_{i->j}
+    flux_e = _soft_cap_scalar(raw_flux, max_bond_flux) * (e_mask_f if chi.ndim == 1 else e_mask_f[:, None])
+
+    q = jnp.zeros_like(chi).at[edge_src].add(flux_e)
+    return q * (n_mask_f if chi.ndim == 1 else n_mask_f[:, None])
+
+
 def compute_ewald_potential_and_field(
     lattice: Array,
     cart_coords: Array,
@@ -328,6 +386,9 @@ class EquivariantEwaldFieldBlock(eqx.Module):
     lr_channels: int = eqx.field(static=True)
     use_monopole: bool = eqx.field(static=True)
     use_dipole: bool = eqx.field(static=True)
+    charge_mode: Literal["bond_flux", "atomic"] = eqx.field(static=True)
+    use_potential_feedback: bool = eqx.field(static=True)
+    bond_cutoff: float = eqx.field(static=True)
     min_sigma: float = eqx.field(static=True)
     max_charge: float = eqx.field(static=True)
     max_dipole: float = eqx.field(static=True)
@@ -335,6 +396,7 @@ class EquivariantEwaldFieldBlock(eqx.Module):
     norm: EquivariantMergeLayerNorm
     monopole_weight: Array | None
     monopole_bias: Array | None
+    bond_conductance_raw: Array | None
     dipole_weight: Array | None
     raw_sigmas: Array
     phi_proj_w1: Array
@@ -355,10 +417,13 @@ class EquivariantEwaldFieldBlock(eqx.Module):
         lr_channels: int = 16,
         use_monopole: bool = True,
         use_dipole: bool = True,
-        sigma_range: tuple[float, float] = (2.2, 5.0),
-        min_sigma: float = 1.6,
+        charge_mode: Literal["bond_flux", "atomic"] = "bond_flux",
+        use_potential_feedback: bool = False,
+        bond_cutoff: float = 3.5,
+        sigma_range: tuple[float, float] = (2.6, 5.5),
+        min_sigma: float = 2.0,
         max_charge: float = 2.0,
-        max_dipole: float = 0.5,
+        max_dipole: float = 0.25,
         dtype: jnp.dtype = jnp.float64,
         key: Array,
     ) -> None:
@@ -366,6 +431,8 @@ class EquivariantEwaldFieldBlock(eqx.Module):
             raise ValueError("At least one of use_monopole or use_dipole must be True.")
         if lr_channels < 1:
             raise ValueError("lr_channels must be >= 1.")
+        if charge_mode not in ("bond_flux", "atomic"):
+            raise ValueError(f"Unsupported charge_mode: {charge_mode!r}")
         if sigma_range[0] <= min_sigma:
             raise ValueError(
                 f"sigma_range[0] ({sigma_range[0]}) must be strictly greater than min_sigma ({min_sigma})."
@@ -374,6 +441,9 @@ class EquivariantEwaldFieldBlock(eqx.Module):
         self.num_species = int(num_species)
         self.use_monopole = bool(use_monopole)
         self.use_dipole = bool(use_dipole) and (lmax >= 1)
+        self.charge_mode = charge_mode
+        self.use_potential_feedback = bool(use_potential_feedback)
+        self.bond_cutoff = float(bond_cutoff)
         self.lmax_lr = 1 if (lmax >= 1) else 0
         self.lr_channels = int(lr_channels)
         self.min_sigma = float(min_sigma)
@@ -400,9 +470,17 @@ class EquivariantEwaldFieldBlock(eqx.Module):
                 * (0.1 / math.sqrt(c0))
             )
             self.monopole_bias = jnp.zeros((self.num_species, self.lr_channels), dtype=dtype)
+            if self.charge_mode == "bond_flux":
+                init_g = _inv_softplus(0.5)
+                self.bond_conductance_raw = jnp.full(
+                    (self.num_species, self.num_species, self.lr_channels), init_g, dtype=dtype
+                )
+            else:
+                self.bond_conductance_raw = None
         else:
             self.monopole_weight = None
             self.monopole_bias = None
+            self.bond_conductance_raw = None
 
         if self.use_dipole:
             c1 = c_by_l[1]
@@ -418,8 +496,9 @@ class EquivariantEwaldFieldBlock(eqx.Module):
         raw_s = np.array([_inv_softplus(float(s) - self.min_sigma) for s in init_sigmas])
         self.raw_sigmas = jnp.asarray(raw_s, dtype=dtype)
 
-        # Scalar potential injection: (phi, ||E||) -> 2*lr_channels -> hidden -> c0 with ZERO-INIT gate
-        in_scalar_dim = 2 * self.lr_channels
+        # Scalar injection: strictly gauge-invariant ||E|| only when use_potential_feedback=False,
+        # or (phi, ||E||) when use_potential_feedback=True. Zero-init residual gate.
+        in_scalar_dim = (2 * self.lr_channels) if self.use_potential_feedback else self.lr_channels
         self.phi_proj_w1 = jax.random.normal(
             k_w1, (in_scalar_dim, c0), dtype=dtype
         ) / math.sqrt(in_scalar_dim)
@@ -454,8 +533,13 @@ class EquivariantEwaldFieldBlock(eqx.Module):
         k_miller: Array,
         k_mask: Array,
         node_mask: Array,
+        *,
+        edge_src: Array | None = None,
+        edge_dst: Array | None = None,
+        edge_dist: Array | None = None,
+        edge_mask: Array | None = None,
     ) -> tuple[Array, ...]:
-        """Inject reciprocal-space Ewald `(phi, E)` into `(v[0], v[1])` with exact `O(3) x Z_2^T` equivariance."""
+        """Inject reciprocal-space Ewald field feedback into `(v[0], v[1])` with exact `O(3) x Z_2^T` equivariance."""
         v_sub = tuple(vl[:, :, :2, :] for vl in v[: self.lmax_lr + 1])
         v_n = self.norm(v_sub)
         assert isinstance(v_n, tuple)
@@ -469,7 +553,32 @@ class EquivariantEwaldFieldBlock(eqx.Module):
             w_q = self.monopole_weight[species_idx]  # (N, C0, C_lr)
             b_q = self.monopole_bias[species_idx]  # (N, C_lr)
             q_raw = jnp.einsum("nc,nck->nk", v0, w_q) + b_q
-            q_bounded = _soft_cap_scalar(q_raw, self.max_charge) * n_mask_f[:, None]
+            chi_bounded = _soft_cap_scalar(q_raw, self.max_charge) * n_mask_f[:, None]
+            if self.charge_mode == "bond_flux":
+                if (
+                    edge_src is None
+                    or edge_dst is None
+                    or edge_dist is None
+                    or edge_mask is None
+                    or self.bond_conductance_raw is None
+                ):
+                    raise ValueError(
+                        "`charge_mode='bond_flux'` requires edge_src, edge_dst, edge_dist, and edge_mask."
+                    )
+                q_bounded = compute_bond_conserved_charges(
+                    chi_bounded,
+                    species_idx,
+                    edge_src,
+                    edge_dst,
+                    edge_dist,
+                    node_mask,
+                    edge_mask,
+                    self.bond_conductance_raw,
+                    bond_cutoff=self.bond_cutoff,
+                    max_bond_flux=1.0,
+                )
+            else:
+                q_bounded = chi_bounded
         else:
             q_bounded = jnp.zeros((n_nodes, self.lr_channels), dtype=dt)
 
@@ -498,12 +607,15 @@ class EquivariantEwaldFieldBlock(eqx.Module):
             subtract_self_potential=True,
         )
 
-        # Pointwise smooth compression (strictly intensive under supercell replication!)
-        phi_feat = jnp.arcsinh(phi_mc)  # (N, C_lr)
+        # Strictly intensive compression; gauge-invariant ||E|| only when use_potential_feedback=False
         e_norm_feat = jnp.arcsinh(
             jnp.sqrt(jnp.sum(e_mc * e_mc, axis=-1) + jnp.asarray(1e-12, dtype=dt))
-        )  # (N, C_lr), O(3)-invariant scalar
-        s_in = jnp.concatenate([phi_feat, e_norm_feat], axis=-1)  # (N, 2*C_lr)
+        )  # (N, C_lr), O(3)-invariant & gauge-invariant scalar
+        if self.use_potential_feedback:
+            phi_feat = jnp.arcsinh(phi_mc)  # (N, C_lr)
+            s_in = jnp.concatenate([phi_feat, e_norm_feat], axis=-1)  # (N, 2*C_lr)
+        else:
+            s_in = e_norm_feat  # (N, C_lr)
         h_s = jax.nn.silu(s_in @ self.phi_proj_w1 + self.phi_proj_b1 + self.phi_species_bias[species_idx])
         dv0 = (h_s @ self.phi_proj_w2) * self.gate_phi[None, :] * n_mask_f[:, None]
 
@@ -533,6 +645,8 @@ class LongRangeElectrostaticHead(eqx.Module):
     lmax_lr: int = eqx.field(static=True)
     use_monopole: bool = eqx.field(static=True)
     use_dipole: bool = eqx.field(static=True)
+    charge_mode: Literal["bond_flux", "atomic"] = eqx.field(static=True)
+    bond_cutoff: float = eqx.field(static=True)
     species_orbital_dims: tuple[int, ...] = eqx.field(static=True)
     max_orbital_dim: int = eqx.field(static=True)
     min_sigma: float = eqx.field(static=True)
@@ -542,6 +656,7 @@ class LongRangeElectrostaticHead(eqx.Module):
     norm: EquivariantMergeLayerNorm
     monopole_weight: Array | None
     monopole_bias: Array | None
+    bond_conductance_raw: Array | None
     dipole_weight: Array | None
     raw_sigma: Array
     lr_scale: Array
@@ -557,11 +672,13 @@ class LongRangeElectrostaticHead(eqx.Module):
         channels_by_l: tuple[int, ...] | None = None,
         use_monopole: bool = True,
         use_dipole: bool = True,
-        init_sigma: float = 2.5,
+        charge_mode: Literal["bond_flux", "atomic"] = "bond_flux",
+        bond_cutoff: float = 3.5,
+        init_sigma: float = 2.8,
         min_sigma: float | None = None,
         init_lr_scale: float = 0.02,
         max_charge: float = 2.5,
-        max_dipole: float = 0.5,
+        max_dipole: float = 0.25,
         dtype: jnp.dtype = jnp.float64,
         key: Array,
     ) -> None:
@@ -569,8 +686,10 @@ class LongRangeElectrostaticHead(eqx.Module):
             raise ValueError("At least one of use_monopole or use_dipole must be True.")
         if use_dipole and lmax < 1:
             raise ValueError("use_dipole=True requires lmax >= 1.")
+        if charge_mode not in ("bond_flux", "atomic"):
+            raise ValueError(f"Unsupported charge_mode: {charge_mode!r}")
         resolved_min_sigma = (
-            min(1.5, 0.5 * float(init_sigma)) if min_sigma is None else float(min_sigma)
+            min(2.0, 0.5 * float(init_sigma)) if min_sigma is None else float(min_sigma)
         )
         if init_sigma <= resolved_min_sigma:
             raise ValueError(
@@ -580,6 +699,8 @@ class LongRangeElectrostaticHead(eqx.Module):
         self.num_species = int(num_species)
         self.use_monopole = bool(use_monopole)
         self.use_dipole = bool(use_dipole)
+        self.charge_mode = charge_mode
+        self.bond_cutoff = float(bond_cutoff)
         self.lmax_lr = 1 if self.use_dipole else 0
         self.species_orbital_dims = tuple(int(d) for d in species_orbital_dims)
         self.max_orbital_dim = max(self.species_orbital_dims)
@@ -607,9 +728,17 @@ class LongRangeElectrostaticHead(eqx.Module):
                 * (0.05 / math.sqrt(c0))
             )
             self.monopole_bias = jnp.zeros((self.num_species,), dtype=dtype)
+            if self.charge_mode == "bond_flux":
+                init_g = _inv_softplus(0.5)
+                self.bond_conductance_raw = jnp.full(
+                    (self.num_species, self.num_species), init_g, dtype=dtype
+                )
+            else:
+                self.bond_conductance_raw = None
         else:
             self.monopole_weight = None
             self.monopole_bias = None
+            self.bond_conductance_raw = None
 
         if self.use_dipole:
             c1 = c_lr_by_l[1]
@@ -643,6 +772,11 @@ class LongRangeElectrostaticHead(eqx.Module):
         v: IrrepRep,
         species_idx: Array,
         node_mask: Array,
+        *,
+        edge_src: Array | None = None,
+        edge_dst: Array | None = None,
+        edge_dist: Array | None = None,
+        edge_mask: Array | None = None,
     ) -> tuple[Array, Array | None]:
         """Decode neutralized `0eE` latent charges `q_tilde` `(N,)` and `1oE` Cartesian dipoles `p` `(N, 3)`."""
         if isinstance(v, tuple):
@@ -663,8 +797,32 @@ class LongRangeElectrostaticHead(eqx.Module):
             v_0ee = v_n[0][:, :, 0, 0] if isinstance(v_n, tuple) else v_n[:, :, 0, 0]
             w_q = self.monopole_weight[species_idx, : v_0ee.shape[1]]
             b_q = self.monopole_bias[species_idx]
-            q_raw = _soft_cap_scalar(jnp.sum(v_0ee * w_q, axis=-1) + b_q, self.max_charge) * n_mask_f
-            q_neutral = neutralize_charges(q_raw, node_mask)
+            chi = _soft_cap_scalar(jnp.sum(v_0ee * w_q, axis=-1) + b_q, self.max_charge) * n_mask_f
+            if self.charge_mode == "bond_flux":
+                if (
+                    edge_src is None
+                    or edge_dst is None
+                    or edge_dist is None
+                    or edge_mask is None
+                    or self.bond_conductance_raw is None
+                ):
+                    raise ValueError(
+                        "`charge_mode='bond_flux'` requires edge_src, edge_dst, edge_dist, and edge_mask."
+                    )
+                q_neutral = compute_bond_conserved_charges(
+                    chi,
+                    species_idx,
+                    edge_src,
+                    edge_dst,
+                    edge_dist,
+                    node_mask,
+                    edge_mask,
+                    self.bond_conductance_raw,
+                    bond_cutoff=self.bond_cutoff,
+                    max_bond_flux=1.0,
+                )
+            else:
+                q_neutral = neutralize_charges(chi, node_mask)
         else:
             q_neutral = jnp.zeros((n_nodes,), dtype=dt)
 
@@ -692,9 +850,22 @@ class LongRangeElectrostaticHead(eqx.Module):
         k_miller: Array,
         k_mask: Array,
         node_mask: Array,
+        *,
+        edge_src: Array | None = None,
+        edge_dst: Array | None = None,
+        edge_dist: Array | None = None,
+        edge_mask: Array | None = None,
     ) -> tuple[Array, Array, Array | None]:
         """Return `(phi, q_neutral, p_cart)` where `phi` `(N,)` is the scaled site potential in eV."""
-        q_neutral, p_cart = self.decode_multipoles(v, species_idx, node_mask)
+        q_neutral, p_cart = self.decode_multipoles(
+            v,
+            species_idx,
+            node_mask,
+            edge_src=edge_src,
+            edge_dst=edge_dst,
+            edge_dist=edge_dist,
+            edge_mask=edge_mask,
+        )
         raw_phi = compute_ewald_long_range_potential(
             lattice=lattice,
             cart_coords=cart_coords,
@@ -722,6 +893,7 @@ class LongRangeElectrostaticHead(eqx.Module):
         node_mask: Array,
         edge_mask: Array,
         *,
+        edge_dist: Array | None = None,
         s_onsite: Array | None = None,
         s_offsite: Array | None = None,
         out_dtype: jnp.dtype,
@@ -735,6 +907,10 @@ class LongRangeElectrostaticHead(eqx.Module):
             k_miller=k_miller,
             k_mask=k_mask,
             node_mask=node_mask,
+            edge_src=edge_src,
+            edge_dst=edge_dst,
+            edge_dist=edge_dist,
+            edge_mask=edge_mask,
         )
         r_dt = phi.dtype
         n_edges = edge_src.shape[0]

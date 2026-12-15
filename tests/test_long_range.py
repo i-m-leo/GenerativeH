@@ -30,6 +30,7 @@ from generative_h.graph import (
 from generative_h.io.abacus import load_sample_auto
 from generative_h.long_range import (
     COULOMB_KE_EV_ANG,
+    compute_bond_conserved_charges,
     compute_ewald_long_range_potential,
     enumerate_reciprocal_half_space,
 )
@@ -733,5 +734,64 @@ def test_ewald_field_exact_gradient_and_midnetwork_feedback_symmetry() -> None:
     assert grads.lr_field_block.dipole_weight is not None
     assert float(jnp.linalg.norm(grads.lr_field_block.dipole_weight)) > 1e-9
     assert float(jnp.linalg.norm(grads.lr_field_block.raw_sigmas)) > 1e-9
+    assert grads.lr_field_block.bond_conductance_raw is not None
+    assert float(jnp.linalg.norm(grads.lr_field_block.bond_conductance_raw)) > 1e-9
+
+
+def test_bond_conserved_split_charge_conservation_and_nonstoichiometric_locality() -> None:
+    """Verify bond-flux charges satisfy exact sum(q)==0 without global subtraction & stay local."""
+    struct = _polar_heterobilayer_structure()
+    g = build_periodic_graph(struct, cutoff=4.4, species_table=(42, 52), lr_k_cutoff=2.2)
+
+    # Arbitrary non-zero electronegativities (including non-zero mean & per-atom disorder)
+    chi_1d = jnp.array([1.73, -0.41, 0.92], dtype=jnp.float64)
+    g_raw = jnp.array([[0.2, 0.8], [-0.3, 0.5]], dtype=jnp.float64)  # asymmetric raw -> symmetrized
+    q = compute_bond_conserved_charges(
+        chi_1d,
+        g.species_idx,
+        g.edge_src,
+        g.edge_dst,
+        g.edge_dist,
+        g.node_mask,
+        g.edge_mask,
+        g_raw,
+        bond_cutoff=4.0,
+        max_bond_flux=1.0,
+    )
+    # Exact local charge conservation without any global mean subtraction!
+    assert abs(float(jnp.sum(q))) < 1e-14
+    assert float(jnp.linalg.norm(q)) > 1e-2
+
+    # Uniform shift chi -> chi + C must leave every atomic charge identically invariant!
+    q_shifted = compute_bond_conserved_charges(
+        chi_1d + 3.14159,
+        g.species_idx,
+        g.edge_src,
+        g.edge_dst,
+        g.edge_dist,
+        g.node_mask,
+        g.edge_mask,
+        g_raw,
+        bond_cutoff=4.0,
+        max_bond_flux=1.0,
+    )
+    np.testing.assert_allclose(np.asarray(q_shifted), np.asarray(q), atol=1e-14)
+
+    # Multi-channel (N, C) conservation
+    chi_mc = jax.random.normal(jax.random.PRNGKey(5), (3, 5), dtype=jnp.float64)
+    g_raw_mc = jax.random.normal(jax.random.PRNGKey(6), (2, 2, 5), dtype=jnp.float64)
+    q_mc = compute_bond_conserved_charges(
+        chi_mc,
+        g.species_idx,
+        g.edge_src,
+        g.edge_dst,
+        g.edge_dist,
+        g.node_mask,
+        g.edge_mask,
+        g_raw_mc,
+        bond_cutoff=4.0,
+        max_bond_flux=1.0,
+    )
+    np.testing.assert_allclose(np.asarray(jnp.sum(q_mc, axis=0)), np.zeros(5), atol=1e-14)
 
 

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from typing import Literal
 
 import equinox as eqx
 import jax
@@ -62,11 +63,14 @@ class GenerativeHConfig:
     mag_cutoff: float = 5.0
     long_range: bool = False
     lr_k_cutoff: float = 2.5
-    lr_init_sigma: float = 2.5
+    lr_init_sigma: float = 2.8
     lr_use_monopole: bool = True
     lr_use_dipole: bool = True
     lr_field_feedback: bool = True
     lr_channels: int = 16
+    lr_charge_mode: Literal["bond_flux", "atomic"] = "bond_flux"
+    lr_potential_feedback: bool = False
+    lr_bond_cutoff: float = 3.5
 
     @property
     def n_sectors(self) -> int:
@@ -293,6 +297,8 @@ class GenerativeHModel(eqx.Module):
                 channels_by_l=c_by_l,
                 use_monopole=config.lr_use_monopole,
                 use_dipole=config.lr_use_dipole,
+                charge_mode=config.lr_charge_mode,
+                bond_cutoff=config.lr_bond_cutoff,
                 init_sigma=config.lr_init_sigma,
                 dtype=dtype,
                 key=lr_head_key,
@@ -306,6 +312,9 @@ class GenerativeHModel(eqx.Module):
                     lr_channels=config.lr_channels,
                     use_monopole=config.lr_use_monopole,
                     use_dipole=config.lr_use_dipole,
+                    charge_mode=config.lr_charge_mode,
+                    use_potential_feedback=config.lr_potential_feedback,
+                    bond_cutoff=config.lr_bond_cutoff,
                     dtype=dtype,
                     key=lr_field_key,
                 )
@@ -444,6 +453,10 @@ class GenerativeHModel(eqx.Module):
                     k_miller=k_miller,
                     k_mask=k_mask,
                     node_mask=graph.node_mask,
+                    edge_src=graph.edge_src,
+                    edge_dst=graph.edge_dst,
+                    edge_dist=graph.edge_dist,
+                    edge_mask=graph.edge_mask,
                 )
                 (v, e), _ = jax.lax.scan(_scan_step, (v, e), post_blocks)
             else:
@@ -456,6 +469,10 @@ class GenerativeHModel(eqx.Module):
                     k_miller=k_miller,
                     k_mask=k_mask,
                     node_mask=graph.node_mask,
+                    edge_src=graph.edge_src,
+                    edge_dst=graph.edge_dst,
+                    edge_dist=graph.edge_dist,
+                    edge_mask=graph.edge_mask,
                 )
         return v, e
 
@@ -476,6 +493,10 @@ class GenerativeHModel(eqx.Module):
             k_miller=k_miller,
             k_mask=k_mask,
             node_mask=graph.node_mask,
+            edge_src=graph.edge_src,
+            edge_dst=graph.edge_dst,
+            edge_dist=graph.edge_dist,
+            edge_mask=graph.edge_mask,
         )
 
     def __call__(self, graph: PeriodicCrystalGraph) -> tuple[Array, Array]:
@@ -511,6 +532,7 @@ class GenerativeHModel(eqx.Module):
                 k_mask=k_mask,
                 node_mask=graph.node_mask,
                 edge_mask=graph.edge_mask,
+                edge_dist=graph.edge_dist,
                 s_onsite=graph.s_onsite,
                 s_offsite=graph.s_offsite,
                 out_dtype=h_on.dtype,
