@@ -13,6 +13,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+import equinox as eqx
 import h5py
 import jax.numpy as jnp
 import numpy as np
@@ -21,6 +22,8 @@ from scipy.sparse import csr_matrix
 from generative_h.graph import (
     CrystalStructure,
     PeriodicCrystalGraph,
+    _cast_overlap_array,
+    attach_reciprocal_grid,
     build_periodic_graph,
     pad_periodic_graph,
 )
@@ -94,9 +97,29 @@ class AbacusSample:
         max_edges: int,
         cutoff: float,
         dtype: jnp.dtype | None = None,
+        *,
+        lr_k_cutoff: float | None = None,
+        max_k: int | None = None,
     ) -> tuple[PeriodicCrystalGraph, jnp.ndarray, jnp.ndarray]:
         """Return statically padded `(graph, h_onsite, h_offsite)` JAX arrays for `jax.jit`."""
-        p_graph = pad_periodic_graph(self.graph, max_nodes, max_edges, cutoff, dtype=dtype)
+        base_g = self.graph
+        target_r_dt = base_g.edge_vec.dtype if dtype is None else jnp.dtype(dtype)
+        if base_g.s_onsite is None or base_g.s_offsite is None:
+            base_g = eqx.tree_at(
+                lambda g: (g.s_onsite, g.s_offsite),
+                base_g,
+                (
+                    _cast_overlap_array(self.s_onsite, target_r_dt),
+                    _cast_overlap_array(self.s_offsite, target_r_dt),
+                ),
+                is_leaf=lambda x: x is None,
+            )
+        if lr_k_cutoff is not None and lr_k_cutoff > 0.0:
+            base_g = attach_reciprocal_grid(base_g, lr_k_cutoff, max_k=max_k)
+
+        p_graph = pad_periodic_graph(
+            base_g, max_nodes, max_edges, cutoff, dtype=dtype, max_k=max_k
+        )
         dn = max_nodes - self.h_onsite.shape[0]
         de = max_edges - self.h_offsite.shape[0]
         if dtype is None:
@@ -363,6 +386,13 @@ def load_abacus_directory(
                 else:
                     h_offsite[e, :di_out, :dj_out] = h0_std
 
+    graph = eqx.tree_at(
+        lambda g: (g.s_onsite, g.s_offsite),
+        graph,
+        (_cast_overlap_array(s_onsite, dtype), _cast_overlap_array(s_offsite, dtype)),
+        is_leaf=lambda x: x is None,
+    )
+
     return AbacusSample(
         name=job_path.name,
         structure=structure,
@@ -526,6 +556,13 @@ def load_deeph_hdf5(
             h_onsite[key[3], :nr, :nc] = blk
         elif key in edge_lookup:
             h_offsite[edge_lookup[key], :nr, :nc] = blk
+
+    graph = eqx.tree_at(
+        lambda g: (g.s_onsite, g.s_offsite),
+        graph,
+        (_cast_overlap_array(s_onsite, dtype), _cast_overlap_array(s_offsite, dtype)),
+        is_leaf=lambda x: x is None,
+    )
 
     return AbacusSample(
         name=dpath.name,

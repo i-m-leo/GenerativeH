@@ -247,6 +247,8 @@ def discover_pp_orb_maps(
     req_set = None if required_species is None else {int(z) for z in required_species}
 
     for orb_file in sorted(root.rglob("*.orb")):
+        if orb_file.name.startswith("."):
+            continue
         bas = parse_abacus_orb(orb_file)
         z = int(bas.atomic_number)
         if req_set is not None and z not in req_set:
@@ -259,7 +261,9 @@ def discover_pp_orb_maps(
         basis_map[z] = bas
 
     for upf_file in sorted(
-        p for p in root.rglob("*") if p.is_file() and p.suffix.lower() == ".upf"
+        p
+        for p in root.rglob("*")
+        if p.is_file() and not p.name.startswith(".") and p.suffix.lower() == ".upf"
     ):
         upf = parse_upf_v2(upf_file)
         z = int(upf.atomic_number)
