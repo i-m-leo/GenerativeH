@@ -1,0 +1,27 @@
+"""Re-export of top-level `generative_h.elements` (zero circular imports)."""
+
+from generative_h.elements import (  # noqa: F401
+    AMU_TO_KG,
+    ANGSTROM_TO_METER,
+    ATOMIC_MASS_ARRAY_AMU,
+    AVOGADRO_MOL_INV,
+    ELEMENT_SYMBOLS,
+    EPSILON_0_E_V_ANG,
+    EV_TO_JOULE,
+    HBAR_EV_S,
+    HBAR_J_S,
+    IFC_EIG_TO_RAD_S2,
+    IFC_TO_THZ,
+    KB_EV_K,
+    KB_J_K,
+    PERIODIC_TABLE,
+    SPEED_OF_LIGHT_CM_S,
+    STANDARD_ATOMIC_MASSES_AMU,
+    THZ_TO_CM1,
+    THZ_TO_EV,
+    THZ_TO_MEV,
+    ZPD_PREFACTOR_EV_ANG2_AMU,
+    atomic_number,
+    atomic_symbol,
+    resolve_atomic_masses_amu,
+)

@@ -20,6 +20,7 @@ import json
 from dataclasses import asdict
 from pathlib import Path
 
+import equinox as eqx
 import jax
 import jax.numpy as jnp
 
@@ -254,6 +255,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     # Outputs & checkpointing
     p.add_argument("--output-dir", type=Path, default=Path("outputs/universal_otf_dft"))
     p.add_argument("--checkpoint-path", type=Path, default=None)
+    p.add_argument(
+        "--init-weights",
+        type=Path,
+        default=None,
+        help="Optional warm-start .eqx weights file (fresh optimizer & schedule, e.g. for Stage-2 polish).",
+    )
     p.add_argument("--save-resume", type=Path, default=None)
     p.add_argument("--resume-from", type=Path, default=None)
     p.add_argument("--dry-run", action="store_true")
@@ -391,6 +398,11 @@ def main(argv: list[str] | None = None) -> int:
         lr_use_dipole=lr_use_dipole,
     )
     init_model = GenerativeHModel(m_cfg, dtype=jnp.float64, key=jax.random.PRNGKey(args.seed))
+    if args.init_weights is not None:
+        if args.resume_from is not None:
+            raise ValueError("Specify at most one of --init-weights and --resume-from.")
+        init_model = eqx.tree_deserialise_leaves(args.init_weights, init_model)
+        print(f"Loaded warm-start weights from {args.init_weights}", flush=True)
 
     u_cfg = UnsupervisedDFTConfig(
         loss_mode=args.loss_mode,  # type: ignore[arg-type]

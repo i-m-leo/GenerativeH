@@ -22,23 +22,27 @@ import jax.numpy as jnp
 import numpy as np
 from jax import Array
 from scipy.interpolate import CubicSpline
-from scipy.linalg import solve_triangular
 from scipy.special import erf
 
 from generative_h.dft.density_matrix import (
+    SmearingType,
     assemble_bloch_jax,
     bloch_to_real_space_density_jax,
     build_valid_orbital_indices,
     make_monkhorst_pack_kmesh,
+    normalize_smearing_type,
     solve_bloch_density_matrix_jax,
 )
 from generative_h.dft.geometry_io import DFTBackend, validate_dft_backend_options
 from generative_h.dft.integrals import (
     compute_ewald_ion_energy_ev,
-    compute_one_electron_matrices,
     real_ylm_quantum,
 )
-from generative_h.dft.orb_upf import NormConservingUPF, NumericalOrbitalBasis
+from generative_h.dft.orb_upf import (
+    NormConservingUPF,
+    NumericalOrbitalBasis,
+    validate_pp_orb_maps,
+)
 from generative_h.dft.otf_blocks import (
     _JIT_OTF_FOCK_TENSORS,
     EnergyBreakdown,
@@ -427,6 +431,7 @@ def build_periodic_ks_contexts(
     otf_block_config: OTFBlockConfig | None = None,
     species_table: Sequence[int] | None = None,
     shared_cache: RunSharedCache | None = None,
+    verify_pp_orb_match: bool = True,
     lr_k_cutoff: float | None = None,
 ) -> list[AnyKSContext]:
     """Precompute bucket-aligned periodic Kohn-Sham contexts (`backend='dense'` or `'otf'`)."""
@@ -447,6 +452,8 @@ def build_periodic_ks_contexts(
         by_n_atoms.setdefault(len(st.atomic_numbers), []).append(idx)
 
     uniq_z_all = sorted({int(z) for _, st, _ in items for z in st.atomic_numbers})
+    if verify_pp_orb_match:
+        validate_pp_orb_maps(basis_map, upf_map, species=uniq_z_all)
     sp_tuple = tuple(uniq_z_all) if species_table is None else tuple(int(z) for z in species_table)
 
     if resolved_backend == "otf":
@@ -500,6 +507,7 @@ def build_periodic_ks_contexts(
                     grid_shape_override=grid_shape,
                     block_cfg=base_bcfg,
                     shared_cache=shared_cache,
+                    verify_pp_orb_match=verify_pp_orb_match,
                     lr_k_cutoff=lr_k_cutoff,
                     max_k_pad=max_k_pad,
                 )
@@ -532,6 +540,7 @@ def build_periodic_ks_contexts(
                         grid_shape_override=grid_shape,
                         block_cfg=aligned_cfg,
                         shared_cache=shared_cache,
+                        verify_pp_orb_match=verify_pp_orb_match,
                         lr_k_cutoff=lr_k_cutoff,
                         max_k_pad=max_k_pad,
                     )
@@ -602,7 +611,12 @@ def build_periodic_ks_contexts(
                 lr_k_cutoff=lr_k_cutoff,
                 max_k=max_k_pad_d,
             )
-            s_on, s_off, h1_on, h1_off = compute_one_electron_matrices(
+            from generative_h.dft.ad_forces import (
+                assemble_bloch_overlap_chol_inv_np,
+                compute_one_electron_matrices_cached_np,
+            )
+
+            s_on, s_off, h1_on, h1_off = compute_one_electron_matrices_cached_np(
                 st, p_graph, basis_map, upf_map
             )
             if lr_k_cutoff is not None:
@@ -753,32 +767,9 @@ def build_periodic_ks_contexts(
             emask_e = np.asarray(p_graph.edge_mask, dtype=bool)
             shifts_np = np.asarray(p_graph.cell_shifts, dtype=np.float64)
             phases_fwd_np = np.exp(2.0j * np.pi * (k_frac_np @ shifts_np.T))
-            n_k = len(k_frac_np)
-            m_tot = n_real * d_max
-            sk_np = np.zeros((n_k, m_tot, m_tot), dtype=np.complex128)
-            for ia in range(n_real):
-                r0, r1 = ia * d_max, (ia + 1) * d_max
-                sk_np[:, r0:r1, r0:r1] = s_on[ia][None, :, :]
-            for ia in range(n_real):
-                r0, r1 = ia * d_max, (ia + 1) * d_max
-                for ja in range(n_real):
-                    c0, c1 = ja * d_max, (ja + 1) * d_max
-                    sel = emask_e & (src_e == ia) & (dst_e == ja)
-                    if np.any(sel):
-                        sk_np[:, r0:r1, c0:c1] += np.einsum(
-                            "ke,eab->kab", phases_fwd_np[:, sel], s_off[sel]
-                        )
-            sk_np = 0.5 * (sk_np + np.conj(np.swapaxes(sk_np, -1, -2)))
             valid_orb_idx_np = build_valid_orbital_indices(st.atomic_numbers, basis_map, d_max)
-            if len(valid_orb_idx_np) != m_tot:
-                sk_packed = sk_np[:, valid_orb_idx_np, :][:, :, valid_orb_idx_np]
-            else:
-                sk_packed = sk_np
-            m_valid = int(sk_packed.shape[-1])
-            eye_1 = np.eye(m_valid, dtype=np.complex128)
-            chol_inv_np = np.stack(
-                [solve_triangular(np.linalg.cholesky(sk_packed[ik]), eye_1, lower=True) for ik in range(n_k)],
-                axis=0,
+            chol_inv_np = assemble_bloch_overlap_chol_inv_np(
+                s_on, s_off, phases_fwd_np, src_e, dst_e, emask_e, valid_orb_idx_np, n_real, d_max
             )
             phases_fwd_j = jnp.asarray(phases_fwd_np, dtype=jnp.complex128)
             chol_inv_j = jnp.asarray(chol_inv_np, dtype=jnp.complex128)
@@ -1235,7 +1226,10 @@ def evaluate_ks_energy_and_fock_jit(
     )
 
 
-@partial(jax.jit, static_argnames=("n_real_atoms", "n_nodes_pad", "n_electrons", "smearing_ev", "d_orb"))
+@partial(
+    jax.jit,
+    static_argnames=("n_real_atoms", "n_nodes_pad", "n_electrons", "smearing_ev", "d_orb", "smearing_type"),
+)
 def _jit_diag_density_step(
     h_on: Array,
     h_off: Array,
@@ -1251,6 +1245,7 @@ def _jit_diag_density_step(
     smearing_ev: float,
     valid_orb_indices: Array | None = None,
     d_orb: int | None = None,
+    smearing_type: SmearingType = "fd",
 ) -> tuple[Array, Array, Array, Array]:
     hk = assemble_bloch_jax(
         h_on,
@@ -1263,7 +1258,12 @@ def _jit_diag_density_step(
         valid_orb_indices=valid_orb_indices,
     )
     rk, minus_ts, mu = solve_bloch_density_matrix_jax(
-        hk, chol_inv_sk, k_weights, n_electrons=n_electrons, smearing_ev=smearing_ev
+        hk,
+        chol_inv_sk,
+        k_weights,
+        n_electrons=n_electrons,
+        smearing_ev=smearing_ev,
+        smearing_type=smearing_type,
     )
     r_on, r_off = bloch_to_real_space_density_jax(
         rk,
@@ -1435,12 +1435,14 @@ def run_nao_scf(
     *,
     xc_functional: XCFunctionalName = "PBE",
     smearing_ev: float = 0.02,
+    smearing_type: SmearingType = "fd",
     max_iter: int = 45,
     mix_beta: float = 0.35,
     diis_history: int = 6,
     tol_fock_ev: float = 1e-4,
 ) -> SCFResult:
     """Standalone Pulay-DIIS periodic NAO Kohn-Sham SCF solver supporting both `dense` and `otf` contexts."""
+    sm_type = normalize_smearing_type(smearing_type)
     backend_name: DFTBackend = "otf" if isinstance(ctx, PeriodicOTFContext) else "dense"
     validate_dft_backend_options(backend_name, xc_functional=xc_functional, dtype=jnp.float64)
 
@@ -1484,6 +1486,7 @@ def run_nao_scf(
             smearing_ev,
             ctx.valid_orb_indices,
             ctx.d_orb,
+            sm_type,
         )
         mu_val = float(mu_j)
         e_tot, h_on_new, h_off_new = evaluate_ks_energy_and_fock_jit(

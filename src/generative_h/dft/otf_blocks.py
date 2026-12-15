@@ -21,7 +21,6 @@ import jax.numpy as jnp
 import numpy as np
 from jax import Array
 from scipy.interpolate import CubicSpline
-from scipy.linalg import solve_triangular
 from scipy.special import erf
 
 from generative_h.dft.density_matrix import (
@@ -32,10 +31,13 @@ from generative_h.dft.geometry_io import hash_basis_and_upf_maps, validate_dft_b
 from generative_h.dft.integrals import (
     _YLM_ALPHA_CACHE,
     compute_ewald_ion_energy_ev,
-    compute_one_electron_matrices,
     real_ylm_quantum,
 )
-from generative_h.dft.orb_upf import NormConservingUPF, NumericalOrbitalBasis
+from generative_h.dft.orb_upf import (
+    NormConservingUPF,
+    NumericalOrbitalBasis,
+    validate_pp_orb_maps,
+)
 from generative_h.dft.xc import XCFunctionalName, lda_pw92_exc_density, pbe_exc_density
 from generative_h.graph import (
     CrystalStructure,
@@ -1199,6 +1201,7 @@ def build_single_otf_ks_context(
     grid_shape_override: tuple[int, int, int] | None = None,
     block_cfg: OTFBlockConfig | None = None,
     shared_cache: RunSharedCache | None = None,
+    verify_pp_orb_match: bool = True,
     lr_k_cutoff: float | None = None,
     max_k_pad: int | None = None,
 ) -> PeriodicOTFContext:
@@ -1206,6 +1209,9 @@ def build_single_otf_ks_context(
     from generative_h.dft.ks_engine import _choose_fft_grid_shape, _pad_periodic_graph_fast_np
 
     validate_dft_backend_options("otf", xc_functional="PBE", dtype=jnp.float64)
+    if verify_pp_orb_match:
+        uniq_z = sorted({int(z) for z in structure.atomic_numbers})
+        validate_pp_orb_maps(basis_map, upf_map, species=uniq_z)
 
     sp_tuple = (
         tuple(sorted({int(z) for z in basis_map.keys()}))
@@ -1230,7 +1236,14 @@ def build_single_otf_ks_context(
         lr_k_cutoff=lr_k_cutoff,
         max_k=max_k_pad,
     )
-    s_on, s_off, h1_on, h1_off = compute_one_electron_matrices(structure, p_graph, basis_map, upf_map)
+    from generative_h.dft.ad_forces import (
+        assemble_bloch_overlap_chol_inv_np,
+        compute_one_electron_matrices_cached_np,
+    )
+
+    s_on, s_off, h1_on, h1_off = compute_one_electron_matrices_cached_np(
+        structure, p_graph, basis_map, upf_map
+    )
     if lr_k_cutoff is not None:
         p_graph = eqx.tree_at(
             lambda g: (g.s_onsite, g.s_offsite),
@@ -1284,30 +1297,9 @@ def build_single_otf_ks_context(
     phases_fwd_np = np.exp(2.0j * np.pi * (k_frac_np @ shifts_np.T))
 
     d_max = basis_table.d_orb
-    n_k = len(k_frac_np)
-    m_tot = n_real * d_max
-    sk_np = np.zeros((n_k, m_tot, m_tot), dtype=np.complex128)
-    for ia in range(n_real):
-        r0, r1 = ia * d_max, (ia + 1) * d_max
-        sk_np[:, r0:r1, r0:r1] = s_on[ia][None, :, :]
-    for ia in range(n_real):
-        r0, r1 = ia * d_max, (ia + 1) * d_max
-        for ja in range(n_real):
-            c0, c1 = ja * d_max, (ja + 1) * d_max
-            sel = emask_e & (src_e == ia) & (dst_e == ja)
-            if np.any(sel):
-                sk_np[:, r0:r1, c0:c1] += np.einsum("ke,eab->kab", phases_fwd_np[:, sel], s_off[sel])
-    sk_np = 0.5 * (sk_np + np.conj(np.swapaxes(sk_np, -1, -2)))
     valid_orb_idx_np = build_valid_orbital_indices(structure.atomic_numbers, basis_map, d_max)
-    if len(valid_orb_idx_np) != m_tot:
-        sk_packed = sk_np[:, valid_orb_idx_np, :][:, :, valid_orb_idx_np]
-    else:
-        sk_packed = sk_np
-    m_valid = int(sk_packed.shape[-1])
-    eye_1 = np.eye(m_valid, dtype=np.complex128)
-    chol_inv_np = np.stack(
-        [solve_triangular(np.linalg.cholesky(sk_packed[ik]), eye_1, lower=True) for ik in range(n_k)],
-        axis=0,
+    chol_inv_np = assemble_bloch_overlap_chol_inv_np(
+        s_on, s_off, phases_fwd_np, src_e, dst_e, emask_e, valid_orb_idx_np, n_real, d_max
     )
     n_elec = sum(float(upf_map[int(z)].z_valence) for z in structure.atomic_numbers)
 

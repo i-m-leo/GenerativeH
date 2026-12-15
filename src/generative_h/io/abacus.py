@@ -33,48 +33,7 @@ BOHR_TO_ANGSTROM: float = 0.529177
 HARTREE_TO_EV: float = 27.211396
 RY_TO_EV: float = HARTREE_TO_EV / 2.0
 
-PERIODIC_TABLE: dict[str, int] = {
-    "H": 1,
-    "He": 2,
-    "Li": 3,
-    "Be": 4,
-    "B": 5,
-    "C": 6,
-    "N": 7,
-    "O": 8,
-    "F": 9,
-    "Ne": 10,
-    "Na": 11,
-    "Mg": 12,
-    "Al": 13,
-    "Si": 14,
-    "P": 15,
-    "S": 16,
-    "Cl": 17,
-    "Ar": 18,
-    "K": 19,
-    "Ca": 20,
-    "Sc": 21,
-    "Ti": 22,
-    "V": 23,
-    "Cr": 24,
-    "Mn": 25,
-    "Fe": 26,
-    "Co": 27,
-    "Ni": 28,
-    "Cu": 29,
-    "Zn": 30,
-    "Ga": 31,
-    "Ge": 32,
-    "As": 33,
-    "Se": 34,
-    "Br": 35,
-    "Kr": 36,
-    "Mo": 42,
-    "Te": 52,
-    "W": 74,
-    "Bi": 83,
-}
+from generative_h.elements import PERIODIC_TABLE  # noqa: E402 (full Z=1..118)
 
 
 @dataclass
