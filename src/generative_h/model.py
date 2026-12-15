@@ -43,6 +43,8 @@ class GenerativeHConfig:
     shell_ls: tuple[int, ...] = (0, 0, 1, 1, 2)
     species_table: tuple[int, ...] = (6,)
     species_shell_ls: tuple[tuple[int, ...], ...] | None = None
+    universal_basis: bool = False
+    super_basis_shells: tuple[int, ...] | None = None
     lmax: int = 4
     c_model: int = 32
     channels_by_l: tuple[int, ...] | None = None
@@ -136,6 +138,10 @@ class GenerativeHModel(eqx.Module):
     node_species_emb: Array
     radial_mlp: RadialBesselMLP
     edge_radial_to_l: Array
+    edge_src_species_emb: Array | None
+    edge_dst_species_emb: Array | None
+    edge_pair_mlp_w: Array | None
+    edge_pair_mlp_b: Array | None
     mag_injector: MagneticNodeEdgeInjector | None
     stacked_blocks: ELCTBlock
     head: WignerEckartHamiltonianHead
@@ -148,7 +154,10 @@ class GenerativeHModel(eqx.Module):
         dtype: jnp.dtype = jnp.float64,
         key: Array,
     ) -> None:
-        max_l_orb = max(l for shells in config.resolved_species_shells for l in shells)
+        all_shell_ls = list(config.resolved_species_shells)
+        if config.super_basis_shells is not None:
+            all_shell_ls.append(tuple(config.super_basis_shells))
+        max_l_orb = max(l for shells in all_shell_ls for l in shells)
         min_lmax = max(
             2 * max_l_orb + (1 if config.spinful_soc else 0),
             1 if (config.long_range and config.lr_use_dipole) else 0,
@@ -160,7 +169,7 @@ class GenerativeHModel(eqx.Module):
             )
         self.config = config
         num_species = len(config.species_table)
-        num_pairs = num_species * num_species
+        num_pairs = 1 if config.universal_basis else (num_species * num_species)
         n_sectors = config.n_sectors
 
         c_by_l = config.resolved_channels_by_l
@@ -191,6 +200,26 @@ class GenerativeHModel(eqx.Module):
                 rad_mask[0, 0, :c_l, l] = 1.0
             e_rad = e_rad * jnp.asarray(rad_mask, dtype=dtype)
         self.edge_radial_to_l = e_rad
+
+        if config.universal_basis:
+            u_keys = jax.random.split(jax.random.fold_in(keys[2], 991), 3)
+            r_scale = 1.0 / math.sqrt(config.radial_dim)
+            self.edge_src_species_emb = (
+                jax.random.normal(u_keys[0], (num_species, config.radial_dim), dtype=dtype) * r_scale
+            )
+            self.edge_dst_species_emb = (
+                jax.random.normal(u_keys[1], (num_species, config.radial_dim), dtype=dtype) * r_scale
+            )
+            self.edge_pair_mlp_w = (
+                jax.random.normal(u_keys[2], (config.radial_dim, config.radial_dim), dtype=dtype)
+                * r_scale
+            )
+            self.edge_pair_mlp_b = jnp.zeros((config.radial_dim,), dtype=dtype)
+        else:
+            self.edge_src_species_emb = None
+            self.edge_dst_species_emb = None
+            self.edge_pair_mlp_w = None
+            self.edge_pair_mlp_b = None
 
         if config.magnetic:
             self.mag_injector = MagneticNodeEdgeInjector(
@@ -242,6 +271,8 @@ class GenerativeHModel(eqx.Module):
             cutoff=config.cutoff,
             num_species=num_species,
             species_shell_ls=config.species_shell_ls,
+            universal_basis=config.universal_basis,
+            super_basis_shells=config.super_basis_shells,
             spinful_soc=config.spinful_soc,
             magnetic=config.magnetic,
             dtype=dtype,
@@ -316,7 +347,22 @@ class GenerativeHModel(eqx.Module):
 
         # 3. Zero-padding per-l edge initialization: radial basis * Y_l(r_hat) in sector 0
         sh_edge = physical_spherical_harmonics(cfg.lmax, graph.edge_vec, normalize=True)
-        if self.edge_radial_to_l.shape[0] == 1:
+        if self.edge_src_species_emb is not None:
+            assert (
+                self.edge_dst_species_emb is not None
+                and self.edge_pair_mlp_w is not None
+                and self.edge_pair_mlp_b is not None
+            )
+            pair_h = (
+                radial_emb
+                + self.edge_src_species_emb[graph.species_idx[graph.edge_src]]
+                + self.edge_dst_species_emb[graph.species_idx[graph.edge_dst]]
+            )
+            pair_rad = (
+                jax.nn.silu(pair_h) @ self.edge_pair_mlp_w + self.edge_pair_mlp_b
+            ) * graph.edge_mask[:, None].astype(dtype)
+            rad_weights = jnp.einsum("er,rcl->ecl", pair_rad, self.edge_radial_to_l[0])
+        elif self.edge_radial_to_l.shape[0] == 1:
             rad_weights = jnp.einsum("er,rcl->ecl", radial_emb, self.edge_radial_to_l[0])
         else:
             pair_idx = (

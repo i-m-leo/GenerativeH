@@ -1,4 +1,24 @@
-# GenerativeH
+# 动手学教程（Dive into GenerativeH）
+
+> [!NOTE]
+> **100% AI 自动开发说明**：本项目完全由 AI 从零人类代码自动开发完成（仓库中没有任何一行人类手写代码），基于开发者的领域知识、现有学术论文与开源项目构建，主要目的是验证神经网络架构想法与提升模型效率。
+>
+> 本项目并非严肃的科研项目，而是一个兴趣驱动的实验性项目，旨在进行技术探索并促进开源计算软件的发展，非常欢迎大家参与贡献与讨论。尽管如此，开发组仍在持续进行严格测试以保障软件可靠性，相关 benchmark 也在逐步推进中。
+
+本项目是一套兴趣驱动的课程项目，如果你想从零系统了解等变神经网络与第一性原理哈密顿量预测，推荐阅读仓库 [`notebooks/tutorials/`](notebooks/tutorials/README.md) 下的 **6 章主线预执行交互式教程 + 3 篇进阶深潜 DLC**（只需基础神经网络与矩阵乘法知识，配有极简图解与实测代码）：
+
+- **第 1 章**：数值原子轨道基（NAO，`2s2p1d`）与 Kohn-Sham 哈密顿量、图神经网络消息传递与周期晶体多重图
+- **第 2 章**：群论直觉、$SO(3)$ 与 $O(3)$ 镜面反演、球谐函数与 **3D Tetris 手性对映体实测**
+- **第 3 章**：局部 $O(2)$ 标架降维、$J$-基吸收单次实矩阵乘法、零填充 `IrrepTuple`、等变 LayerNorm 与非线性激活
+- **第 4 章**：经典 Transformer / QKV 自注意力、从 `GAT` 到 `GATv2` / 局部 $O(2)$ 动态图注意力、FFN（`SwiGLU` / 双流等变 FFN）原理、双流 `ELCTBlock` 与 Wigner-Eckart 输出头
+- **第 5 章**：自旋轨道耦合（SOC）、Kramers 与磁性时间反演，以及 **3D Tetris 8 项哈密顿量全对称性实测**
+- **第 6 章（源码导读扩展）**：对照下方模型架构图 `(a)`–`(e)` 五个子面板，逐框拆解 `src/generative_h/` 真实源码与中间张量流向
+- **进阶扩展专题（[`notebooks/tutorials/dlc/`](notebooks/tutorials/dlc/)）**：
+  - **DLC 1**：详解数值原子轨道（NAO 球贝塞尔限制、双 $\zeta$ 呼吸与极化基、Slater-Koster vs 多体自洽势、Hellmann-Feynman 自动微分）
+  - **DLC 2**：群论与等变表示论知识大全（李代数 $\mathfrak{so}(3)$、Schur 引理群平均、子群限制 $O(3)\downarrow O(2)$ $J$-基证明、旋量 $SU(2)$ 与 Kramers 定理）
+  - **DLC 3**：Transformer 与几何 GNN 必要数学知识（Softmax 雅可比谱分析、SwiGLU 双线性展开与 Pre-LN 梯度定理、图拉普拉斯过平滑、几何 WL 层级与 $C^2$ 截断包络）
+
+## GenerativeH
 
 [![CI](https://img.shields.io/badge/CI-GitHub_Actions-2088FF?logo=github-actions&logoColor=white)](.github/workflows/ci.yml)
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](pyproject.toml)
@@ -6,31 +26,12 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](pyproject.toml)
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/i-m-leo/GenerativeH/blob/main/notebooks/GenerativeH_Colab_GPU_Train.ipynb)
 
-> [!NOTE]
-> **100% AI 自动开发说明**：本项目完全由 AI 从零人类代码自动开发完成（仓库中没有任何一行人类手写代码），基于开发者的领域知识、现有学术论文与开源项目构建，主要目的是验证神经网络架构想法与提升模型效率。
->
-> 本项目并非严肃的科研项目，而是一个兴趣驱动的实验性项目，旨在进行技术探索并促进开源计算软件的发展，非常欢迎大家参与贡献与讨论。尽管如此，开发组仍在持续进行严格测试以保障软件可靠性，相关 benchmark 也在逐步推进中。
-
-**GenerativeH**（*Generative Construction of First-Principles Hamiltonians*）是一个面向**三维周期性晶体体系**的现代化开源机器学习密度泛函理论（DFT）哈密顿量框架。项目的核心创新在于将 [**EquiformerV3**](https://github.com/atomicarchitects/equiformer_v3)（`arXiv:2604.09130`）与 [**Local $O(2)$ 宇称完备局部标架架构**](https://arxiv.org/abs/2608.16592)（*Through the Looking-Glass: Efficient Parity-Complete Learning via Local O(2) Frames*, `arXiv:2608.16592`）深度融合：在保留 EquiformerV3 跨阶次合并归一化（Merged LayerNorm）、平滑多项式截断注意力及球面网格激活（`SwiGLU-S²` / `strict`）的同时，将局部坐标 $SO(2)$ 算子升级为具备镜面反射完备性的 $O(2)$ 算子（通过镜面约化特征标 $\sigma = p(-1)^l$ 统一处理自然宇称与赝张量通道，以低阶复杂度实现严格全局 $O(3)$ 旋转与空间反演等变性），并结合节点-边双流局部坐标更新与 Wigner-Eckart 轨道张量重构（借鉴自 DeepH 系列工作：[DeepH-2](https://arxiv.org/abs/2401.17015) `arXiv:2401.17015`、[DeepH-E3](https://arxiv.org/abs/2210.13955) `arXiv:2210.13955`）实现高效、高精度的周期性哈密顿量预测。
 
 ## 模型架构
 
 ![GenerativeH Architecture](fig/generative_h_architecture.png)
 
-## 动手学教程（Dive into GenerativeH）
 
-如果你想从零系统了解等变神经网络与第一性原理哈密顿量预测，推荐阅读仓库 [`notebooks/tutorials/`](notebooks/tutorials/README.md) 下的 **6 章主线预执行交互式教程 + 3 篇进阶深潜 DLC**（只需基础神经网络与矩阵乘法知识，配有极简图解与实测代码）：
-
-- **第 1 章**：数值原子轨道基（NAO，`2s2p1d`）与 Kohn-Sham 哈密顿量、图神经网络消息传递与周期晶体多重图
-- **第 2 章**：群论直觉、$SO(3)$ 与 $O(3)$ 镜面反演、球谐函数与 **3D Tetris 手性对映体实测**
-- **第 3 章**：局部 $O(2)$ 标架降维、$J$-基吸收单次实矩阵乘法、零填充 `IrrepTuple`、等变 LayerNorm 与非线性激活
-- **第 4 章**：经典 Transformer / QKV 自注意力、从 `GAT` 到 `GATv2` / 局部 $O(2)$ 动态图注意力、FFN（`SwiGLU` / 双流等变 FFN）原理、双流 `ELCTBlock` 与 Wigner-Eckart 输出头
-- **第 5 章**：自旋轨道耦合（SOC）、Kramers 与磁性时间反演，以及 **3D Tetris 8 项哈密顿量全对称性实测**
-- **第 6 章（源码导读扩展）**：对照上方模型架构图 `(a)`–`(e)` 五个子面板，逐框拆解 `src/generative_h/` 真实源码与中间张量流向
-- **进阶扩展专题（[`notebooks/tutorials/dlc/`](notebooks/tutorials/dlc/)）**：
-  - **DLC 1**：详解数值原子轨道（NAO 球贝塞尔限制、双 $\zeta$ 呼吸与极化基、Slater-Koster vs 多体自洽势、Hellmann-Feynman 自动微分）
-  - **DLC 2**：群论与等变表示论知识大全（李代数 $\mathfrak{so}(3)$、Schur 引理群平均、子群限制 $O(3)\downarrow O(2)$ $J$-基证明、旋量 $SU(2)$ 与 Kramers 定理）
-  - **DLC 3**：Transformer 与几何 GNN 必要数学知识（Softmax 雅可比谱分析、SwiGLU 双线性展开与 Pre-LN 梯度定理、图拉普拉斯过平滑、几何 WL 层级与 $C^2$ 截断包络）
 
 ## 仓库目录结构
 
@@ -42,7 +43,8 @@ GenerativeH/
 │   ├── generative_h_architecture.png      # GenerativeH 网络架构总览图
 │   ├── bg_flagship_10bands_summary.png    # 旗舰模型 10 结构哈密顿量 / 能带误差汇总
 │   ├── bg_flagship_10bands_grid.png       # 旗舰模型 10 结构 DFT vs. GenerativeH 能带对比拼图
-│   └── bg_baseline_vs_flagship.png        # 基线 vs. 旗舰零样本扭角外推对比
+│   ├── bg_baseline_vs_flagship.png        # 基线 vs. 旗舰零样本扭角外推对比
+│   └── bg_unsupervised_dft_showcase.png   # 无监督可微 DFT 自洽收敛与零样本扭角莫尔能带展示
 ├── data/graphene_abacus_16/               # 真实 ABACUS v3.10.1 周期性单层石墨烯 16 构型基准数据集 (2s2p1d)
 ├── docs/
 │   ├── architecture.md                    # 数学原理、局部坐标 O(2) 推导、SOC 接口与语言框架选型对比
@@ -156,3 +158,18 @@ generative-h-train \
 **零样本扭角外推：基线 vs. 旗舰（哈密顿量 MAE 随超胞原子数变化）：**
 
 ![Baseline vs. Flagship](fig/bg_baseline_vs_flagship.png)
+
+### 非监督学习案例：无标签可微 Kohn-Sham DFT 自洽训练（双层 / 扭转双层石墨烯）
+
+完全不依赖任何预计算 DFT 哈密顿量标签（`.h5`），仅输入 180 个 64 原子非扭角双层石墨烯 MD 几何构型，通过纯 JAX 块级实时（OTF）数值原子轨道可微 Kohn-Sham DFT 引擎（ABACUS `C 2s2p1d` + ONCV PBE，`140 Ry`，`3×3×1` k 网格，`float64 / complex128`）从零自洽训练 40 epoch（可变通道 `(64,32,16,8,4)`、4 层，单卡 NVIDIA H100 用时 **1h48m**、峰值显存 **10.1 GB**），并在同基组完全收敛 SCF 参考下评估 60 个独立测试构型与 6 个零样本扭角莫尔超胞（28–508 原子）：
+
+| 评估集 / 对比方法 | H MAE（meV） | 单步 SCF 残差（meV） | 前沿 8 能带 MAE（meV） | 总能误差 `\|ΔE\|`（meV/atom） | 电子密度相对 L2 | 零样本构型说明 |
+| --- | :---: | :---: | :---: | :---: | :---: | --- |
+| 测试集 (60) 原子叠加基线 $H_{\mathrm{KS}}[\rho^{(0)}]$ | 9.149 | 15.269 | 28.524 | 65.366 | 2.492% | 64 原子非扭角 MD |
+| **测试集 (60) 无监督模型 (`v6`, ep 40)** | **0.751** | **0.979** | **3.114** | **1.826** | **0.107%** | 64 原子非扭角 MD（0 鬼态） |
+| **零样本 `t-4-3`（148 原子，$\theta=9.43^\circ$）** | **0.439** | **0.512** | **1.140**（基线 10.74） | **0.766** | **0.042%** | 纯几何零样本外推（0 鬼态） |
+| **零样本 `t-7-6`（508 原子，$\theta=5.09^\circ$）** | **0.428** | **0.479** | **1.044**（基线 9.84） | **0.750** | **0.040%** | 纯几何零样本外推（0 鬼态） |
+
+**左：180 构型无监督 SCF 残差收敛曲线（ep 40 降至 `0.893 meV`）；中、右：零样本扭角双层石墨烯 `twisted_t-4-3`（148 原子）与 `twisted_t-7-6`（508 原子）莫尔能带对比：**
+
+![Unsupervised DFT SCF convergence and zero-shot twisted bilayer graphene bands](fig/bg_unsupervised_dft_showcase.png)

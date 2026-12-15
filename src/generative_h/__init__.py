@@ -14,6 +14,11 @@ from generative_h.graph import (  # noqa: E402
     build_periodic_graph,
     pad_periodic_graph,
 )
+from generative_h.heads import (  # noqa: E402
+    UniversalOrbitalProjection,
+    build_super_basis_slot_map,
+    compute_super_basis_shells,
+)
 from generative_h.io.abacus import (  # noqa: E402
     AbacusSample,
     export_deeph_hdf5,
@@ -81,11 +86,14 @@ __all__ = [
     "TimeReversalIrrep",
     "TimeReversalIrreps",
     "TrainConfig",
+    "UniversalOrbitalProjection",
     "abacus_to_standard_block",
     "attach_reciprocal_grid",
     "build_periodic_graph",
+    "build_super_basis_slot_map",
     "compute_band_structure",
     "compute_ewald_long_range_potential",
+    "compute_super_basis_shells",
     "enumerate_reciprocal_half_space",
     "evaluate_samples",
     "evaluate_species_pairs",
