@@ -408,6 +408,9 @@ class LongRangeElectrostaticHead(eqx.Module):
 
         if s_onsite is not None:
             s_on = s_onsite.astype(out_dtype)
+            if int(s_on.shape[-1]) < d_max:
+                pad_d = d_max - int(s_on.shape[-1])
+                s_on = jnp.pad(s_on, ((0, 0), (0, pad_d), (0, pad_d)))
             h_lr_on = (phi[:, None, None] * n_mask_3d).astype(out_dtype) * s_on
         else:
             # Orthogonal-basis fallback (S_{ii} = I_{d_i}, S_{ij} = 0) when overlap is omitted
@@ -424,6 +427,9 @@ class LongRangeElectrostaticHead(eqx.Module):
 
         if s_offsite is not None:
             s_off = s_offsite.astype(out_dtype)
+            if int(s_off.shape[-1]) < d_max:
+                pad_d = d_max - int(s_off.shape[-1])
+                s_off = jnp.pad(s_off, ((0, 0), (0, pad_d), (0, pad_d)))
             h_lr_off = (phi_bar[:, None, None] * e_mask_3d).astype(out_dtype) * s_off
         else:
             h_lr_off = jnp.zeros((n_edges, d_max, d_max), dtype=out_dtype)

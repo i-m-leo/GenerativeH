@@ -129,11 +129,20 @@ class SCFResult:
     rho_offsite: np.ndarray
 
 
+def _select_k_bucket(n_k: int, multiple: int = 64) -> int:
+    """Round reciprocal half-space vector count up to a static XLA-friendly bucket size."""
+    m = max(1, int(multiple))
+    return max(m, int(math.ceil(max(1, int(n_k)) / float(m))) * m)
+
+
 def _pad_periodic_graph_fast_np(
     graph: PeriodicCrystalGraph,
     max_nodes: int,
     max_edges: int,
     cutoff: float,
+    *,
+    lr_k_cutoff: float | None = None,
+    max_k: int | None = None,
 ) -> PeriodicCrystalGraph:
     """Pad `PeriodicCrystalGraph` in pure NumPy before `jnp.asarray` to avoid eager XLA `jnp.pad` compiles."""
     z_np = np.asarray(graph.atomic_numbers, dtype=np.int32)
@@ -154,6 +163,32 @@ def _pad_periodic_graph_fast_np(
     de = max_edges - e_real
     dummy_node = n_real if dn > 0 else 0
 
+    lat_arr: Array | None = None
+    coords_arr: Array | None = None
+    k_miller_arr: Array | None = None
+    k_mask_arr: Array | None = None
+    if lr_k_cutoff is not None:
+        from generative_h.long_range import enumerate_reciprocal_half_space
+
+        if graph.lattice is None or graph.cart_coords is None:
+            raise ValueError("`lr_k_cutoff` requires `graph.lattice` and `graph.cart_coords`.")
+        lat_np = np.asarray(graph.lattice, dtype=np.float64)
+        coords_np = np.asarray(graph.cart_coords, dtype=np.float64)
+        lat_arr = jnp.asarray(lat_np, dtype=jnp.float64)
+        coords_arr = jnp.asarray(
+            np.pad(coords_np, ((0, dn), (0, 0)), constant_values=0.0), dtype=jnp.float64
+        )
+        km_raw = enumerate_reciprocal_half_space(lat_np, float(lr_k_cutoff))
+        n_k = int(km_raw.shape[0])
+        k_pad = _select_k_bucket(n_k) if max_k is None else max(int(max_k), n_k, 1)
+        km_pad = np.zeros((k_pad, 3), dtype=np.int32)
+        k_mask_np = np.zeros((k_pad,), dtype=bool)
+        if n_k > 0:
+            km_pad[:n_k] = km_raw
+            k_mask_np[:n_k] = True
+        k_miller_arr = jnp.asarray(km_pad, dtype=jnp.int32)
+        k_mask_arr = jnp.asarray(k_mask_np, dtype=bool)
+
     d_vec = np.broadcast_to(np.array([0.0, 0.0, cutoff + 1.0], dtype=np.float64), (de, 3))
     return PeriodicCrystalGraph(
         atomic_numbers=jnp.asarray(np.pad(z_np, (0, dn), constant_values=int(z_np[0]))),
@@ -169,6 +204,10 @@ def _pad_periodic_graph_fast_np(
         ),
         node_mask=jnp.asarray(np.pad(nm_np, (0, dn), constant_values=False)),
         edge_mask=jnp.asarray(np.pad(em_np, (0, de), constant_values=False)),
+        lattice=lat_arr,
+        cart_coords=coords_arr,
+        k_miller=k_miller_arr,
+        k_mask=k_mask_arr,
     )
 
 
@@ -388,6 +427,7 @@ def build_periodic_ks_contexts(
     otf_block_config: OTFBlockConfig | None = None,
     species_table: Sequence[int] | None = None,
     shared_cache: RunSharedCache | None = None,
+    lr_k_cutoff: float | None = None,
 ) -> list[AnyKSContext]:
     """Precompute bucket-aligned periodic Kohn-Sham contexts (`backend='dense'` or `'otf'`)."""
     resolved_backend = validate_dft_backend_options(backend, xc_functional="PBE", dtype=jnp.float64)
@@ -433,6 +473,16 @@ def build_periodic_ks_contexts(
             nk2 = max(1, int(math.ceil(base_kmesh[1] / scale_2)))
             nk3 = max(1, int(math.ceil(base_kmesh[2] / scale_3)))
 
+            max_k_pad: int | None = None
+            if lr_k_cutoff is not None:
+                from generative_h.long_range import enumerate_reciprocal_half_space
+
+                max_k_raw = max(
+                    int(enumerate_reciprocal_half_space(items[i][1].lattice, lr_k_cutoff).shape[0])
+                    for i in group_indices
+                )
+                max_k_pad = _select_k_bucket(max_k_raw)
+
             # Build per-structure OTF contexts directly without ever touching dense psi_grid
             group_ctxs = [
                 build_single_otf_ks_context(
@@ -450,6 +500,8 @@ def build_periodic_ks_contexts(
                     grid_shape_override=grid_shape,
                     block_cfg=base_bcfg,
                     shared_cache=shared_cache,
+                    lr_k_cutoff=lr_k_cutoff,
+                    max_k_pad=max_k_pad,
                 )
                 for i in group_indices
             ]
@@ -480,6 +532,8 @@ def build_periodic_ks_contexts(
                         grid_shape_override=grid_shape,
                         block_cfg=aligned_cfg,
                         shared_cache=shared_cache,
+                        lr_k_cutoff=lr_k_cutoff,
+                        max_k_pad=max_k_pad,
                     )
                     for i in group_indices
                 ]
@@ -527,15 +581,37 @@ def build_periodic_ks_contexts(
         )
         frac_grid = np.stack([ff1, ff2, ff3], axis=-1).reshape(-1, 3)
 
+        max_k_pad_d: int | None = None
+        if lr_k_cutoff is not None:
+            from generative_h.long_range import enumerate_reciprocal_half_space
+
+            max_k_raw_d = max(
+                int(enumerate_reciprocal_half_space(items[i][1].lattice, lr_k_cutoff).shape[0])
+                for i in group_indices
+            )
+            max_k_pad_d = _select_k_bucket(max_k_raw_d)
+
         raw_entries = []
         for idx in group_indices:
             name, st, raw_graph = items[idx]
             p_graph = _pad_periodic_graph_fast_np(
-                raw_graph, max_nodes_pad, max_edges_pad, cutoff_angstrom
+                raw_graph,
+                max_nodes_pad,
+                max_edges_pad,
+                cutoff_angstrom,
+                lr_k_cutoff=lr_k_cutoff,
+                max_k=max_k_pad_d,
             )
             s_on, s_off, h1_on, h1_off = compute_one_electron_matrices(
                 st, p_graph, basis_map, upf_map
             )
+            if lr_k_cutoff is not None:
+                p_graph = eqx.tree_at(
+                    lambda g: (g.s_onsite, g.s_offsite),
+                    p_graph,
+                    (jnp.asarray(s_on, dtype=jnp.float64), jnp.asarray(s_off, dtype=jnp.float64)),
+                    is_leaf=lambda x: x is None,
+                )
             e_ewald = compute_ewald_ion_energy_ev(st, upf_map)
 
             lat_bohr = st.lattice / BOHR_TO_ANGSTROM

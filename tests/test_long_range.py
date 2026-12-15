@@ -522,3 +522,79 @@ def test_long_range_magnetic_soc_time_reversal_gauge_loss_and_strain_grads() -> 
         and g_attached.k_mask is not None
         and int(jnp.sum(g_attached.k_mask)) > 0
     )
+
+
+def test_long_range_unsupervised_dft_otf_and_streaming_cache_wiring(tmp_path: Path) -> None:
+    """Verify `long_range=True` integrates cleanly with OTF KS-DFT contexts & streaming disk cache."""
+    from generative_h.dft import (
+        BoundedStaticContextCache,
+        StaticCacheConfig,
+        build_single_otf_ks_context,
+        discover_pp_orb_maps,
+        load_geometry_info_json,
+    )
+
+    repo_root = Path(__file__).resolve().parents[1]
+    basis_map, upf_map = discover_pp_orb_maps(repo_root / "data" / "pp_orb", required_species=(6,))
+    rec = load_geometry_info_json(repo_root / "tests" / "fixtures" / "tiny" / "train_00_deformed")
+
+    ctx = build_single_otf_ks_context(
+        rec.structure_id,
+        rec.structure,
+        basis_map,
+        upf_map,
+        species_table=(6,),
+        cutoff_angstrom=8.7,
+        ecut_rho_ry=80.0,
+        kmesh=(2, 2, 1),
+        lr_k_cutoff=2.0,
+    )
+    assert ctx.graph.lattice is not None and ctx.graph.cart_coords is not None
+    assert ctx.graph.k_miller is not None and ctx.graph.k_mask is not None
+    assert ctx.graph.s_onsite is not None and ctx.graph.s_offsite is not None
+
+    cache = BoundedStaticContextCache(
+        basis_map,
+        upf_map,
+        backend="otf",
+        species_table=(6,),
+        cutoff_angstrom=8.7,
+        ecut_rho_ry=80.0,
+        kmesh=(2, 2, 1),
+        lr_k_cutoff=2.0,
+        cache_config=StaticCacheConfig(max_ram_entries=1, disk_cache_dir=tmp_path / "cache"),
+    )
+    inner_1 = cache.get_inner_bundle(rec)
+    g1 = inner_1.graph_jax()
+    assert g1.k_miller is not None and g1.s_onsite is not None and g1.s_offsite is not None
+
+    # Force disk reload roundtrip to verify optional LR graph fields serialize cleanly
+    cache._ram_lru.clear()
+    cache.stats.ram_bytes_current = 0
+    cache.stats.ram_entries_current = 0
+    inner_2 = cache.get_inner_bundle(rec)
+    g2 = inner_2.graph_jax()
+    assert g2.k_miller is not None and g2.k_mask is not None and g2.lattice is not None
+    np.testing.assert_array_equal(np.asarray(g1.k_miller), np.asarray(g2.k_miller))
+
+    cfg = GenerativeHConfig(
+        shell_ls=(0, 0, 1, 1, 2),
+        species_table=(6,),
+        universal_basis=True,
+        super_basis_shells=(0, 0, 1, 1, 2),
+        lmax=4,
+        c_model=8,
+        num_layers=1,
+        num_heads=2,
+        ffn_hidden=12,
+        cutoff=8.7,
+        long_range=True,
+        lr_k_cutoff=2.0,
+    )
+    model = GenerativeHModel(cfg, key=jax.random.PRNGKey(77))
+    h_on_1, h_off_1 = model(ctx.graph)
+    h_on_2, h_off_2 = model(g2)
+    assert jnp.all(jnp.isfinite(h_on_1)) and jnp.all(jnp.isfinite(h_off_1))
+    assert jnp.all(jnp.isfinite(h_on_2)) and jnp.all(jnp.isfinite(h_off_2))
+    np.testing.assert_allclose(np.asarray(h_on_1), np.asarray(h_on_2), atol=1e-12)
+

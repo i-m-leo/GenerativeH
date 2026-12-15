@@ -234,6 +234,7 @@ class InnerBlochBundle:
 
     def graph_jax(self) -> PeriodicCrystalGraph:
         g = self.graph_np
+        has_lr = "lattice" in g and "cart_coords" in g and "k_miller" in g and "k_mask" in g
         return PeriodicCrystalGraph(
             atomic_numbers=jnp.asarray(g["atomic_numbers"], dtype=jnp.int32),
             species_idx=jnp.asarray(g["species_idx"], dtype=jnp.int32),
@@ -246,6 +247,12 @@ class InnerBlochBundle:
             conj_edge_index=jnp.asarray(g["conj_edge_index"], dtype=jnp.int32),
             node_mask=jnp.asarray(g["node_mask"], dtype=bool),
             edge_mask=jnp.asarray(g["edge_mask"], dtype=bool),
+            lattice=jnp.asarray(g["lattice"], dtype=jnp.float64) if has_lr else None,
+            cart_coords=jnp.asarray(g["cart_coords"], dtype=jnp.float64) if has_lr else None,
+            k_miller=jnp.asarray(g["k_miller"], dtype=jnp.int32) if has_lr else None,
+            k_mask=jnp.asarray(g["k_mask"], dtype=bool) if has_lr else None,
+            s_onsite=jnp.asarray(self.s_onsite_np, dtype=jnp.float64) if has_lr else None,
+            s_offsite=jnp.asarray(self.s_offsite_np, dtype=jnp.float64) if has_lr else None,
         )
 
 
@@ -318,7 +325,7 @@ class _CachedStaticEntry:
 
 
 def _graph_to_np_dict(graph: PeriodicCrystalGraph) -> dict[str, np.ndarray]:
-    return {
+    out = {
         "atomic_numbers": np.asarray(graph.atomic_numbers, dtype=np.int32),
         "species_idx": np.asarray(graph.species_idx, dtype=np.int32),
         "magnetic_moments": np.asarray(graph.magnetic_moments, dtype=np.float64),
@@ -331,6 +338,17 @@ def _graph_to_np_dict(graph: PeriodicCrystalGraph) -> dict[str, np.ndarray]:
         "node_mask": np.asarray(graph.node_mask, dtype=bool),
         "edge_mask": np.asarray(graph.edge_mask, dtype=bool),
     }
+    if (
+        graph.lattice is not None
+        and graph.cart_coords is not None
+        and graph.k_miller is not None
+        and graph.k_mask is not None
+    ):
+        out["lattice"] = np.asarray(graph.lattice, dtype=np.float64)
+        out["cart_coords"] = np.asarray(graph.cart_coords, dtype=np.float64)
+        out["k_miller"] = np.asarray(graph.k_miller, dtype=np.int32)
+        out["k_mask"] = np.asarray(graph.k_mask, dtype=bool)
+    return out
 
 
 def _select_edge_bucket(
@@ -405,6 +423,7 @@ class BoundedStaticContextCache:
         otf_block_config: OTFBlockConfig | None = None,
         cache_config: StaticCacheConfig | None = None,
         shared_cache: RunSharedCache | None = None,
+        lr_k_cutoff: float | None = None,
     ) -> None:
         self.backend: DFTBackend = validate_dft_backend_options(
             backend, xc_functional="PBE", dtype=jnp.float64
@@ -421,6 +440,7 @@ class BoundedStaticContextCache:
         self.otf_block_config = OTFBlockConfig() if otf_block_config is None else otf_block_config
         self.cache_config = StaticCacheConfig() if cache_config is None else cache_config
         self.shared_cache = get_default_shared_cache() if shared_cache is None else shared_cache
+        self.lr_k_cutoff: float | None = None if lr_k_cutoff is None else float(lr_k_cutoff)
 
         self._basis_upf_digest = hash_basis_and_upf_maps(
             self.basis_map, self.upf_map, self.species_table
@@ -469,6 +489,7 @@ class BoundedStaticContextCache:
             f"ibc={bcfg.image_bucket_caps};bcb={bcfg.block_count_buckets};"
             f"mic={bcfg.max_image_cap};bpm={bcfg.block_pad_multiple};"
             f"iepb={int(bcfg.include_empty_padding_block)};sbs={bcfg.shuffle_blocks_seed};"
+            + (f"lrk={self.lr_k_cutoff:.12g};" if self.lr_k_cutoff is not None else "")
         )
         h.update(meta.encode("utf-8"))
         h.update(np.ascontiguousarray(st.lattice, dtype=np.float64).tobytes())
@@ -605,6 +626,9 @@ class BoundedStaticContextCache:
                     "edge_mask",
                 )
             }
+            for opt_k in ("lattice", "cart_coords", "k_miller", "k_mask"):
+                if f"g_{opt_k}" in data:
+                    graph_np[opt_k] = np.array(data[f"g_{opt_k}"])
             otf_arrays: dict[str, np.ndarray] | None = None
             otf_stats: OTFBucketStats | None = None
             if meta.get("has_otf"):
@@ -676,7 +700,13 @@ class BoundedStaticContextCache:
         if promoted:
             self.stats.edge_bucket_promotions += 1
 
-        p_graph = _pad_periodic_graph_fast_np(raw_graph, nodes_pad, edges_pad, self.cutoff_angstrom)
+        p_graph = _pad_periodic_graph_fast_np(
+            raw_graph,
+            nodes_pad,
+            edges_pad,
+            self.cutoff_angstrom,
+            lr_k_cutoff=self.lr_k_cutoff,
+        )
         s_on, s_off, h1_on, h1_off = compute_one_electron_matrices(
             st, p_graph, self.basis_map, self.upf_map
         )
@@ -926,6 +956,7 @@ class BoundedStaticContextCache:
                     base_kmesh=eff_kmesh,
                     species_table=self.species_table,
                     backend="dense",
+                    lr_k_cutoff=self.lr_k_cutoff,
                 )
                 ctx = dense_list[0]
 
@@ -1838,6 +1869,7 @@ def train_unsupervised_dft_streaming(
     if isinstance(train_source, Iterator):
         raise TypeError("train_source must be a multi-pass collection/GeometryDataset, not an Iterator.")
 
+    lr_k_cut = float(model.config.lr_k_cutoff) if model.config.long_range else None
     cache = (
         BoundedStaticContextCache(
             basis_map,
@@ -1853,6 +1885,7 @@ def train_unsupervised_dft_streaming(
             ),
             otf_block_config=otf_block_config,
             cache_config=static_cache_config,
+            lr_k_cutoff=lr_k_cut,
         )
         if static_cache is None
         else static_cache
