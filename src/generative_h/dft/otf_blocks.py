@@ -1202,6 +1202,8 @@ def build_single_otf_ks_context(
     block_cfg: OTFBlockConfig | None = None,
     shared_cache: RunSharedCache | None = None,
     verify_pp_orb_match: bool = True,
+    lr_k_cutoff: float | None = None,
+    max_k_pad: int | None = None,
 ) -> PeriodicOTFContext:
     """Prepare a single `PeriodicOTFContext` directly from geometry without ever building dense `psi_grid`."""
     from generative_h.dft.ks_engine import _choose_fft_grid_shape, _pad_periodic_graph_fast_np
@@ -1226,7 +1228,14 @@ def build_single_otf_ks_context(
     nodes_pad = max(n_real + 1, n_real + 1 if max_nodes_pad is None else int(max_nodes_pad))
     edges_pad = max(e_real + 1, e_real + 1 if max_edges_pad is None else int(max_edges_pad))
 
-    p_graph = _pad_periodic_graph_fast_np(graph_unpadded, nodes_pad, edges_pad, cutoff_angstrom)
+    p_graph = _pad_periodic_graph_fast_np(
+        graph_unpadded,
+        nodes_pad,
+        edges_pad,
+        cutoff_angstrom,
+        lr_k_cutoff=lr_k_cutoff,
+        max_k=max_k_pad,
+    )
     from generative_h.dft.ad_forces import (
         assemble_bloch_overlap_chol_inv_np,
         compute_one_electron_matrices_cached_np,
@@ -1235,6 +1244,13 @@ def build_single_otf_ks_context(
     s_on, s_off, h1_on, h1_off = compute_one_electron_matrices_cached_np(
         structure, p_graph, basis_map, upf_map
     )
+    if lr_k_cutoff is not None:
+        p_graph = eqx.tree_at(
+            lambda g: (g.s_onsite, g.s_offsite),
+            p_graph,
+            (jnp.asarray(s_on, dtype=jnp.float64), jnp.asarray(s_off, dtype=jnp.float64)),
+            is_leaf=lambda x: x is None,
+        )
     e_ewald = compute_ewald_ion_energy_ev(structure, upf_map)
 
     lat_bohr = structure.lattice / BOHR_TO_ANGSTROM

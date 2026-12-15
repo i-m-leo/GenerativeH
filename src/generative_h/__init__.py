@@ -12,6 +12,7 @@ from generative_h.graph import (  # noqa: E402
     CrystalStructure,
     OrbitalBasisSpec,
     PeriodicCrystalGraph,
+    attach_reciprocal_grid,
     build_periodic_graph,
     pad_periodic_graph,
 )
@@ -26,6 +27,13 @@ from generative_h.io.abacus import (  # noqa: E402
     load_abacus_directory,
     load_deeph_hdf5,
     load_sample_auto,
+)
+from generative_h.long_range import (  # noqa: E402
+    COULOMB_KE_EV_ANG,
+    LongRangeElectrostaticHead,
+    compute_ewald_long_range_potential,
+    enumerate_reciprocal_half_space,
+    neutralize_charges,
 )
 from generative_h.magnetic import (  # noqa: E402
     ChebyshevMagneticRadialBasis,
@@ -95,12 +103,14 @@ from generative_h.train import (  # noqa: E402
     TrainConfig,
     evaluate_samples,
     evaluate_species_pairs,
+    optimal_overlap_gauge_shift,
     train_generative_h,
 )
 
 __version__ = "0.3.0"
 
 __all__ = [
+    "COULOMB_KE_EV_ANG",
     "AbacusSample",
     "BandPathResult",
     "CarrierTransportResult",
@@ -113,6 +123,7 @@ __all__ = [
     "ForceConstantModel",
     "GenerativeHConfig",
     "GenerativeHModel",
+    "LongRangeElectrostaticHead",
     "MagneticNodeEdgeInjector",
     "OrbitalBasisSpec",
     "PERIODIC_TABLE",
@@ -130,6 +141,7 @@ __all__ = [
     "TrainConfig",
     "UniversalOrbitalProjection",
     "abacus_to_standard_block",
+    "attach_reciprocal_grid",
     "build_epc_tensor_from_ad_result",
     "build_epc_tensor_from_ml_model",
     "build_force_constant_model",
@@ -142,12 +154,14 @@ __all__ = [
     "compute_electron_self_energy",
     "compute_eliashberg_and_superconductivity",
     "compute_epc_matrix_elements",
+    "compute_ewald_long_range_potential",
     "compute_phonon_band_structure",
     "compute_phonon_dos_and_thermodynamics",
     "compute_potential_ad_ifc_jax",
     "compute_super_basis_shells",
     "enforce_acoustic_sum_rule",
     "enforce_born_huang_invariance",
+    "enumerate_reciprocal_half_space",
     "evaluate_samples",
     "evaluate_species_pairs",
     "export_deeph_hdf5",
@@ -158,9 +172,11 @@ __all__ = [
     "load_sample_auto",
     "magnetic_regular_solid_harmonics",
     "make_kpath",
+    "neutralize_charges",
     "non_soc_exchange_edge_invariants",
     "openmx_orbital_perm",
     "openmx_to_standard_block",
+    "optimal_overlap_gauge_shift",
     "pad_periodic_graph",
     "physical_spherical_harmonics",
     "physical_wigner_d",

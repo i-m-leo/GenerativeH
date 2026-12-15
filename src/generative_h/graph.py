@@ -1,5 +1,6 @@
 """Periodic crystal structure, neighbor multi-graph construction, conjugate-pair indexing,
-atomic magnetic moment representation, and static bucket padding for JAX/XLA execution.
+atomic magnetic moment representation, reciprocal Ewald wavevector grids, and static bucket
+padding for JAX/XLA execution.
 """
 
 from __future__ import annotations
@@ -11,6 +12,8 @@ import equinox as eqx
 import jax.numpy as jnp
 import numpy as np
 from jax import Array
+
+from generative_h.long_range import enumerate_reciprocal_half_space
 
 
 @dataclass(frozen=True)
@@ -75,6 +78,61 @@ class PeriodicCrystalGraph(eqx.Module):
     conj_edge_index: Array  # (E,) int32 index of conjugate edge (j, i, -R)
     node_mask: Array  # (N,) bool (False on padded dummy nodes)
     edge_mask: Array  # (E,) bool (False on padded dummy edges)
+    lattice: Array | None = None  # Optional (3, 3) float row-wise lattice [a1; a2; a3] in Angstrom
+    cart_coords: Array | None = None  # Optional (N, 3) float Cartesian positions in Angstrom
+    k_miller: Array | None = None  # Optional (M_k, 3) int32 positive-half-space reciprocal indices
+    k_mask: Array | None = None  # Optional (M_k,) bool valid reciprocal-vector mask
+    s_onsite: Array | None = None  # Optional (N, D_orb, D_orb) overlap matrix blocks
+    s_offsite: Array | None = None  # Optional (E, D_orb, D_orb) overlap matrix blocks
+
+
+def _make_padded_k_arrays(
+    lattice_np: np.ndarray,
+    k_cutoff: float,
+    max_k: int | None = None,
+) -> tuple[Array, Array]:
+    """Build `(k_miller, k_mask)` arrays of shape `(>=1, 3)` and `(>=1,)` for `jax.jit`."""
+    miller_np = enumerate_reciprocal_half_space(lattice_np, k_cutoff)
+    m_real = int(miller_np.shape[0])
+    target_mk = max(1, m_real) if max_k is None else max(1, int(max_k))
+    if target_mk < m_real:
+        raise ValueError(
+            f"Target max_k ({target_mk}) is smaller than active reciprocal count ({m_real})."
+        )
+    k_miller_np = np.zeros((target_mk, 3), dtype=np.int32)
+    k_miller_np[:, 0] = 1  # Safe dummy non-zero Miller index `(1, 0, 0)` on masked slots
+    if m_real > 0:
+        k_miller_np[:m_real] = miller_np
+    k_mask_np = np.zeros((target_mk,), dtype=bool)
+    k_mask_np[:m_real] = True
+    return jnp.asarray(k_miller_np, dtype=jnp.int32), jnp.asarray(k_mask_np, dtype=bool)
+
+
+def attach_reciprocal_grid(
+    graph: PeriodicCrystalGraph,
+    k_cutoff: float,
+    *,
+    max_k: int | None = None,
+) -> PeriodicCrystalGraph:
+    """Return a copy of `graph` with positive-half-space reciprocal Miller grid `(k_miller, k_mask)`."""
+    if graph.lattice is None:
+        raise ValueError("Cannot attach reciprocal grid when `graph.lattice` is None.")
+    k_miller, k_mask = _make_padded_k_arrays(np.asarray(graph.lattice), k_cutoff, max_k=max_k)
+    return eqx.tree_at(
+        lambda g: (g.k_miller, g.k_mask),
+        graph,
+        (k_miller, k_mask),
+        is_leaf=lambda x: x is None,
+    )
+
+
+def _cast_overlap_array(arr: np.ndarray | Array, real_dtype: jnp.dtype) -> Array:
+    r_dt = jnp.dtype(real_dtype)
+    is_cplx = jnp.iscomplexobj(arr) if isinstance(arr, Array) else np.iscomplexobj(arr)
+    if is_cplx:
+        c_dt = jnp.complex64 if r_dt == jnp.float32 else jnp.complex128
+        return jnp.asarray(arr, dtype=c_dt)
+    return jnp.asarray(arr, dtype=r_dt)
 
 
 def enumerate_lattice_translations(lattice: np.ndarray, cutoff: float) -> np.ndarray:
@@ -94,6 +152,11 @@ def build_periodic_graph(
     species_table: Sequence[int] = (6,),
     explicit_pairs: np.ndarray | None = None,
     dtype: jnp.dtype = jnp.float64,
+    *,
+    lr_k_cutoff: float | None = None,
+    max_k: int | None = None,
+    s_onsite: np.ndarray | Array | None = None,
+    s_offsite: np.ndarray | Array | None = None,
 ) -> PeriodicCrystalGraph:
     """Construct a periodic crystal multi-graph with exact conjugate-pair indexing."""
     n_atoms = structure.num_atoms
@@ -189,6 +252,14 @@ def build_periodic_graph(
         dtype=np.int32,
     )
 
+    if lr_k_cutoff is not None and lr_k_cutoff > 0.0:
+        k_miller, k_mask = _make_padded_k_arrays(structure.lattice, lr_k_cutoff, max_k=max_k)
+    else:
+        k_miller, k_mask = None, None
+
+    s_on_j = _cast_overlap_array(s_onsite, dtype) if s_onsite is not None else None
+    s_off_j = _cast_overlap_array(s_offsite, dtype) if s_offsite is not None else None
+
     return PeriodicCrystalGraph(
         atomic_numbers=jnp.asarray(structure.atomic_numbers, dtype=jnp.int32),
         species_idx=jnp.asarray(species_idx, dtype=jnp.int32),
@@ -201,6 +272,12 @@ def build_periodic_graph(
         conj_edge_index=jnp.asarray(conj_idx, dtype=jnp.int32),
         node_mask=jnp.ones((n_atoms,), dtype=bool),
         edge_mask=jnp.ones((len(src),), dtype=bool),
+        lattice=jnp.asarray(structure.lattice, dtype=dtype),
+        cart_coords=jnp.asarray(structure.cart_coords, dtype=dtype),
+        k_miller=k_miller,
+        k_mask=k_mask,
+        s_onsite=s_on_j,
+        s_offsite=s_off_j,
     )
 
 
@@ -210,8 +287,10 @@ def pad_periodic_graph(
     max_edges: int,
     cutoff: float,
     dtype: jnp.dtype | None = None,
+    *,
+    max_k: int | None = None,
 ) -> PeriodicCrystalGraph:
-    """Pad a `PeriodicCrystalGraph` to static `(max_nodes, max_edges)` shapes for `jax.jit`."""
+    """Pad a `PeriodicCrystalGraph` to static `(max_nodes, max_edges[, max_k])` shapes for `jax.jit`."""
     n_real = int(graph.atomic_numbers.shape[0])
     e_real = int(graph.edge_src.shape[0])
     if max_nodes < n_real + 1 and max_edges > e_real:
@@ -255,6 +334,46 @@ def pad_periodic_graph(
     conj_edge_index = jnp.concatenate([graph.conj_edge_index, dummy_conj], axis=0)
     edge_mask = jnp.pad(graph.edge_mask, (0, de), constant_values=False)
 
+    lattice = graph.lattice.astype(target_dtype) if graph.lattice is not None else None
+    cart_coords = (
+        jnp.pad(graph.cart_coords.astype(target_dtype), ((0, dn), (0, 0)), constant_values=0.0)
+        if graph.cart_coords is not None
+        else None
+    )
+
+    if graph.k_miller is not None and graph.k_mask is not None:
+        mk_cur = int(graph.k_miller.shape[0])
+        target_mk = mk_cur if max_k is None else int(max_k)
+        if target_mk < mk_cur:
+            raise ValueError(
+                f"Target max_k ({target_mk}) smaller than graph k_miller ({mk_cur})."
+            )
+        dk = target_mk - mk_cur
+        dummy_k = jnp.broadcast_to(jnp.array([1, 0, 0], dtype=jnp.int32), (dk, 3))
+        k_miller = jnp.concatenate([graph.k_miller, dummy_k], axis=0)
+        k_mask = jnp.pad(graph.k_mask, (0, dk), constant_values=False)
+    else:
+        k_miller, k_mask = None, None
+
+    s_onsite = (
+        jnp.pad(
+            _cast_overlap_array(graph.s_onsite, target_dtype),
+            ((0, dn), (0, 0), (0, 0)),
+            constant_values=0.0,
+        )
+        if graph.s_onsite is not None
+        else None
+    )
+    s_offsite = (
+        jnp.pad(
+            _cast_overlap_array(graph.s_offsite, target_dtype),
+            ((0, de), (0, 0), (0, 0)),
+            constant_values=0.0,
+        )
+        if graph.s_offsite is not None
+        else None
+    )
+
     return PeriodicCrystalGraph(
         atomic_numbers=atomic_numbers,
         species_idx=species_idx,
@@ -267,4 +386,10 @@ def pad_periodic_graph(
         conj_edge_index=conj_edge_index,
         node_mask=node_mask,
         edge_mask=edge_mask,
+        lattice=lattice,
+        cart_coords=cart_coords,
+        k_miller=k_miller,
+        k_mask=k_mask,
+        s_onsite=s_onsite,
+        s_offsite=s_offsite,
     )

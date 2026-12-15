@@ -196,6 +196,20 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p.add_argument("--radial-dim", type=int, default=64)
     p.add_argument("--num-radial-basis", type=int, default=32)
 
+    # Long-range reciprocal-space multipole Ewald electrostatics
+    p.add_argument(
+        "--long-range",
+        action="store_true",
+        help="Enable reciprocal-space multipole Ewald electrostatic Hamiltonian correction.",
+    )
+    p.add_argument("--lr-k-cutoff", type=float, default=2.5)
+    p.add_argument("--lr-init-sigma", type=float, default=2.0)
+    p.add_argument(
+        "--lr-multipoles",
+        choices=("both", "monopole", "dipole"),
+        default="both",
+    )
+
     # Stabilized v6 unsupervised optimization defaults
     p.add_argument("--epochs", type=int, default=40)
     p.add_argument("--stop-after-epoch", type=int, default=None)
@@ -359,6 +373,8 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     channels_tuple = _resolve_channels_for_lmax(args.channels_by_l, lmax)
+    lr_use_monopole = args.lr_multipoles in ("both", "monopole")
+    lr_use_dipole = args.lr_multipoles in ("both", "dipole")
     m_cfg = GenerativeHConfig(
         shell_ls=species_shell_ls[0],
         species_table=species_table,
@@ -375,6 +391,11 @@ def main(argv: list[str] | None = None) -> int:
         num_radial_basis=args.num_radial_basis,
         activation_mode=args.activation_mode,
         cutoff=cutoff_ang,
+        long_range=bool(args.long_range),
+        lr_k_cutoff=float(args.lr_k_cutoff),
+        lr_init_sigma=float(args.lr_init_sigma),
+        lr_use_monopole=lr_use_monopole,
+        lr_use_dipole=lr_use_dipole,
     )
     init_model = GenerativeHModel(m_cfg, dtype=jnp.float64, key=jax.random.PRNGKey(args.seed))
     if args.init_weights is not None:
