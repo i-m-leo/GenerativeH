@@ -47,13 +47,16 @@ EigensolverMode = Literal["dense_eigh", "sparse_chefsi", "sparse_lobpcg", "white
 
 
 def enable_xla_persistent_cache(cache_dir: str | Path) -> Path:
-    """Enable JAX/XLA persistent disk compilation cache so static-shape cubins persist across runs."""
+    """Enable JAX/XLA persistent disk compilation cache and two-center spline cache."""
+    from generative_h.dft.ad_forces import enable_two_center_spline_cache
+
     cdir = Path(cache_dir).expanduser().resolve()
     cdir.mkdir(parents=True, exist_ok=True)
     jax.config.update("jax_compilation_cache_dir", str(cdir))
     jax.config.update("jax_persistent_cache_min_entry_size_bytes", -1)
     jax.config.update("jax_persistent_cache_min_compile_time_secs", 0.0)
     os.environ["JAX_COMPILATION_CACHE_DIR"] = str(cdir)
+    enable_two_center_spline_cache(cdir / "two_center_splines")
     return cdir
 
 
@@ -156,23 +159,73 @@ def apply_bsr_bloch_matvec_single_k(
     x_k: Array,  # (M_valid, Nb) complex128
     n_real_atoms: int,
     d_orb: int,
+    *,
+    pair_chunk_size: int | None = None,
 ) -> Array:
-    """Apply sparse-block Bloch operator `M(k) @ X` in $O(P D^2 N_b)$ without materializing NxN."""
-    n_b = x_k.shape[-1]
+    """Apply sparse-block Bloch operator `M(k) @ X` in $O(P D^2 N_b)$ with $O(C D N_b)$ peak memory.
+
+    Chunks pair contractions via `jax.lax.scan` so large sparse systems (200–1000+ atoms)
+    never materialize `(P, D, Nb)` in device memory.
+    """
+    n_b = int(x_k.shape[-1])
     x_full = jnp.zeros((n_real_atoms * d_orb, n_b), dtype=x_k.dtype).at[valid_orb_indices].set(x_k)
     x_at = x_full.reshape(n_real_atoms, d_orb, n_b)
 
     # On-site diagonal blocks: (N_real, D, D) @ (N_real, D, Nb)
     y_at = jnp.einsum("ade,aeb->adb", m_on_real.astype(x_k.dtype), x_at)
 
-    # Sparse off-site BSR blocks: (P, D, D) @ (P, D, Nb) -> sorted segment_sum by pair_src
-    if m_blk_k.shape[0] > 0:
-        x_dst = x_at[pair_dst]  # (P, D, Nb)
-        prod = jnp.einsum("pde,peb->pdb", m_blk_k, x_dst)
-        y_off = jax.ops.segment_sum(
-            prod, pair_src, num_segments=n_real_atoms, indices_are_sorted=True
-        )
-        y_at = y_at + y_off
+    # Sparse off-site BSR blocks: sorted segment_sum by pair_src (zero atomics)
+    n_pairs = int(m_blk_k.shape[0])
+    if n_pairs > 0:
+        if pair_chunk_size is None:
+            chunk_sz = 256 if (d_orb * n_b > 4096) else 512
+        else:
+            chunk_sz = max(1, int(pair_chunk_size))
+
+        if n_pairs <= chunk_sz:
+            x_dst = x_at[pair_dst]
+            prod = jnp.einsum("pde,peb->pdb", m_blk_k, x_dst)
+            y_off = jax.ops.segment_sum(
+                prod, pair_src, num_segments=n_real_atoms, indices_are_sorted=True
+            )
+            y_at = y_at + y_off
+        else:
+            n_chunks = (n_pairs + chunk_sz - 1) // chunk_sz
+            pad_n = n_chunks * chunk_sz - n_pairs
+            if pad_n > 0:
+                m_blk_p = jnp.concatenate(
+                    [m_blk_k, jnp.zeros((pad_n, d_orb, d_orb), dtype=m_blk_k.dtype)], axis=0
+                )
+                src_p = jnp.concatenate(
+                    [pair_src, jnp.full((pad_n,), n_real_atoms, dtype=pair_src.dtype)], axis=0
+                )
+                dst_p = jnp.concatenate(
+                    [pair_dst, jnp.zeros((pad_n,), dtype=pair_dst.dtype)], axis=0
+                )
+            else:
+                m_blk_p, src_p, dst_p = m_blk_k, pair_src, pair_dst
+
+            m_chunks = m_blk_p.reshape(n_chunks, chunk_sz, d_orb, d_orb)
+            src_chunks = src_p.reshape(n_chunks, chunk_sz)
+            dst_chunks = dst_p.reshape(n_chunks, chunk_sz)
+            y_init = jnp.concatenate(
+                [y_at, jnp.zeros((1, d_orb, n_b), dtype=y_at.dtype)], axis=0
+            )
+
+            def _chunk_body(
+                y_acc: Array,
+                chunk: tuple[Array, Array, Array],
+            ) -> tuple[Array, None]:
+                mb_c, s_c, d_c = chunk
+                x_c = x_at[d_c]
+                prod_c = jnp.einsum("pde,peb->pdb", mb_c, x_c)
+                y_c = jax.ops.segment_sum(
+                    prod_c, s_c, num_segments=n_real_atoms + 1, indices_are_sorted=True
+                )
+                return y_acc + y_c, None
+
+            y_pad_out, _ = jax.lax.scan(_chunk_body, y_init, (m_chunks, src_chunks, dst_chunks))
+            y_at = y_pad_out[:n_real_atoms]
 
     return y_at.reshape(n_real_atoms * d_orb, n_b)[valid_orb_indices]
 
