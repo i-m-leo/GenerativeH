@@ -32,6 +32,7 @@ from generative_h.dft import (
     ResumeCheckpointError,
     StaticCacheConfig,
     UnsupervisedDFTConfig,
+    load_fock_target_cache,
     load_geometry_dataset,
     load_streaming_resume_state,
     parse_abacus_orb,
@@ -672,3 +673,284 @@ def test_t4_bilayer_and_monolayer_cli_dry_run_and_invalid_flag_combinations() ->
         )
         assert bad_proc.returncode != 0
         assert expected_err in (bad_proc.stderr + bad_proc.stdout)
+
+
+def test_t5a_periodic_refresh_and_residual_gated_skipping() -> None:
+    """Verify periodic refresh (`refresh_every_epochs`) and residual-gated skipping with streak cap."""
+    records = [_make_virtual_record(i, n_atoms=2) for i in range(4)]
+    # virt_000 & virt_001 are easy (low SCF residual <= 2.0 meV); virt_002 & virt_003 are hard (> 2.0 meV)
+    scf_by_id = {"virt_000": 0.8, "virt_001": 1.2, "virt_002": 5.5, "virt_003": 8.0}
+    outer_calls_by_id: dict[str, int] = {r.structure_id: 0 for r in records}
+    inner_calls = {"n": 0}
+
+    def _apply_init(m: jnp.ndarray, _blocks: np.ndarray) -> jnp.ndarray:
+        return m
+
+    def _atomic_init(rec: GeometryRecord, _trk: ActiveContextTracker):
+        return (
+            rec.structure.atomic_numbers,
+            np.ones((2, 2, 2), dtype=np.float64),
+            np.zeros((2, 2, 2), dtype=np.float64),
+            -10.0,
+        )
+
+    def _outer_fock(m: jnp.ndarray, rec: GeometryRecord, _trk: ActiveContextTracker) -> OuterEvalOutput:
+        sid = rec.structure_id
+        outer_calls_by_id[sid] += 1
+        h_on = np.full((2, 2, 2), 1.0 + 0.01 * outer_calls_by_id[sid], dtype=np.float64)
+        h_off = np.zeros((2, 2, 2), dtype=np.float64)
+        scf = scf_by_id[sid]
+        return OuterEvalOutput(
+            e_free_per_atom_ev=-10.0,
+            h_ks_onsite_np=h_on,
+            h_ks_offsite_np=h_off,
+            scf_onsite_mae_mev=scf,
+            scf_offsite_mae_mev=scf,
+            scf_overall_mae_mev=scf,
+        )
+
+    def _inner_step(m, o_state, _rec, _t_on, _t_off, _step):
+        inner_calls["n"] += 1
+        return m + 0.01, o_state + 1.0, 0.1, 1.0
+
+    # Part 1: Periodic refresh every 3 epochs over 7 epochs (no bootstrap):
+    # Scheduled refresh epochs: ep=1, ep=4, ep=7 (before inner) + ep=7 final check => 4 refreshes/struct (vs 8 legacy!)
+    summary_p: dict[str, object] = {}
+    cfg_p = UnsupervisedDFTConfig(
+        epochs=7,
+        inner_steps=1,
+        refresh_every_epochs=3,
+        init_from_atomic_fock=False,
+        seed=11,
+    )
+    _, hist_p = run_streaming_unsupervised_schedule(
+        train_source=records,
+        initial_model=jnp.zeros((1,), dtype=jnp.float64),
+        initial_opt_state=jnp.zeros((1,), dtype=jnp.float64),
+        config=cfg_p,
+        species_table=(6,),
+        species_orbital_dims={6: 2},
+        apply_onsite_init_fn=_apply_init,
+        atomic_init_fn=_atomic_init,
+        outer_fock_fn=_outer_fock,
+        inner_step_fn=_inner_step,
+        run_summary=summary_p,
+        verbose=False,
+    )
+    assert inner_calls["n"] == 7 * 4
+    assert [h.fock_refreshes for h in hist_p] == [4, 0, 0, 4, 0, 0, 8]
+    assert [h.fock_skips for h in hist_p] == [0, 4, 4, 0, 4, 4, 0]
+    assert summary_p["total_fock_evals"] == 16
+
+    # Part 2: Residual-gated skipping (`threshold=2.0 meV`, `max_skip=2`) over 5 epochs with `refresh_every=1`:
+    # Easy IDs refresh at ep=1, skip ep=2 & ep=3, force-refresh at ep=4, skip ep=5 (before inner), + final check at ep=5 => 3 calls
+    # Hard IDs refresh at ep=1,2,3,4,5 (before inner) + final check at ep=5 => 6 calls
+    for k in outer_calls_by_id:
+        outer_calls_by_id[k] = 0
+    cfg_r = UnsupervisedDFTConfig(
+        epochs=5,
+        inner_steps=1,
+        refresh_every_epochs=1,
+        residual_refresh_threshold_mev=2.0,
+        residual_skip_max_epochs=2,
+        init_from_atomic_fock=False,
+        seed=12,
+    )
+    _, hist_r = run_streaming_unsupervised_schedule(
+        train_source=records,
+        initial_model=jnp.zeros((1,), dtype=jnp.float64),
+        initial_opt_state=jnp.zeros((1,), dtype=jnp.float64),
+        config=cfg_r,
+        species_table=(6,),
+        species_orbital_dims={6: 2},
+        apply_onsite_init_fn=_apply_init,
+        atomic_init_fn=_atomic_init,
+        outer_fock_fn=_outer_fock,
+        inner_step_fn=_inner_step,
+        verbose=False,
+    )
+    assert outer_calls_by_id["virt_000"] == 3
+    assert outer_calls_by_id["virt_001"] == 3
+    assert outer_calls_by_id["virt_002"] == 6
+    assert outer_calls_by_id["virt_003"] == 6
+    assert [h.fock_skips for h in hist_r] == [0, 2, 2, 0, 2]
+
+
+def test_t5b_fock_target_cache_save_cross_run_reload_partial_hit_and_physics_guard(
+    tmp_path: Path,
+) -> None:
+    """Verify converged Fock target cache persistence, 0-init/0-Fock warmstart, partial hits, and physics mismatch guard."""
+    records = [_make_virtual_record(i, n_atoms=2) for i in range(3)]
+    cache_file = tmp_path / "converged_fock_targets.zip"
+    phys_sig = {"species_table": (6,), "ecut_rho_ry": 110.0, "xc_functional": "PBE"}
+
+    # Run 1: Unsupervised run that saves lowest-residual Fock target per structure
+    call_counter = {"init": 0, "outer": 0}
+    eval_round = {"n": 0}
+
+    def _apply_init(m: jnp.ndarray, blocks: np.ndarray) -> jnp.ndarray:
+        return m + jnp.asarray(blocks[0, 0, 0], dtype=jnp.float64)
+
+    def _atomic_init(rec: GeometryRecord, _trk: ActiveContextTracker):
+        call_counter["init"] += 1
+        return (
+            rec.structure.atomic_numbers,
+            np.full((2, 2, 2), 5.0, dtype=np.float64),
+            np.zeros((2, 2, 2), dtype=np.float64),
+            -12.0,
+        )
+
+    def _outer_fock(m: jnp.ndarray, rec: GeometryRecord, _trk: ActiveContextTracker) -> OuterEvalOutput:
+        call_counter["outer"] += 1
+        # Residual drops across calls; lowest residual occurs at call 4..6 (h_val=9.0, scf=0.5)
+        # then rises slightly on final check (h_val=10.0, scf=1.5) to test lowest-residual retention!
+        stage = (call_counter["outer"] - 1) // len(records)
+        eval_round["n"] = stage
+        if stage == 0:
+            h_val, scf = 7.0, 3.0
+        elif stage == 1:
+            h_val, scf = 9.0, 0.5
+        else:
+            h_val, scf = 10.0, 1.5
+        return OuterEvalOutput(
+            e_free_per_atom_ev=-15.0,
+            h_ks_onsite_np=np.full((2, 2, 2), h_val, dtype=np.float64),
+            h_ks_offsite_np=np.full((2, 2, 2), 0.25 * h_val, dtype=np.float64),
+            scf_onsite_mae_mev=scf,
+            scf_offsite_mae_mev=scf,
+            scf_overall_mae_mev=scf,
+        )
+
+    def _inner_step(m, o_state, _rec, t_on, _t_off, _step):
+        return m + 0.01, o_state + 1.0, float(abs(t_on[0, 0, 0])), 1.0
+
+    summary1: dict[str, object] = {}
+    cfg1 = UnsupervisedDFTConfig(
+        epochs=2,
+        inner_steps=1,
+        init_from_atomic_fock=True,
+        target_cache_save_path=cache_file,
+        seed=21,
+    )
+    run_streaming_unsupervised_schedule(
+        train_source=records,
+        initial_model=jnp.zeros((1,), dtype=jnp.float64),
+        initial_opt_state=jnp.zeros((1,), dtype=jnp.float64),
+        config=cfg1,
+        species_table=(6,),
+        species_orbital_dims={6: 2},
+        apply_onsite_init_fn=_apply_init,
+        atomic_init_fn=_atomic_init,
+        outer_fock_fn=_outer_fock,
+        inner_step_fn=_inner_step,
+        physics_signature=phys_sig,
+        run_summary=summary1,
+        verbose=False,
+    )
+    assert cache_file.is_file()
+    assert summary1["target_cache_saved_path"] == str(cache_file)
+
+    loaded = load_fock_target_cache(cache_file, expected_physics_signature=phys_sig)
+    assert len(loaded.entries) == 3
+    for sid in ("virt_000", "virt_001", "virt_002"):
+        # Must retain lowest-residual target (stage 1: h_val=9.0, scf=0.5), NOT stage 2 (scf=1.5)!
+        assert abs(loaded.entries[sid].scf_overall_mae_mev - 0.5) < 1e-12
+        np.testing.assert_allclose(loaded.entries[sid].h_onsite_np, 9.0)
+
+    # Physics mismatch must raise cleanly
+    with pytest.raises(ValueError, match="physics mismatch"):
+        load_fock_target_cache(
+            cache_file,
+            expected_physics_signature={"species_table": (6,), "ecut_rho_ry": 140.0, "xc_functional": "PBE"},
+        )
+
+    # Run 2: Reload cache with `cached_target_supervised_epochs=3` over 5 epochs:
+    # Expect ZERO `atomic_init_fn` calls, ZERO `outer_fock_fn` calls during epochs 1..3,
+    # and on-site init derived directly from cached h_onsite_np (= 9.0)!
+    run2_counts = {"init": 0, "outer": 0}
+    run2_seen_init_m: list[float] = []
+
+    def _apply_init_2(m: jnp.ndarray, blocks: np.ndarray) -> jnp.ndarray:
+        run2_seen_init_m.append(float(blocks[0, 0, 0]))
+        return m + jnp.asarray(blocks[0, 0, 0], dtype=jnp.float64)
+
+    def _atomic_init_2(rec: GeometryRecord, _trk: ActiveContextTracker):
+        run2_counts["init"] += 1
+        return rec.structure.atomic_numbers, np.full((2, 2, 2), 5.0, dtype=np.float64)
+
+    def _outer_fock_2(m: jnp.ndarray, rec: GeometryRecord, _trk: ActiveContextTracker) -> OuterEvalOutput:
+        run2_counts["outer"] += 1
+        return OuterEvalOutput(
+            e_free_per_atom_ev=-15.0,
+            h_ks_onsite_np=np.full((2, 2, 2), 9.0, dtype=np.float64),
+            h_ks_offsite_np=np.full((2, 2, 2), 2.25, dtype=np.float64),
+            scf_onsite_mae_mev=0.4,
+            scf_offsite_mae_mev=0.4,
+            scf_overall_mae_mev=0.4,
+        )
+
+    summary2: dict[str, object] = {}
+    cfg2 = UnsupervisedDFTConfig(
+        epochs=5,
+        inner_steps=1,
+        init_from_atomic_fock=True,
+        cached_target_supervised_epochs=3,
+        refresh_every_epochs=2,
+        target_cache_load_path=cache_file,
+        seed=22,
+    )
+    _, hist2 = run_streaming_unsupervised_schedule(
+        train_source=records,
+        initial_model=jnp.zeros((1,), dtype=jnp.float64),
+        initial_opt_state=jnp.zeros((1,), dtype=jnp.float64),
+        config=cfg2,
+        species_table=(6,),
+        species_orbital_dims={6: 2},
+        apply_onsite_init_fn=_apply_init_2,
+        atomic_init_fn=_atomic_init_2,
+        outer_fock_fn=_outer_fock_2,
+        inner_step_fn=_inner_step,
+        physics_signature=phys_sig,
+        run_summary=summary2,
+        verbose=False,
+    )
+    assert run2_counts["init"] == 0
+    assert run2_seen_init_m == [9.0]
+    assert summary2["target_cache_hits"] == 3
+    # Epochs 1..3: 0 Fock evals; ep=4 (first_online_ep): 3 evals; ep=5 (skip pre-inner, run final SCF): 3 evals
+    assert [h.fock_refreshes for h in hist2] == [0, 0, 0, 3, 3]
+    assert run2_counts["outer"] == 6
+
+    # Run 3: Partial cache hit (add 1 brand-new geometry -> only the 1 new geometry calls atomic_init_fn!)
+    records_ext = [*records, _make_virtual_record(99, n_atoms=2)]
+    run3_init_ids: list[str] = []
+
+    def _atomic_init_3(rec: GeometryRecord, _trk: ActiveContextTracker):
+        run3_init_ids.append(rec.structure_id)
+        return rec.structure.atomic_numbers, np.full((2, 2, 2), 4.0, dtype=np.float64)
+
+    summary3: dict[str, object] = {}
+    cfg3 = UnsupervisedDFTConfig(
+        epochs=1,
+        inner_steps=1,
+        init_from_atomic_fock=True,
+        target_cache_load_path=cache_file,
+        seed=23,
+    )
+    run_streaming_unsupervised_schedule(
+        train_source=records_ext,
+        initial_model=jnp.zeros((1,), dtype=jnp.float64),
+        initial_opt_state=jnp.zeros((1,), dtype=jnp.float64),
+        config=cfg3,
+        species_table=(6,),
+        species_orbital_dims={6: 2},
+        apply_onsite_init_fn=_apply_init,
+        atomic_init_fn=_atomic_init_3,
+        outer_fock_fn=_outer_fock_2,
+        inner_step_fn=_inner_step,
+        physics_signature=phys_sig,
+        run_summary=summary3,
+        verbose=False,
+    )
+    assert run3_init_ids == ["virt_099"]
+    assert summary3["target_cache_hits"] == 3
