@@ -1019,6 +1019,41 @@ def ks_electronic_energy_ev_core(
 _KS_VAL_AND_GRAD = jax.value_and_grad(ks_electronic_energy_ev_core, argnums=0)
 
 
+def _dense_pot_energy_ev(
+    n_act: Array,
+    vloc_active_ha: Array,
+    active_grid_idx: Array,
+    g_cart_masked: Array,
+    coulomb_kernel: Array,
+    omega_bohr3: Array,
+    dv_bohr3: Array,
+    grid_shape: tuple[int, int, int],
+    xc_functional: XCFunctionalName,
+    rho_core_full: Array | None,
+) -> Array:
+    n1, n2, n3 = grid_shape
+    n_full = (
+        jnp.zeros((n1 * n2 * n3,), dtype=n_act.dtype)
+        .at[active_grid_idx]
+        .add(n_act)
+        .reshape(n1, n2, n3)
+    )
+    e_loc_ev = dv_bohr3 * jnp.sum(n_act * vloc_active_ha) * HARTREE_TO_EV
+    e_h_ev, e_xc_ev = ks_hartree_and_xc_ev(
+        n_full,
+        g_cart_masked,
+        coulomb_kernel,
+        omega_bohr3,
+        dv_bohr3,
+        xc_functional,
+        rho_core_full=rho_core_full,
+    )
+    return e_loc_ev + e_h_ev + e_xc_ev
+
+
+_DENSE_POT_VAL_AND_GRAD = jax.value_and_grad(_dense_pot_energy_ev, argnums=0)
+
+
 def evaluate_ks_energy_and_fock_tensors(
     rho_onsite: Array,
     rho_offsite: Array,
@@ -1047,37 +1082,52 @@ def evaluate_ks_energy_and_fock_tensors(
     xc_functional: XCFunctionalName = "PBE",
     rho_core_full: Array | None = None,
 ) -> tuple[Array, Array, Array]:
-    """Tensor-argument Kohn-Sham evaluator avoiding large HLO closed-over constants under `jax.jit`."""
-    e_elec_ev, (h_on_raw, h_off_raw) = _KS_VAL_AND_GRAD(
-        (rho_onsite, rho_offsite),
+    """Zero-contention analytical dense-grid Kohn-Sham energy & Fock evaluator."""
+    e_1e_ev = jnp.sum(rho_onsite * h1e_onsite_ev) + jnp.sum(rho_offsite * h1e_offsite_ev)
+    n_act, _ = evaluate_dense_grid_density_jax(
+        rho_onsite,
+        rho_offsite,
         psi_grid,
-        h1e_onsite_ev,
-        h1e_offsite_ev,
-        vloc_active_ha,
         active_grid_idx,
         active_point_mask,
-        g_cart_masked,
-        coulomb_kernel,
         on_pair_img,
         on_pair_atom,
         off_pair_img1,
         off_pair_img2,
         off_pair_edge,
-        omega_bohr3,
-        dv_bohr3,
         n_img_pad,
         d_orb,
+        grid_shape,
+    )
+    e_pot_ev, v_act_ev = _DENSE_POT_VAL_AND_GRAD(
+        n_act,
+        vloc_active_ha,
+        active_grid_idx,
+        g_cart_masked,
+        coulomb_kernel,
+        omega_bohr3,
+        dv_bohr3,
         grid_shape,
         xc_functional,
         rho_core_full,
     )
+    v_masked = v_act_ev * active_point_mask
+    # Single GPU GEMM: (n_img*D, N_act) @ (N_act, n_img*D) -> (n_img, D, n_img, D)
+    h_mat = ((psi_grid * v_masked[None, :]) @ psi_grid.T).reshape(
+        n_img_pad, d_orb, n_img_pad, d_orb
+    ).transpose(0, 2, 1, 3)
+
+    # Zero-contention projection onto only the valid on-site / off-site pair lists
+    h_on_raw = h1e_onsite_ev.at[on_pair_atom].add(h_mat[on_pair_img, on_pair_img])
+    h_off_raw = h1e_offsite_ev.at[off_pair_edge].add(h_mat[off_pair_img1, off_pair_img2])
+
     node_m = node_mask[:, None, None].astype(h_on_raw.dtype)
     edge_m = edge_mask[:, None, None].astype(h_off_raw.dtype)
 
     h_on = 0.5 * (h_on_raw + jnp.swapaxes(h_on_raw, -1, -2)) * node_m
     h_off_conj = jnp.swapaxes(h_off_raw[conj_edge_index], -1, -2)
     h_off = 0.5 * (h_off_raw + h_off_conj) * edge_m
-    return e_elec_ev + e_ewald_ev, h_on, h_off
+    return e_1e_ev + e_pot_ev + e_ewald_ev, h_on, h_off
 
 
 _JIT_FOCK_TENSORS = jax.jit(
