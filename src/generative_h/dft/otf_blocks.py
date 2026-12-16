@@ -957,11 +957,16 @@ def compute_vloc_and_nlcc_from_shared_fft(
     has_any_nlcc = len(form_core_3d_by_z) > 0
     rho_core_g_tot = jnp.zeros((n1, n2, n3), dtype=jnp.complex128) if has_any_nlcc else None
     g_flat = g_cart_j.reshape(-1, 3)
+    n_g_tot = int(g_flat.shape[0])
     for z in uniq_z:
         pos_z = jnp.asarray([coords_bohr[ia] for ia, za in enumerate(species_z) if za == z], dtype=jnp.float64)
-        # Batched structure factor on device: sum_a exp(-i G . R_a)
-        phases = jnp.exp(-1.0j * (g_flat @ pos_z.T))
-        sf_z = jnp.sum(phases, axis=-1).reshape(n1, n2, n3)
+        # Chunked structure factor on device: sum_a exp(-i G . R_a) with bounded VRAM
+        n_at_z = int(pos_z.shape[0])
+        at_chunk = max(1, min(n_at_z, 32))
+        sf_flat = jnp.zeros((n_g_tot,), dtype=jnp.complex128)
+        for a0 in range(0, n_at_z, at_chunk):
+            sf_flat = sf_flat + jnp.sum(jnp.exp(-1.0j * (g_flat @ pos_z[a0 : a0 + at_chunk].T)), axis=-1)
+        sf_z = sf_flat.reshape(n1, n2, n3)
         vloc_g_tot = vloc_g_tot + jnp.asarray(form_3d_by_z[z], dtype=jnp.float64) * sf_z
         if rho_core_g_tot is not None and z in form_core_3d_by_z:
             rho_core_g_tot = rho_core_g_tot + jnp.asarray(form_core_3d_by_z[z], dtype=jnp.float64) * sf_z
