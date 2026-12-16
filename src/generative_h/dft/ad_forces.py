@@ -12,9 +12,11 @@ from __future__ import annotations
 
 import hashlib
 import math
+import os
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial
+from pathlib import Path
 
 import equinox as eqx
 import jax
@@ -197,6 +199,162 @@ class _TwoCenterPairTable(eqx.Module):
 _TWO_CENTER_TABLE_CACHE: dict[tuple, _TwoCenterPairTable] = {}
 
 
+_JL_MATRIX_CACHE: dict[tuple, list[Array]] = {}
+_SPLINE_DISK_CACHE_DIR: Path | None = None
+
+
+def enable_two_center_spline_cache(cache_dir: str | Path) -> Path:
+    """Enable content-hashed disk persistence for two-center Hankel spline tables."""
+    global _SPLINE_DISK_CACHE_DIR
+    cdir = Path(cache_dir).expanduser().resolve()
+    cdir.mkdir(parents=True, exist_ok=True)
+    _SPLINE_DISK_CACHE_DIR = cdir
+    os.environ["GENERATIVE_H_SPLINE_CACHE_DIR"] = str(cdir)
+    return cdir
+
+
+def _get_spline_disk_cache_dir() -> Path | None:
+    global _SPLINE_DISK_CACHE_DIR
+    if _SPLINE_DISK_CACHE_DIR is not None:
+        return _SPLINE_DISK_CACHE_DIR
+    env_dir = os.environ.get("GENERATIVE_H_SPLINE_CACHE_DIR")
+    if env_dir:
+        cdir = Path(env_dir).expanduser().resolve()
+        cdir.mkdir(parents=True, exist_ok=True)
+        _SPLINE_DISK_CACHE_DIR = cdir
+        return cdir
+    return None
+
+
+def _spline_disk_cache_path(full_tag: tuple) -> Path | None:
+    cdir = _get_spline_disk_cache_dir()
+    if cdir is None:
+        return None
+    h = hashlib.sha256()
+    for item in full_tag:
+        if isinstance(item, bytes):
+            h.update(item)
+        else:
+            h.update(repr(item).encode("utf-8"))
+        h.update(b"|")
+    return cdir / f"t2c_{h.hexdigest()[:24]}.npz"
+
+
+def _load_two_center_table_npz(path: Path) -> _TwoCenterPairTable | None:
+    if not path.exists():
+        return None
+    try:
+        with np.load(path, allow_pickle=False) as d:
+            meta = d["meta"]
+            active_ls = tuple(int(x) for x in d["active_big_ls"].tolist())
+            c_idx_act = tuple(jnp.asarray(d[f"c_idx_{i}"]) for i in range(len(active_ls)))
+            c_mask_act = tuple(jnp.asarray(d[f"c_mask_{i}"]) for i in range(len(active_ls)))
+            gaunt_act = tuple(jnp.asarray(d[f"gaunt_{i}"]) for i in range(len(active_ls)))
+            return _TwoCenterPairTable(
+                la_max=int(meta[0]),
+                lb_max=int(meta[1]),
+                l_tot_max=int(meta[2]),
+                da=int(meta[3]),
+                db=int(meta[4]),
+                rcut_sum_bohr=float(d["rcut_sum_bohr"][0]),
+                n_intervals=int(meta[5]),
+                active_big_ls=active_ls,
+                knots_bohr=jnp.asarray(d["knots_bohr"]),
+                spline_c=jnp.asarray(d["spline_c"]),
+                chan_idx_active=c_idx_act,
+                chan_mask_active=c_mask_act,
+                orb_to_shell_a=jnp.asarray(d["orb_to_shell_a"]),
+                orb_to_shell_b=jnp.asarray(d["orb_to_shell_b"]),
+                gaunt_active=gaunt_act,
+            )
+    except Exception:
+        return None
+
+
+def _save_two_center_table_npz(path: Path, tbl: _TwoCenterPairTable) -> None:
+    try:
+        payload: dict[str, np.ndarray] = {
+            "meta": np.array(
+                [tbl.la_max, tbl.lb_max, tbl.l_tot_max, tbl.da, tbl.db, tbl.n_intervals],
+                dtype=np.int64,
+            ),
+            "rcut_sum_bohr": np.array([tbl.rcut_sum_bohr], dtype=np.float64),
+            "active_big_ls": np.array(tbl.active_big_ls, dtype=np.int32),
+            "knots_bohr": np.asarray(tbl.knots_bohr, dtype=np.float64),
+            "spline_c": np.asarray(tbl.spline_c, dtype=np.float64),
+            "orb_to_shell_a": np.asarray(tbl.orb_to_shell_a, dtype=np.int32),
+            "orb_to_shell_b": np.asarray(tbl.orb_to_shell_b, dtype=np.int32),
+        }
+        for i in range(len(tbl.active_big_ls)):
+            payload[f"c_idx_{i}"] = np.asarray(tbl.chan_idx_active[i], dtype=np.int32)
+            payload[f"c_mask_{i}"] = np.asarray(tbl.chan_mask_active[i], dtype=np.float64)
+            payload[f"gaunt_{i}"] = np.asarray(tbl.gaunt_active[i], dtype=np.float64)
+        tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp.npz")
+        np.savez(tmp, **payload)
+        os.replace(tmp, path)
+    except Exception:
+        pass
+
+
+def _spherical_jn_jax_all(lmax: int, x: Array) -> list[Array]:
+    """Exact GPU-vectorized `[j_0(x), ..., j_lmax(x)]` matching SciPy to `< 1e-13` for all `x >= 0`."""
+    x_safe = jnp.where(x > 1e-8, x, 1.0)
+    inv_x = 1.0 / x_safe
+    sin_x = jnp.sin(x_safe)
+    cos_x = jnp.cos(x_safe)
+
+    j0_large = sin_x * inv_x
+    j1_large = (sin_x * inv_x - cos_x) * inv_x
+    x2 = x * x
+
+    def _small_jl(l_val: int) -> Array:
+        denom = 1.0
+        for m in range(1, 2 * l_val + 2, 2):
+            denom *= float(m)
+        term = jnp.ones_like(x) / denom
+        acc = term
+        for k in range(1, 13):
+            term = -term * (0.5 * x2) / (float(k) * float(2 * l_val + 2 * k + 1))
+            acc = acc + term
+        return (x**l_val) * acc
+
+    out_large = [j0_large]
+    if lmax >= 1:
+        out_large.append(j1_large)
+    for l_val in range(1, lmax):
+        out_large.append((2.0 * l_val + 1.0) * inv_x * out_large[l_val] - out_large[l_val - 1])
+
+    res: list[Array] = []
+    for l_val in range(lmax + 1):
+        thresh = max(0.5, 1.0 * float(l_val))
+        res.append(jnp.where(x < thresh, _small_jl(l_val), out_large[l_val]))
+    return res
+
+
+@partial(jax.jit, static_argnames=("lmax",))
+def _compute_jl_grid_jit(lmax: int, r_tab: Array, k_grid: Array) -> list[Array]:
+    rk = r_tab[:, None] * k_grid[None, :]
+    return _spherical_jn_jax_all(lmax, rk)
+
+
+def _get_cached_jl_grid_jax(
+    r_tab: np.ndarray,
+    k_grid: np.ndarray,
+    l_tot_max: int,
+) -> list[Array]:
+    key = (len(r_tab), round(float(r_tab[-1]), 8), len(k_grid), round(float(k_grid[-1]), 8))
+    cached = _JL_MATRIX_CACHE.get(key)
+    if cached is not None and len(cached) > l_tot_max:
+        return cached[: l_tot_max + 1]
+    jl_list = _compute_jl_grid_jit(
+        l_tot_max,
+        jnp.asarray(r_tab, dtype=jnp.float64),
+        jnp.asarray(k_grid, dtype=jnp.float64),
+    )
+    _JL_MATRIX_CACHE[key] = jl_list
+    return jl_list
+
+
 def _compile_two_center_pair_table(
     ls_a: tuple[int, ...],
     fk_a: list[np.ndarray],
@@ -228,6 +386,14 @@ def _compile_two_center_pair_table(
         )
         if full_tag in _TWO_CENTER_TABLE_CACHE:
             return _TWO_CENTER_TABLE_CACHE[full_tag]
+        disk_path = _spline_disk_cache_path(full_tag)
+        if disk_path is not None:
+            disk_tbl = _load_two_center_table_npz(disk_path)
+            if disk_tbl is not None:
+                _TWO_CENTER_TABLE_CACHE[full_tag] = disk_tbl
+                return disk_tbl
+    else:
+        disk_path = None
     da = sum(2 * l + 1 for l in ls_a)
     db = sum(2 * l + 1 for l in ls_b)
     la_max = max(ls_a) if ls_a else 0
@@ -237,8 +403,15 @@ def _compile_two_center_pair_table(
     n_r = int(math.ceil(rcut_sum_bohr / dr_table)) + 1
     r_tab = np.linspace(0.0, rcut_sum_bohr, n_r, dtype=np.float64)
     k_weight = 0.5 * (k_grid**4) if kinetic else (k_grid**2)
-    rk = r_tab[:, None] * k_grid[None, :]
-    jl_by_l = {big_l: spherical_jn(big_l, rk) for big_l in range(l_tot_max + 1)}
+
+    # Compute exact trapezoidal integration weights once and evaluate all (ia, ib, L) via GPU GEMM
+    w_trap = np.empty_like(k_grid)
+    w_trap[0] = 0.5 * (k_grid[1] - k_grid[0])
+    w_trap[-1] = 0.5 * (k_grid[-1] - k_grid[-2])
+    if len(k_grid) > 2:
+        w_trap[1:-1] = 0.5 * (k_grid[2:] - k_grid[:-2])
+
+    jl_by_l = _get_cached_jl_grid_jax(r_tab, k_grid, l_tot_max)
 
     n_sha = len(ls_a)
     n_shb = len(ls_b)
@@ -246,24 +419,28 @@ def _compile_two_center_pair_table(
     idx_maps = [np.zeros((n_sha, n_shb), dtype=np.int32) for _ in range(l_tot_max + 1)]
     mask_maps = [np.zeros((n_sha, n_shb), dtype=np.float64) for _ in range(l_tot_max + 1)]
 
+    # Group all (ia, ib) channels by big_l so each L does ONE batched GPU GEMM: (n_r, n_k) @ (n_k, n_chan)
+    channels_by_l: dict[int, list[tuple[int, int, float, np.ndarray]]] = {}
     for ia, la in enumerate(ls_a):
         for ib, lb in enumerate(ls_b):
             fk_prod = k_weight * fk_a[ia] * fk_b[ib]
             for big_l in range(abs(la - lb), la + lb + 1, 2):
                 phase = (-1.0) ** ((la - lb - big_l) // 2)
-                vals = 8.0 * phase * np.trapezoid(fk_prod[None, :] * jl_by_l[big_l], k_grid, axis=-1)
-                vals[-1] = 0.0
-                r0_exact = (
-                    8.0
-                    * phase
-                    * float(np.trapezoid(fk_prod * (k_grid**big_l), k_grid))
-                    / _double_factorial_odd(2 * big_l + 1)
-                )
-                spl = _fit_reduced_radial_spline(r_tab, vals, big_l, exact_r0=r0_exact)
-                chan_id = len(c_list)
-                c_list.append(spl.c)
-                idx_maps[big_l][ia, ib] = chan_id
-                mask_maps[big_l][ia, ib] = 1.0
+                channels_by_l.setdefault(big_l, []).append((ia, ib, phase, fk_prod))
+
+    for big_l, ch_list in channels_by_l.items():
+        w_mat = np.stack([8.0 * ph * fkp * w_trap for _, _, ph, fkp in ch_list], axis=0)  # (N_ch, N_k)
+        vals_mat = np.asarray(jl_by_l[big_l] @ jnp.asarray(w_mat.T, dtype=jnp.float64))  # (N_r, N_ch)
+        k_pow_l = (k_grid**big_l) / _double_factorial_odd(2 * big_l + 1)
+        r0_vec = w_mat @ k_pow_l
+        for ci, (ia, ib, _ph, _fkp) in enumerate(ch_list):
+            vals = vals_mat[:, ci].copy()
+            vals[-1] = 0.0
+            spl = _fit_reduced_radial_spline(r_tab, vals, big_l, exact_r0=float(r0_vec[ci]))
+            chan_id = len(c_list)
+            c_list.append(spl.c)
+            idx_maps[big_l][ia, ib] = chan_id
+            mask_maps[big_l][ia, ib] = 1.0
 
     c_arr = (
         np.stack(c_list, axis=0)
@@ -330,6 +507,8 @@ def _compile_two_center_pair_table(
     )
     if cache_tag is not None:
         _TWO_CENTER_TABLE_CACHE[full_tag] = res_tbl
+        if disk_path is not None:
+            _save_two_center_table_npz(disk_path, res_tbl)
     return res_tbl
 
 
@@ -450,7 +629,7 @@ def compile_one_electron_context(
 ) -> CompiledOneElectronContext:
     """Compile static PyTree tables for coordinate-differentiable `S(R)`, `T(R)`, and `V_NL(R)`."""
     n_kpts_1d = int(round(kmax_bohr_inv / dk_bohr_inv))
-    k_grid = np.arange(1, n_kpts_1d + 1, dtype=np.float64) * dk_bohr_inv
+    k_grid = np.arange(0, n_kpts_1d + 1, dtype=np.float64) * dk_bohr_inv
 
     species_z = [int(z) for z in structure.atomic_numbers]
     uniq_z = tuple(sorted(set(species_z)))
@@ -552,20 +731,53 @@ def compile_one_electron_context(
 
     if max_rc_beta > 0.0:
         real_e_idx = np.where(e_mask)[0]
-        max_edge_norm = (
-            float(np.max(np.linalg.norm(np.asarray(graph.edge_vec)[real_e_idx], axis=-1)))
-            / BOHR_TO_ANGSTROM
-            if len(real_e_idx) > 0
-            else 0.0
-        )
+        max_intra_dist = float(np.sum(np.linalg.norm(lat_bohr, axis=-1)))
         kb_shifts = enumerate_lattice_translations(
             lat_bohr,
-            max_edge_norm
-            + max_rc_orb
-            + max_rc_beta
-            + disp_margin_bohr
-            + float(np.linalg.norm(lat_bohr, axis=-1).max()),
+            max_rc_orb + max_rc_beta + disp_margin_bohr + max_intra_dist,
         )
+        kb_shift_cart = kb_shifts @ lat_bohr  # (N_sh, 3)
+
+        # Build ONE sorted int64 edge-key table for vectorized O(N_c * m^2 log E) KB triple matching
+        sr_edge = int(np.max(np.abs(shifts_all[real_e_idx]))) if len(real_e_idx) > 0 else 0
+        sr_kb = int(np.max(np.abs(kb_shifts))) if len(kb_shifts) > 0 else 0
+        shift_rad = max(sr_edge, 2 * sr_kb) + 2
+        shift_base = 2 * shift_rad + 1
+        n_real_i64 = np.int64(max(n_real, 1))
+        sb_i64 = np.int64(shift_base)
+        sr_i64 = np.int64(shift_rad)
+
+        def _pack_edge_keys(
+            ia_a: np.ndarray, ja_a: np.ndarray, s0: np.ndarray, s1: np.ndarray, s2: np.ndarray
+        ) -> np.ndarray:
+            return (
+                (
+                    (
+                        (ia_a.astype(np.int64) * n_real_i64 + ja_a.astype(np.int64)) * sb_i64
+                        + (s0.astype(np.int64) + sr_i64)
+                    )
+                    * sb_i64
+                    + (s1.astype(np.int64) + sr_i64)
+                )
+                * sb_i64
+                + (s2.astype(np.int64) + sr_i64)
+            )
+
+        if len(real_e_idx) > 0:
+            e_keys_raw = _pack_edge_keys(
+                src_all[real_e_idx],
+                dst_all[real_e_idx],
+                shifts_all[real_e_idx, 0],
+                shifts_all[real_e_idx, 1],
+                shifts_all[real_e_idx, 2],
+            )
+            e_ord = np.argsort(e_keys_raw)
+            e_keys_sorted = e_keys_raw[e_ord]
+            e_ids_sorted = real_e_idx[e_ord].astype(np.int32)
+        else:
+            e_keys_sorted = np.zeros((0,), dtype=np.int64)
+            e_ids_sorted = np.zeros((0,), dtype=np.int32)
+        species_z_np = np.asarray(species_z, dtype=np.int32)
 
         for zc in uniq_z:
             upf_c = upf_map[zc]
@@ -583,33 +795,43 @@ def compile_one_electron_context(
                             upf_c.dij_ha[p_i, q_i] * np.eye(2 * lp + 1)
                         )
 
-            slot_lookup_by_zi: dict[int, dict[tuple[int, int, int, int, int], int]] = {
-                zi: {} for zi in uniq_z
-            }
-            pairs_by_zi: dict[int, list[tuple[int, int, int, int, int]]] = {zi: [] for zi in uniq_z}
-            for ia in range(n_real):
-                zi = species_z[ia]
-                rc_lim = basis_map[zi].rcut_bohr + rc_beta_c + disp_margin_bohr
-                for ca in ca_atoms:
-                    for sh in kb_shifts:
-                        s0, s1, s2 = int(sh[0]), int(sh[1]), int(sh[2])
-                        disp = coords_bohr[ca] + sh @ lat_bohr - coords_bohr[ia]
-                        if float(np.linalg.norm(disp)) < rc_lim:
-                            key = (ia, ca, s0, s1, s2)
-                            slot_lookup_by_zi[zi][key] = len(pairs_by_zi[zi])
-                            pairs_by_zi[zi].append(key)
+            ca_arr_np = np.asarray(ca_atoms, dtype=np.int32)
+            ca_coords = coords_bohr[ca_arr_np]  # (N_ca, 3)
 
-            zi_offset: dict[int, int] = {}
-            running_slots = 0
             zis_here: list[int] = []
             tbls_here: list[_TwoCenterPairTable] = []
+            ia_here_np: list[np.ndarray] = []
+            ca_here_np: list[np.ndarray] = []
+            sh_here_np: list[np.ndarray] = []
             ia_here, ca_here, sh_here, same_here = [], [], [], []
+            running_slots = 0
 
+            # Chunked vectorized distance filter across all (ia, ca, sh)
+            ca_chunk = 64
             for zi in uniq_z:
-                plist = pairs_by_zi[zi]
-                if not plist:
+                ia_list_z = [ia for ia in range(n_real) if species_z[ia] == zi]
+                if not ia_list_z:
                     continue
-                zi_offset[zi] = running_slots
+                rc_lim2 = (basis_map[zi].rcut_bohr + rc_beta_c + disp_margin_bohr) ** 2
+                ia_np = np.asarray(ia_list_z, dtype=np.int32)
+                ia_coords_z = coords_bohr[ia_np]
+                ia_parts, ca_parts, sh_parts = [], [], []
+                for c0 in range(0, len(ca_arr_np), ca_chunk):
+                    ca_sub = ca_arr_np[c0 : c0 + ca_chunk]
+                    base_diff = ca_coords[c0 : c0 + ca_chunk][None, :, :] - ia_coords_z[:, None, :]
+                    diff_all = base_diff[:, :, None, :] + kb_shift_cart[None, None, :, :]
+                    d2 = np.sum(diff_all * diff_all, axis=-1)
+                    ii_h, cc_h, ss_h = np.where(d2 < rc_lim2)
+                    if len(ii_h) > 0:
+                        ia_parts.append(ia_np[ii_h])
+                        ca_parts.append(ca_sub[cc_h])
+                        sh_parts.append(kb_shifts[ss_h].astype(np.int32))
+                if not ia_parts:
+                    continue
+                ia_z = np.concatenate(ia_parts, axis=0)
+                ca_z = np.concatenate(ca_parts, axis=0)
+                sh_z = np.concatenate(sh_parts, axis=0)
+
                 zis_here.append(zi)
                 bi = basis_map[zi]
                 tbls_here.append(
@@ -621,57 +843,86 @@ def compile_one_electron_context(
                         k_grid,
                         bi.rcut_bohr + rc_beta_c,
                         kinetic=False,
-                        cache_tag=('ob', zi, zc, bi.rcut_bohr, rc_beta_c, len(b_ls), len(k_grid)),
+                        cache_tag=("ob", zi, zc, bi.rcut_bohr, rc_beta_c, len(b_ls), len(k_grid)),
                     )
                 )
-                arr_p = np.array(plist, dtype=np.int32)
-                ia_here.append(jnp.asarray(arr_p[:, 0], dtype=jnp.int32))
-                ca_here.append(jnp.asarray(arr_p[:, 1], dtype=jnp.int32))
-                sh_here.append(jnp.asarray(arr_p[:, 2:5], dtype=jnp.int32))
-                is_same = (
-                    (arr_p[:, 0] == arr_p[:, 1])
-                    & (arr_p[:, 2] == 0)
-                    & (arr_p[:, 3] == 0)
-                    & (arr_p[:, 4] == 0)
-                )
+                ia_here_np.append(ia_z)
+                ca_here_np.append(ca_z)
+                sh_here_np.append(sh_z)
+                ia_here.append(jnp.asarray(ia_z, dtype=jnp.int32))
+                ca_here.append(jnp.asarray(ca_z, dtype=jnp.int32))
+                sh_here.append(jnp.asarray(sh_z, dtype=jnp.int32))
+                is_same = (ia_z == ca_z) & (sh_z[:, 0] == 0) & (sh_z[:, 1] == 0) & (sh_z[:, 2] == 0)
                 same_here.append(jnp.asarray(is_same))
-                running_slots += len(plist)
+                running_slots += len(ia_z)
 
             if running_slots == 0:
                 continue
 
-            on_ia_l, on_slot_l = [], []
-            by_ia_lookup: dict[int, list[tuple[int, int, int, int, int]]] = {
-                ia: [] for ia in range(n_real)
-            }
-            for zi in zis_here:
-                base = zi_offset[zi]
-                for loc_idx, (ia, ca, s0, s1, s2) in enumerate(pairs_by_zi[zi]):
-                    on_ia_l.append(ia)
-                    on_slot_l.append(base + loc_idx)
-                    by_ia_lookup[ia].append((ca, s0, s1, s2, base + loc_idx))
+            on_ia_l = np.concatenate(ia_here_np, axis=0)
+            all_ca = np.concatenate(ca_here_np, axis=0)
+            all_sh = np.concatenate(sh_here_np, axis=0)
+            on_slot_l = np.arange(running_slots, dtype=np.int32)
 
-            grouped_triples: dict[tuple[int, int], list[tuple[int, int, int]]] = {}
-            for ee in real_e_idx:
-                ia, ja = int(src_all[ee]), int(dst_all[ee])
-                zi, zj = species_z[ia], species_z[ja]
-                if zj not in zi_offset:
-                    continue
-                es0, es1, es2 = int(shifts_all[ee, 0]), int(shifts_all[ee, 1]), int(shifts_all[ee, 2])
-                base_j = zi_offset[zj]
-                j_map = slot_lookup_by_zi[zj]
-                for ca, s0, s1, s2, slot_l in by_ia_lookup[ia]:
-                    loc_r = j_map.get((ja, ca, s0 - es0, s1 - es1, s2 - es2))
-                    if loc_r is not None:
-                        grouped_triples.setdefault((zi, zj), []).append((int(ee), slot_l, base_j + loc_r))
+            # Inverted center-atom join: match (ia, ja, s_l - s_r) against sorted edge keys
+            t_ee_list, t_l_list, t_r_list = [], [], []
+            if len(e_keys_sorted) > 0:
+                ca_ord = np.argsort(all_ca, kind="stable")
+                ca_s = all_ca[ca_ord]
+                ia_s = on_ia_l[ca_ord]
+                sh_s = all_sh[ca_ord]
+                sl_s = on_slot_l[ca_ord]
+                _, starts, counts = np.unique(ca_s, return_index=True, return_counts=True)
+                n_ek = len(e_keys_sorted)
+                for st_i, cnt_i in zip(starts, counts):
+                    en_i = st_i + cnt_i
+                    ia_c = ia_s[st_i:en_i]
+                    sh_c = sh_s[st_i:en_i]
+                    sl_c = sl_s[st_i:en_i]
+                    ds0 = sh_c[:, None, 0] - sh_c[None, :, 0]
+                    ds1 = sh_c[:, None, 1] - sh_c[None, :, 1]
+                    ds2 = sh_c[:, None, 2] - sh_c[None, :, 2]
+                    q_keys = _pack_edge_keys(
+                        np.broadcast_to(ia_c[:, None], (cnt_i, cnt_i)),
+                        np.broadcast_to(ia_c[None, :], (cnt_i, cnt_i)),
+                        ds0,
+                        ds1,
+                        ds2,
+                    ).ravel()
+                    pos_s = np.searchsorted(e_keys_sorted, q_keys)
+                    valid_p = pos_s < n_ek
+                    safe_p = np.where(valid_p, pos_s, 0)
+                    hit = valid_p & (e_keys_sorted[safe_p] == q_keys)
+                    if np.any(hit):
+                        h_idx = np.nonzero(hit)[0]
+                        li = h_idx // cnt_i
+                        ri = h_idx % cnt_i
+                        t_ee_list.append(e_ids_sorted[pos_s[h_idx]])
+                        t_l_list.append(sl_c[li])
+                        t_r_list.append(sl_c[ri])
 
-            off_keys_here = tuple(sorted(grouped_triples.keys()))
+            off_keys_here_list: list[tuple[int, int]] = []
             off_e_here, off_l_here, off_r_here = [], [], []
-            for pk in off_keys_here:
-                t_arr = np.array(grouped_triples[pk], dtype=np.int32)
-                off_e_here.append(jnp.asarray(t_arr[:, 0], dtype=np.int32))
-                off_l_here.append(jnp.asarray(t_arr[:, 1], dtype=np.int32))
-                off_r_here.append(jnp.asarray(t_arr[:, 2], dtype=np.int32))
+            if t_ee_list:
+                ee_all = np.concatenate(t_ee_list, axis=0)
+                ll_all = np.concatenate(t_l_list, axis=0)
+                rr_all = np.concatenate(t_r_list, axis=0)
+                zi_t = species_z_np[src_all[ee_all]]
+                zj_t = species_z_np[dst_all[ee_all]]
+                pk_code = zi_t.astype(np.int32) * 256 + zj_t.astype(np.int32)
+                p_ord = np.argsort(pk_code, kind="stable")
+                pk_s = pk_code[p_ord]
+                ee_s = ee_all[p_ord]
+                ll_s = ll_all[p_ord]
+                rr_s = rr_all[p_ord]
+                u_pk, p_starts, p_counts = np.unique(pk_s, return_index=True, return_counts=True)
+                for code_v, ps_i, pc_i in zip(u_pk, p_starts, p_counts):
+                    off_keys_here_list.append((int(code_v // 256), int(code_v % 256)))
+                    off_e_here.append(jnp.asarray(ee_s[ps_i : ps_i + pc_i], dtype=jnp.int32))
+                    off_l_here.append(jnp.asarray(ll_s[ps_i : ps_i + pc_i], dtype=jnp.int32))
+                    off_r_here.append(jnp.asarray(rr_s[ps_i : ps_i + pc_i], dtype=jnp.int32))
+
+            off_keys_here = tuple(off_keys_here_list)
 
             active_kb_zcs.append(zc)
             kb_tot_slots.append(running_slots)
@@ -903,22 +1154,28 @@ def compute_one_electron_matrices_cached_np(
                 ov_pad = ov_sub
             ov_chunks.append(ov_pad)
 
-        ov_all = np.concatenate(ov_chunks, axis=0)
-        ov_on = ov_all[np.asarray(oec.kb_on_slot_list[c_pos], dtype=np.int32)]
-        np.add.at(
-            vnl_on_ha,
-            np.asarray(oec.kb_on_ia_list[c_pos], dtype=np.int32),
-            np.einsum("tab,bc,tdc->tad", ov_on, d_mat, ov_on, optimize=True),
-        )
+        ov_all = jnp.asarray(np.concatenate(ov_chunks, axis=0), dtype=jnp.float64)
+        d_mat_j = jnp.asarray(d_mat, dtype=jnp.float64)
+        ov_on = ov_all[jnp.asarray(oec.kb_on_slot_list[c_pos], dtype=jnp.int32)]
+        vnl_on_j = jnp.zeros((oec.n_nodes_pad, oec.d_orb, oec.d_orb), dtype=jnp.float64).at[
+            jnp.asarray(oec.kb_on_ia_list[c_pos], dtype=jnp.int32)
+        ].add(jnp.einsum("tab,bc,tdc->tad", ov_on, d_mat_j, ov_on))
+        vnl_on_ha += np.asarray(vnl_on_j)
+        vnl_off_j = jnp.zeros((oec.n_edges_pad, oec.d_orb, oec.d_orb), dtype=jnp.float64)
         for k_pos in range(len(oec.kb_off_keys_by_zc[c_pos])):
-            e_arr = np.asarray(oec.kb_off_e_nested[c_pos][k_pos], dtype=np.int32)
-            l_arr = np.asarray(oec.kb_off_l_nested[c_pos][k_pos], dtype=np.int32)
-            r_arr = np.asarray(oec.kb_off_r_nested[c_pos][k_pos], dtype=np.int32)
-            np.add.at(
-                vnl_off_ha,
-                e_arr,
-                np.einsum("tab,bc,tdc->tad", ov_all[l_arr], d_mat, ov_all[r_arr], optimize=True),
-            )
+            e_arr_j = jnp.asarray(oec.kb_off_e_nested[c_pos][k_pos], dtype=jnp.int32)
+            l_arr_j = jnp.asarray(oec.kb_off_l_nested[c_pos][k_pos], dtype=jnp.int32)
+            r_arr_j = jnp.asarray(oec.kb_off_r_nested[c_pos][k_pos], dtype=jnp.int32)
+            # Chunk large triple contractions to keep VRAM tiny while saturating GPU GEMM
+            n_triples = int(e_arr_j.shape[0])
+            t_chunk = 32768
+            for t0 in range(0, n_triples, t_chunk):
+                ov_l = ov_all[l_arr_j[t0 : t0 + t_chunk]]
+                ov_r = ov_all[r_arr_j[t0 : t0 + t_chunk]]
+                vnl_off_j = vnl_off_j.at[e_arr_j[t0 : t0 + t_chunk]].add(
+                    jnp.einsum("tab,bc,tdc->tad", ov_l, d_mat_j, ov_r)
+                )
+        vnl_off_ha += np.asarray(vnl_off_j)
 
     s_on_np = np.asarray(oec.s_on_const, dtype=np.float64)
     h1e_on_ev = (np.asarray(oec.t_on_ha_const, dtype=np.float64) + vnl_on_ha) * HARTREE_TO_EV
@@ -937,40 +1194,31 @@ def assemble_bloch_overlap_chol_inv_np(
     n_real: int,
     d_max: int,
 ) -> np.ndarray:
-    """Vectorized Bloch overlap `S(k)` assembly + batched `L(k)^{-1}` Cholesky inverse.
+    """Vectorized GPU Bloch overlap `S(k)` assembly + batched `L(k)^{-1}` Cholesky inverse.
 
     Shared by dense (`ks_engine.py`), OTF (`otf_blocks.py`), and streaming
-    (`streaming.py`) context builders so every backend gets BLAS-accelerated
+    (`streaming.py`) context builders so every backend gets $O(E)$ GPU-accelerated
     assembly and bit-for-bit identical `chol_inv_sk`.
     """
-    n_k = int(phases_fwd_np.shape[0])
-    m_tot = n_real * d_max
-    sk_blk = np.zeros((n_k, n_real, n_real, d_max, d_max), dtype=np.complex128)
-    at_idx = np.arange(n_real, dtype=np.int32)
-    sk_blk[:, at_idx, at_idx] = s_on[:n_real][None, :, :, :]
-    valid_e = np.where(emask_e & (src_e < n_real) & (dst_e < n_real))[0]
-    if len(valid_e) > 0:
-        pair_ids = src_e[valid_e] * n_real + dst_e[valid_e]
-        for pid in np.unique(pair_ids):
-            ia = int(pid // n_real)
-            ja = int(pid % n_real)
-            e_sub = valid_e[pair_ids == pid]
-            sk_blk[:, ia, ja] += (
-                phases_fwd_np[:, e_sub] @ s_off[e_sub].reshape(len(e_sub), d_max * d_max)
-            ).reshape(n_k, d_max, d_max)
-    sk_np = sk_blk.transpose(0, 1, 3, 2, 4).reshape(n_k, m_tot, m_tot)
-    sk_np = 0.5 * (sk_np + np.conj(np.swapaxes(sk_np, -1, -2)))
-    if len(valid_orb_idx_np) != m_tot:
-        sk_packed = sk_np[:, valid_orb_idx_np, :][:, :, valid_orb_idx_np]
-    else:
-        sk_packed = sk_np
-    m_valid = int(sk_packed.shape[-1])
-    eye_1 = np.eye(m_valid, dtype=np.complex128)
-    chol_all = np.linalg.cholesky(sk_packed)
-    return np.stack(
-        [solve_triangular(chol_all[ik], eye_1, lower=True, check_finite=False) for ik in range(n_k)],
-        axis=0,
+    sk_j = assemble_bloch_jax(
+        jnp.asarray(s_on, dtype=jnp.float64),
+        jnp.asarray(s_off, dtype=jnp.float64),
+        jnp.asarray(phases_fwd_np, dtype=jnp.complex128),
+        jnp.asarray(src_e, dtype=jnp.int32),
+        jnp.asarray(dst_e, dtype=jnp.int32),
+        n_real,
+        edge_mask=jnp.asarray(emask_e, dtype=bool),
+        valid_orb_indices=jnp.asarray(valid_orb_idx_np, dtype=jnp.int32),
     )
+    m_valid = int(sk_j.shape[-1])
+    chol_j = jax.vmap(jnp.linalg.cholesky)(sk_j)
+    if not bool(jnp.all(jnp.isfinite(chol_j))):
+        raise np.linalg.LinAlgError("Matrix is not positive definite")
+    eye_j = jnp.eye(m_valid, dtype=jnp.complex128)
+    chol_inv_j = jax.vmap(
+        lambda l_m: jax.scipy.linalg.solve_triangular(l_m, eye_j, lower=True)
+    )(chol_j)
+    return np.asarray(chol_inv_j, dtype=np.complex128)
 
 
 # ---------------------------------------------------------------------------

@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from typing import Literal
 
 import equinox as eqx
 import jax
@@ -25,7 +26,7 @@ from generative_h.activation import ActivationMode, RadialBesselMLP
 from generative_h.elct import ELCTBlock
 from generative_h.graph import PeriodicCrystalGraph, attach_reciprocal_grid
 from generative_h.heads import Mapping_or_Array, WignerEckartHamiltonianHead
-from generative_h.long_range import LongRangeElectrostaticHead
+from generative_h.long_range import EquivariantEwaldFieldBlock, LongRangeElectrostaticHead
 from generative_h.magnetic import MagneticNodeEdgeInjector
 from generative_h.so2_ops import (
     IrrepTuple,
@@ -62,9 +63,15 @@ class GenerativeHConfig:
     mag_cutoff: float = 5.0
     long_range: bool = False
     lr_k_cutoff: float = 2.5
-    lr_init_sigma: float = 2.0
+    lr_init_sigma: float = 3.8
     lr_use_monopole: bool = True
     lr_use_dipole: bool = True
+    lr_field_feedback: bool = True
+    lr_channels: int = 16
+    lr_charge_mode: Literal["bond_flux", "atomic"] = "bond_flux"
+    lr_potential_feedback: bool = False
+    lr_subtract_self_potential: bool = False
+    lr_bond_cutoff: float = 3.5
 
     @property
     def n_sectors(self) -> int:
@@ -144,6 +151,7 @@ class GenerativeHModel(eqx.Module):
     edge_pair_mlp_b: Array | None
     mag_injector: MagneticNodeEdgeInjector | None
     stacked_blocks: ELCTBlock
+    lr_field_block: EquivariantEwaldFieldBlock | None
     head: WignerEckartHamiltonianHead
     lr_head: LongRangeElectrostaticHead | None
 
@@ -281,6 +289,7 @@ class GenerativeHModel(eqx.Module):
 
         if config.long_range:
             assert lr_key is not None
+            lr_head_key, lr_field_key = jax.random.split(lr_key, 2)
             self.lr_head = LongRangeElectrostaticHead(
                 num_species=num_species,
                 lmax=config.lmax,
@@ -289,12 +298,34 @@ class GenerativeHModel(eqx.Module):
                 channels_by_l=c_by_l,
                 use_monopole=config.lr_use_monopole,
                 use_dipole=config.lr_use_dipole,
+                charge_mode=config.lr_charge_mode,
+                subtract_self_potential=config.lr_subtract_self_potential,
+                bond_cutoff=config.lr_bond_cutoff,
                 init_sigma=config.lr_init_sigma,
                 dtype=dtype,
-                key=lr_key,
+                key=lr_head_key,
             )
+            if config.lr_field_feedback:
+                self.lr_field_block = EquivariantEwaldFieldBlock(
+                    num_species=num_species,
+                    lmax=config.lmax,
+                    c_model=c_max,
+                    channels_by_l=c_by_l,
+                    lr_channels=config.lr_channels,
+                    use_monopole=config.lr_use_monopole,
+                    use_dipole=config.lr_use_dipole,
+                    charge_mode=config.lr_charge_mode,
+                    use_potential_feedback=config.lr_potential_feedback,
+                    subtract_self_potential=config.lr_subtract_self_potential,
+                    bond_cutoff=config.lr_bond_cutoff,
+                    dtype=dtype,
+                    key=lr_field_key,
+                )
+            else:
+                self.lr_field_block = None
         else:
             self.lr_head = None
+            self.lr_field_block = None
 
     @property
     def blocks(self) -> tuple[ELCTBlock, ...]:
@@ -407,7 +438,45 @@ class GenerativeHModel(eqx.Module):
             assert isinstance(v_next, tuple) and isinstance(e_next, tuple)
             return (v_next, e_next), None
 
-        (v, e), _ = jax.lax.scan(_scan_step, (v, e), dyn_blocks)
+        if self.lr_field_block is None:
+            (v, e), _ = jax.lax.scan(_scan_step, (v, e), dyn_blocks)
+        else:
+            k_miller, k_mask = _resolve_graph_reciprocal_grid(graph, cfg.lr_k_cutoff)
+            assert graph.lattice is not None and graph.cart_coords is not None
+            if cfg.num_layers >= 2:
+                split_idx = max(1, cfg.num_layers // 2)
+                pre_blocks = jax.tree_util.tree_map(lambda a: a[:split_idx], dyn_blocks)
+                post_blocks = jax.tree_util.tree_map(lambda a: a[split_idx:], dyn_blocks)
+                (v, e), _ = jax.lax.scan(_scan_step, (v, e), pre_blocks)
+                v = self.lr_field_block(
+                    v=v,
+                    species_idx=graph.species_idx,
+                    lattice=graph.lattice,
+                    cart_coords=graph.cart_coords,
+                    k_miller=k_miller,
+                    k_mask=k_mask,
+                    node_mask=graph.node_mask,
+                    edge_src=graph.edge_src,
+                    edge_dst=graph.edge_dst,
+                    edge_dist=graph.edge_dist,
+                    edge_mask=graph.edge_mask,
+                )
+                (v, e), _ = jax.lax.scan(_scan_step, (v, e), post_blocks)
+            else:
+                (v, e), _ = jax.lax.scan(_scan_step, (v, e), dyn_blocks)
+                v = self.lr_field_block(
+                    v=v,
+                    species_idx=graph.species_idx,
+                    lattice=graph.lattice,
+                    cart_coords=graph.cart_coords,
+                    k_miller=k_miller,
+                    k_mask=k_mask,
+                    node_mask=graph.node_mask,
+                    edge_src=graph.edge_src,
+                    edge_dst=graph.edge_dst,
+                    edge_dist=graph.edge_dist,
+                    edge_mask=graph.edge_mask,
+                )
         return v, e
 
     def predict_electrostatics(
@@ -427,6 +496,10 @@ class GenerativeHModel(eqx.Module):
             k_miller=k_miller,
             k_mask=k_mask,
             node_mask=graph.node_mask,
+            edge_src=graph.edge_src,
+            edge_dst=graph.edge_dst,
+            edge_dist=graph.edge_dist,
+            edge_mask=graph.edge_mask,
         )
 
     def __call__(self, graph: PeriodicCrystalGraph) -> tuple[Array, Array]:
@@ -462,6 +535,7 @@ class GenerativeHModel(eqx.Module):
                 k_mask=k_mask,
                 node_mask=graph.node_mask,
                 edge_mask=graph.edge_mask,
+                edge_dist=graph.edge_dist,
                 s_onsite=graph.s_onsite,
                 s_offsite=graph.s_offsite,
                 out_dtype=h_on.dtype,

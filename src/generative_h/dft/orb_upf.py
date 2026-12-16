@@ -920,13 +920,28 @@ def discover_pp_orb_maps(
 
 def recommended_cutoff_angstrom(
     basis_map: Mapping[int, NumericalOrbitalBasis],
+    upf_map: Mapping[int, NormConservingUPF] | None = None,
     *,
     species: Sequence[int] | None = None,
     margin_angstrom: float = 0.25,
+    include_vnl_support: bool = True,
 ) -> float:
-    """Return a safe periodic graph cutoff `>= 2 * max_i(rcut_i)` in Angstroms so `S` and `T` are untruncated."""
+    """Return a safe periodic graph cutoff in Angstroms.
+
+    - Without `upf_map` (or `include_vnl_support=False`): returns `2 * max_i(r_orb_i) + margin`,
+      which guarantees two-center overlap `S` and kinetic `T` matrices are untruncated.
+    - With `upf_map` and `include_vnl_support=True`: returns
+      `2 * (max_i(r_orb_i) + max_k(r_proj_k)) + margin`, which additionally guarantees
+      three-center Kleinman-Bylander nonlocal potential `V_NL` matrix elements
+      `sum_k <phi_i | beta_k> D_k <beta_k | phi_j>` are completely untruncated.
+    """
     zs = list(basis_map.keys()) if species is None else [int(z) for z in species]
     if not zs:
         raise ValueError("Cannot compute recommended cutoff from an empty basis_map.")
     max_rcut_bohr = max(float(basis_map[int(z)].rcut_bohr) for z in zs)
-    return float(round(2.0 * max_rcut_bohr * BOHR_TO_ANGSTROM + float(margin_angstrom), 4))
+    max_proj_bohr = 0.0
+    if include_vnl_support and upf_map is not None:
+        proj_vals = [float(upf_map[int(z)].max_projector_rcut_bohr) for z in zs if int(z) in upf_map]
+        if proj_vals:
+            max_proj_bohr = max(proj_vals)
+    return float(round(2.0 * (max_rcut_bohr + max_proj_bohr) * BOHR_TO_ANGSTROM + float(margin_angstrom), 4))

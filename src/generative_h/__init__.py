@@ -30,8 +30,11 @@ from generative_h.io.abacus import (  # noqa: E402
 )
 from generative_h.long_range import (  # noqa: E402
     COULOMB_KE_EV_ANG,
+    EquivariantEwaldFieldBlock,
     LongRangeElectrostaticHead,
+    compute_bond_conserved_charges,
     compute_ewald_long_range_potential,
+    compute_ewald_potential_and_field,
     enumerate_reciprocal_half_space,
     neutralize_charges,
 )
@@ -119,6 +122,7 @@ __all__ = [
     "ELEMENT_SYMBOLS",
     "EPCMatrixResult",
     "ElectronSelfEnergyResult",
+    "EquivariantEwaldFieldBlock",
     "EvaluationMetrics",
     "ForceConstantModel",
     "GenerativeHConfig",
@@ -150,11 +154,13 @@ __all__ = [
     "build_super_basis_slot_map",
     "build_supercell",
     "compute_band_structure",
+    "compute_bond_conserved_charges",
     "compute_carrier_mobility_serta",
     "compute_electron_self_energy",
     "compute_eliashberg_and_superconductivity",
     "compute_epc_matrix_elements",
     "compute_ewald_long_range_potential",
+    "compute_ewald_potential_and_field",
     "compute_phonon_band_structure",
     "compute_phonon_dos_and_thermodynamics",
     "compute_potential_ad_ifc_jax",

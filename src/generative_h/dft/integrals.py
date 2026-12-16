@@ -249,7 +249,7 @@ def compute_one_electron_matrices(
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Compute `(s_onsite, s_offsite, h1e_onsite_ev, h1e_offsite_ev)` (`T + V_NL` in eV) for `graph`."""
     n_kpts_1d = int(round(kmax_bohr_inv / dk_bohr_inv))
-    k_grid = np.arange(1, n_kpts_1d + 1, dtype=np.float64) * dk_bohr_inv
+    k_grid = np.arange(0, n_kpts_1d + 1, dtype=np.float64) * dk_bohr_inv
 
     species_z = [int(z) for z in structure.atomic_numbers]
     uniq_z = sorted(set(species_z))

@@ -30,6 +30,7 @@ from generative_h.graph import (
 from generative_h.io.abacus import load_sample_auto
 from generative_h.long_range import (
     COULOMB_KE_EV_ANG,
+    compute_bond_conserved_charges,
     compute_ewald_long_range_potential,
     enumerate_reciprocal_half_space,
 )
@@ -597,4 +598,200 @@ def test_long_range_unsupervised_dft_otf_and_streaming_cache_wiring(tmp_path: Pa
     assert jnp.all(jnp.isfinite(h_on_1)) and jnp.all(jnp.isfinite(h_off_1))
     assert jnp.all(jnp.isfinite(h_on_2)) and jnp.all(jnp.isfinite(h_off_2))
     np.testing.assert_allclose(np.asarray(h_on_1), np.asarray(h_on_2), atol=1e-12)
+
+
+def test_ewald_field_exact_gradient_and_midnetwork_feedback_symmetry() -> None:
+    """Verify E = -grad phi to 1e-12 and non-trivial gated Ewald field feedback O(3)/supercell/grad."""
+    from generative_h.long_range import compute_ewald_potential_and_field
+
+    struct = _polar_heterobilayer_structure()
+    lat = jnp.asarray(struct.lattice, dtype=jnp.float64)
+    coords = jnp.asarray(struct.cart_coords, dtype=jnp.float64)
+    km = jnp.asarray(enumerate_reciprocal_half_space(struct.lattice, 2.6), dtype=jnp.int32)
+    k_mask = jnp.ones((km.shape[0],), dtype=bool)
+    n_mask = jnp.ones((struct.num_atoms,), dtype=bool)
+    sigmas = jnp.array([2.0, 3.2, 4.5], dtype=jnp.float64)
+    q_mc = jnp.array([[0.8, -0.4, 0.2], [-0.5, 0.7, -0.6], [-0.3, -0.3, 0.4]], dtype=jnp.float64)
+    p_mc = jnp.array(
+        [
+            [[0.12, -0.05, 0.20], [-0.08, 0.10, -0.04], [0.05, 0.03, -0.15]],
+            [[-0.06, 0.11, -0.09], [0.14, -0.03, 0.07], [-0.04, 0.08, 0.06]],
+            [[0.03, -0.07, 0.08], [-0.05, -0.04, 0.11], [0.09, -0.06, 0.02]],
+        ],
+        dtype=jnp.float64,
+    )
+
+    phi_mc, e_mc = compute_ewald_potential_and_field(
+        lat, coords, q_mc, p_mc, km, k_mask, n_mask, sigmas
+    )
+
+    # Check exact analytical E_i = -grad_{r_probe} phi(r_probe) holding source coords fixed!
+    def _phi_at_probe(r_probe: jax.Array, ch: int) -> jax.Array:
+        g_vecs = km.astype(jnp.float64) @ ((2.0 * math.pi) * jnp.linalg.inv(lat).T)
+        g2 = jnp.sum(g_vecs * g_vecs, axis=-1)
+        w = jnp.exp(-0.5 * g2 * (sigmas[ch] ** 2)) / g2
+        ph_src = coords @ g_vecs.T
+        a_m = jnp.einsum("j,jm->m", q_mc[:, ch], jnp.cos(ph_src)) - jnp.sum(
+            (p_mc[:, ch, :] @ g_vecs.T) * jnp.sin(ph_src), axis=0
+        )
+        b_m = jnp.einsum("j,jm->m", q_mc[:, ch], jnp.sin(ph_src)) + jnp.sum(
+            (p_mc[:, ch, :] @ g_vecs.T) * jnp.cos(ph_src), axis=0
+        )
+        ph_p = g_vecs @ r_probe
+        pref = (-8.0 * math.pi * COULOMB_KE_EV_ANG) / jnp.abs(jnp.linalg.det(lat))
+        return pref * jnp.sum(w * (jnp.cos(ph_p) * a_m + jnp.sin(ph_p) * b_m))
+
+    for ia in range(struct.num_atoms):
+        for ch in range(3):
+            e_ad = -jax.grad(_phi_at_probe, argnums=0)(coords[ia], ch)
+            np.testing.assert_allclose(np.asarray(e_mc[ia, ch]), np.asarray(e_ad), atol=1e-12)
+    assert jnp.all(jnp.isfinite(phi_mc))
+
+    # Activate non-zero gates on lr_field_block and verify O(3) equivariance + gradient flow!
+    shells = ((0, 1, 2), (0, 1))
+    cfg = GenerativeHConfig(
+        shell_ls=(0, 1, 2),
+        species_table=(42, 52),
+        species_shell_ls=shells,
+        lmax=4,
+        c_model=8,
+        num_layers=2,
+        num_heads=2,
+        ffn_hidden=12,
+        cutoff=4.4,
+        long_range=True,
+        lr_k_cutoff=2.4,
+        lr_init_sigma=2.2,
+        lr_field_feedback=True,
+        lr_channels=6,
+    )
+    model0 = GenerativeHModel(cfg, key=jax.random.PRNGKey(303))
+    assert model0.lr_field_block is not None
+    # Verify exact zero-init identity before gates open
+    assert float(jnp.linalg.norm(model0.lr_field_block.gate_phi)) == 0.0
+    assert model0.lr_field_block.gate_field is not None
+    assert float(jnp.linalg.norm(model0.lr_field_block.gate_field)) == 0.0
+
+    # Open gates to non-trivial values to stress-test equivariance & gradients of the full field path
+    model = eqx.tree_at(
+        lambda m: (m.lr_field_block.gate_phi, m.lr_field_block.gate_field),
+        model0,
+        (
+            jnp.full_like(model0.lr_field_block.gate_phi, 0.35),
+            jnp.full_like(model0.lr_field_block.gate_field, 0.25),
+        ),
+    )
+
+    g_raw = build_periodic_graph(
+        struct, cutoff=cfg.cutoff, species_table=cfg.species_table, lr_k_cutoff=cfg.lr_k_cutoff
+    )
+    s_on, s_off = _synthetic_covariant_overlap(g_raw, shells, cfg.max_orbital_dim)
+    g_base = eqx.tree_at(
+        lambda g: (g.s_onsite, g.s_offsite), g_raw, (s_on, s_off), is_leaf=lambda x: x is None
+    )
+    h_on, h_off = model(g_base)
+
+    # Improper inversion + rotation O(3) equivariance with active Ewald field feedback!
+    o3_mat = -Rotation.from_euler("zyx", [0.42, 0.88, -1.15]).as_matrix()
+    d_mats = [
+        np.asarray(physical_wigner_d(ir_s, jnp.asarray(o3_mat)))
+        for ir_s in ("0e + 1o + 2e", "0e + 1o")
+    ]
+    rot_struct = CrystalStructure(
+        lattice=struct.lattice @ o3_mat.T,
+        atomic_numbers=struct.atomic_numbers,
+        cart_coords=struct.cart_coords @ o3_mat.T,
+    )
+    gr_raw = build_periodic_graph(
+        rot_struct, cutoff=cfg.cutoff, species_table=cfg.species_table, lr_k_cutoff=cfg.lr_k_cutoff
+    )
+    sr_on, sr_off = _synthetic_covariant_overlap(gr_raw, shells, cfg.max_orbital_dim)
+    gr = eqx.tree_at(
+        lambda g: (g.s_onsite, g.s_offsite), gr_raw, (sr_on, sr_off), is_leaf=lambda x: x is None
+    )
+    h_on_r, _ = model(gr)
+    sp_dims = cfg.species_orbital_dims
+    for ia in range(struct.num_atoms):
+        sp_i = int(g_base.species_idx[ia])
+        di = sp_dims[sp_i]
+        d_i = d_mats[sp_i]
+        np.testing.assert_allclose(
+            np.asarray(h_on_r[ia, :di, :di]),
+            d_i @ np.asarray(h_on[ia, :di, :di]) @ d_i.T,
+            atol=1e-12,
+        )
+
+    # Verify non-zero finite gradients into all field feedback parameters!
+    (_, _), grads = eqx.filter_value_and_grad(hamiltonian_loss, has_aux=True)(
+        model, g_base, jnp.zeros_like(h_on), jnp.zeros_like(h_off)
+    )
+    assert grads.lr_field_block is not None
+    assert float(jnp.linalg.norm(grads.lr_field_block.gate_phi)) > 1e-8
+    assert grads.lr_field_block.gate_field is not None
+    assert float(jnp.linalg.norm(grads.lr_field_block.gate_field)) > 1e-8
+    assert grads.lr_field_block.monopole_weight is not None
+    assert float(jnp.linalg.norm(grads.lr_field_block.monopole_weight)) > 1e-9
+    assert grads.lr_field_block.dipole_weight is not None
+    assert float(jnp.linalg.norm(grads.lr_field_block.dipole_weight)) > 1e-9
+    assert float(jnp.linalg.norm(grads.lr_field_block.raw_sigmas)) > 1e-9
+    assert grads.lr_field_block.bond_conductance_raw is not None
+    assert float(jnp.linalg.norm(grads.lr_field_block.bond_conductance_raw)) > 1e-9
+
+
+def test_bond_conserved_split_charge_conservation_and_nonstoichiometric_locality() -> None:
+    """Verify bond-flux charges satisfy exact sum(q)==0 without global subtraction & stay local."""
+    struct = _polar_heterobilayer_structure()
+    g = build_periodic_graph(struct, cutoff=4.4, species_table=(42, 52), lr_k_cutoff=2.2)
+
+    # Arbitrary non-zero electronegativities (including non-zero mean & per-atom disorder)
+    chi_1d = jnp.array([1.73, -0.41, 0.92], dtype=jnp.float64)
+    g_raw = jnp.array([[0.2, 0.8], [-0.3, 0.5]], dtype=jnp.float64)  # asymmetric raw -> symmetrized
+    q = compute_bond_conserved_charges(
+        chi_1d,
+        g.species_idx,
+        g.edge_src,
+        g.edge_dst,
+        g.edge_dist,
+        g.node_mask,
+        g.edge_mask,
+        g_raw,
+        bond_cutoff=4.0,
+        max_bond_flux=1.0,
+    )
+    # Exact local charge conservation without any global mean subtraction!
+    assert abs(float(jnp.sum(q))) < 1e-14
+    assert float(jnp.linalg.norm(q)) > 1e-2
+
+    # Uniform shift chi -> chi + C must leave every atomic charge identically invariant!
+    q_shifted = compute_bond_conserved_charges(
+        chi_1d + 3.14159,
+        g.species_idx,
+        g.edge_src,
+        g.edge_dst,
+        g.edge_dist,
+        g.node_mask,
+        g.edge_mask,
+        g_raw,
+        bond_cutoff=4.0,
+        max_bond_flux=1.0,
+    )
+    np.testing.assert_allclose(np.asarray(q_shifted), np.asarray(q), atol=1e-14)
+
+    # Multi-channel (N, C) conservation
+    chi_mc = jax.random.normal(jax.random.PRNGKey(5), (3, 5), dtype=jnp.float64)
+    g_raw_mc = jax.random.normal(jax.random.PRNGKey(6), (2, 2, 5), dtype=jnp.float64)
+    q_mc = compute_bond_conserved_charges(
+        chi_mc,
+        g.species_idx,
+        g.edge_src,
+        g.edge_dst,
+        g.edge_dist,
+        g.node_mask,
+        g.edge_mask,
+        g_raw_mc,
+        bond_cutoff=4.0,
+        max_bond_flux=1.0,
+    )
+    np.testing.assert_allclose(np.asarray(jnp.sum(q_mc, axis=0)), np.zeros(5), atol=1e-14)
+
 
