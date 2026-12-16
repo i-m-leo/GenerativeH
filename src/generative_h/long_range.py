@@ -388,6 +388,7 @@ class EquivariantEwaldFieldBlock(eqx.Module):
     use_dipole: bool = eqx.field(static=True)
     charge_mode: Literal["bond_flux", "atomic"] = eqx.field(static=True)
     use_potential_feedback: bool = eqx.field(static=True)
+    subtract_self_potential: bool = eqx.field(static=True)
     bond_cutoff: float = eqx.field(static=True)
     min_sigma: float = eqx.field(static=True)
     max_charge: float = eqx.field(static=True)
@@ -419,9 +420,10 @@ class EquivariantEwaldFieldBlock(eqx.Module):
         use_dipole: bool = True,
         charge_mode: Literal["bond_flux", "atomic"] = "bond_flux",
         use_potential_feedback: bool = False,
+        subtract_self_potential: bool = False,
         bond_cutoff: float = 3.5,
-        sigma_range: tuple[float, float] = (2.6, 5.5),
-        min_sigma: float = 2.0,
+        sigma_range: tuple[float, float] = (3.2, 6.5),
+        min_sigma: float = 2.5,
         max_charge: float = 2.0,
         max_dipole: float = 0.25,
         dtype: jnp.dtype = jnp.float64,
@@ -443,6 +445,7 @@ class EquivariantEwaldFieldBlock(eqx.Module):
         self.use_dipole = bool(use_dipole) and (lmax >= 1)
         self.charge_mode = charge_mode
         self.use_potential_feedback = bool(use_potential_feedback)
+        self.subtract_self_potential = bool(subtract_self_potential)
         self.bond_cutoff = float(bond_cutoff)
         self.lmax_lr = 1 if (lmax >= 1) else 0
         self.lr_channels = int(lr_channels)
@@ -604,7 +607,7 @@ class EquivariantEwaldFieldBlock(eqx.Module):
             k_mask=k_mask,
             node_mask=node_mask,
             sigmas=self.sigmas,
-            subtract_self_potential=True,
+            subtract_self_potential=self.subtract_self_potential,
         )
 
         # Strictly intensive compression; gauge-invariant ||E|| only when use_potential_feedback=False
@@ -646,6 +649,7 @@ class LongRangeElectrostaticHead(eqx.Module):
     use_monopole: bool = eqx.field(static=True)
     use_dipole: bool = eqx.field(static=True)
     charge_mode: Literal["bond_flux", "atomic"] = eqx.field(static=True)
+    subtract_self_potential: bool = eqx.field(static=True)
     bond_cutoff: float = eqx.field(static=True)
     species_orbital_dims: tuple[int, ...] = eqx.field(static=True)
     max_orbital_dim: int = eqx.field(static=True)
@@ -673,8 +677,9 @@ class LongRangeElectrostaticHead(eqx.Module):
         use_monopole: bool = True,
         use_dipole: bool = True,
         charge_mode: Literal["bond_flux", "atomic"] = "bond_flux",
+        subtract_self_potential: bool = False,
         bond_cutoff: float = 3.5,
-        init_sigma: float = 2.8,
+        init_sigma: float = 3.8,
         min_sigma: float | None = None,
         init_lr_scale: float = 0.02,
         max_charge: float = 2.5,
@@ -689,7 +694,7 @@ class LongRangeElectrostaticHead(eqx.Module):
         if charge_mode not in ("bond_flux", "atomic"):
             raise ValueError(f"Unsupported charge_mode: {charge_mode!r}")
         resolved_min_sigma = (
-            min(2.0, 0.5 * float(init_sigma)) if min_sigma is None else float(min_sigma)
+            min(2.5, 0.5 * float(init_sigma)) if min_sigma is None else float(min_sigma)
         )
         if init_sigma <= resolved_min_sigma:
             raise ValueError(
@@ -700,6 +705,7 @@ class LongRangeElectrostaticHead(eqx.Module):
         self.use_monopole = bool(use_monopole)
         self.use_dipole = bool(use_dipole)
         self.charge_mode = charge_mode
+        self.subtract_self_potential = bool(subtract_self_potential)
         self.bond_cutoff = float(bond_cutoff)
         self.lmax_lr = 1 if self.use_dipole else 0
         self.species_orbital_dims = tuple(int(d) for d in species_orbital_dims)
@@ -875,7 +881,7 @@ class LongRangeElectrostaticHead(eqx.Module):
             k_mask=k_mask,
             node_mask=node_mask,
             sigma=self.sigma,
-            subtract_self_potential=True,
+            subtract_self_potential=self.subtract_self_potential,
         )
         phi = (self.lr_scale * raw_phi) * node_mask.astype(raw_phi.dtype)
         return phi, q_neutral, p_cart

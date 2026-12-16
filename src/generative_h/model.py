@@ -63,13 +63,14 @@ class GenerativeHConfig:
     mag_cutoff: float = 5.0
     long_range: bool = False
     lr_k_cutoff: float = 2.5
-    lr_init_sigma: float = 2.8
+    lr_init_sigma: float = 3.8
     lr_use_monopole: bool = True
     lr_use_dipole: bool = True
     lr_field_feedback: bool = True
     lr_channels: int = 16
     lr_charge_mode: Literal["bond_flux", "atomic"] = "bond_flux"
     lr_potential_feedback: bool = False
+    lr_subtract_self_potential: bool = False
     lr_bond_cutoff: float = 3.5
 
     @property
@@ -298,6 +299,7 @@ class GenerativeHModel(eqx.Module):
                 use_monopole=config.lr_use_monopole,
                 use_dipole=config.lr_use_dipole,
                 charge_mode=config.lr_charge_mode,
+                subtract_self_potential=config.lr_subtract_self_potential,
                 bond_cutoff=config.lr_bond_cutoff,
                 init_sigma=config.lr_init_sigma,
                 dtype=dtype,
@@ -314,6 +316,7 @@ class GenerativeHModel(eqx.Module):
                     use_dipole=config.lr_use_dipole,
                     charge_mode=config.lr_charge_mode,
                     use_potential_feedback=config.lr_potential_feedback,
+                    subtract_self_potential=config.lr_subtract_self_potential,
                     bond_cutoff=config.lr_bond_cutoff,
                     dtype=dtype,
                     key=lr_field_key,
