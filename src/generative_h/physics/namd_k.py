@@ -914,30 +914,39 @@ def _run_coupled_decoherence_single_phonon_jax(
             clocks_out = clocks
         else:
             # --- DISH (Decoherence-Induced Surface Hopping, vectorized across N_sh) ---
+            # Process ALL states reaching decoherence (clocks >= tau_state) simultaneously so
+            # large-N_state momentum grids never suffer from a 1-state-per-step backlog!
             clocks_inc = clocks + dt_fs  # (N_st, N_sh)
             r_state = r_deph_ij @ pop_raw  # (N_st, N_sh)
             tau_state = jnp.where(r_state > 1.0e-12, 1.0 / jnp.maximum(r_state, 1.0e-12), 1.0e12)
             due_mask = clocks_inc >= tau_state  # (N_st, N_sh)
-            any_due = jnp.any(due_mask, axis=0)  # (N_sh,)
-            j_ev = jnp.argmax(
-                jnp.where(due_mask, clocks_inc - tau_state, -1.0e12), axis=0
-            ).astype(jnp.int32)  # (N_sh,)
-            p_collapse = pop_raw[j_ev, sh_idx] * boltz_ij[active_i, j_ev]  # (N_sh,)
-            do_hop = any_due & (u_vec < p_collapse)  # (N_sh,)
-            do_proj_out = any_due & (~do_hop) & (j_ev != active_i)  # (N_sh,)
+            is_act = state_idx_arr[:, None] == active_i[None, :]  # (N_st, N_sh)
 
-            is_jev = state_idx_arr[:, None] == j_ev[None, :]  # (N_st, N_sh)
-            c_hop = is_jev.astype(jnp.float64).astype(c_nxt.dtype)
-            c_proj = jnp.where(is_jev, 0.0 + 0.0j, c_nxt)
+            # Collapse probabilities for all due states: p_due[J, s] = |c_J|^2 * B[active_i[s], J]
+            boltz_cols = boltz_ij[active_i].T  # (N_st, N_sh)
+            p_due = jnp.where(due_mask, pop_raw * boltz_cols, 0.0)  # (N_st, N_sh)
+            cdf_due = jnp.cumsum(p_due, axis=0)  # (N_st, N_sh)
+            total_p_due = cdf_due[-1]  # (N_sh,)
+            cand_j = jnp.argmax(u_vec[None, :] < cdf_due, axis=0).astype(jnp.int32)  # (N_sh,)
+            do_hop = u_vec < total_p_due  # (N_sh,)
+
+            # Branch 1: hop/collapse onto sampled due state cand_j
+            is_cand = state_idx_arr[:, None] == cand_j[None, :]  # (N_st, N_sh)
+            c_hop = is_cand.astype(jnp.float64).astype(c_nxt.dtype)
+
+            # Branch 2: no hop -> simultaneously project out ALL non-active due states & renormalize
+            proj_mask = due_mask & (~is_act)  # (N_st, N_sh)
+            any_proj = jnp.any(proj_mask, axis=0)  # (N_sh,)
+            c_proj = jnp.where(proj_mask, 0.0 + 0.0j, c_nxt)
             norm_proj = jnp.sqrt(jnp.maximum(jnp.sum(jnp.abs(c_proj) ** 2, axis=0), 1.0e-30))
             c_proj = c_proj / norm_proj[None, :]
 
-            c_out = jnp.where(do_hop[None, :], c_hop, jnp.where(do_proj_out[None, :], c_proj, c_nxt))
-            new_i = jnp.where(do_hop, j_ev, active_i)
+            c_out = jnp.where(do_hop[None, :], c_hop, jnp.where(any_proj[None, :], c_proj, c_nxt))
+            new_i = jnp.where(do_hop, cand_j, active_i)
             clocks_out = jnp.where(
                 do_hop[None, :],
                 jnp.zeros_like(clocks_inc),
-                jnp.where(any_due[None, :] & is_jev, 0.0, clocks_inc),
+                jnp.where(due_mask, 0.0, clocks_inc),
             )
 
         pop_mean = jnp.mean(jnp.abs(c_out) ** 2, axis=1)  # (N_st,)
