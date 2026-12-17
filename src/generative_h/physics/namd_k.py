@@ -60,7 +60,7 @@ from generative_h.physics.phonon import solve_phonon_modes
 HBAR_EV_FS: float = HBAR_EV_S * 1.0e15  # ~0.6582119569509067 eV * fs
 
 PhononAmplitudeMode = Literal["quantum_fgr", "harmonic_zpe", "wigner", "classical"]
-NAMDMethod = Literal["fssh", "tdse"]
+NAMDMethod = Literal["fssh", "fssh_epc", "tdse"]
 DecoherenceMode = Literal["none", "edc", "dish"]
 
 
@@ -450,7 +450,8 @@ class MomentumSpaceNAMDConfig:
     n_sh_per_phonon: int = 128  # Stochastic surface-hopping trajectories per phonon realization
     enforce_detailed_balance: bool = True
     edc_constant_ev: float = 0.1  # Granucci-Persico C parameter (eV) for decoherence="edc"
-    dish_dephasing_fs: float | None = None  # Override pure-dephasing time (fs); None => auto-estimate
+    dish_dephasing_fs: float | None = None  # Override pure-dephasing time (fs); None => per-pair autocorrelation
+    epc_sigma_ev: float | None = None  # Gaussian broadening sigma (eV) for method="fssh_epc"; None => k_B T
     active_phonon_branches: tuple[int, ...] | None = None  # Optional subset of phonon branch indices
     seed: int = 42
 
@@ -477,6 +478,7 @@ class MomentumSpaceNAMDResult:
     phonon_amplitude_mode: PhononAmplitudeMode
     n_total_trajectories: int
     dephasing_time_fs_used: float | None = None
+    initial_state_indices: tuple[int, ...] = ()
 
     def fit_initial_decay_rate_fs_inv(self, fit_window_fs: float | None = None) -> float:
         """Fit initial exponential decay rate `Gamma_0` (fs^-1) of `P_{I_0}(t) ~ exp(-Gamma_0 * t)`."""
@@ -560,16 +562,72 @@ def _sample_phonon_amplitudes(
     return alpha.astype(np.complex128)
 
 
+def _build_epc_effective_coupling_matrix(
+    system: MomentumSpaceNAMDSystem,
+    config: MomentumSpaceNAMDConfig,
+) -> np.ndarray:
+    """Compute Zheng et al. (Nat. Comput. Sci. 2023) `calcEPC` energy-conserving effective EPC matrix (eV).
+
+    Implements the exact Gaussian-filtered effective electron-phonon coupling from
+    `NAMDinMomentumSpace` (`src/epcoup.f90` `calcEPC` + `calcPhQ`):
+      `H_eff[I, J] = sum_nu (|g_{IJ,nu}|^2 / N_q) * (n_{q,nu} + 0.5) * (sqrt(2*pi) / sigma)`
+      `              * [exp(-0.5 * ((E_I - E_J - hw)/sigma)^2) + exp(-0.5 * ((E_I - E_J + hw)/sigma)^2)]`
+    with default `sigma = k_B T` (or `config.epc_sigma_ev` if explicitly set).
+    """
+    n_modes = system.n_modes
+    valid = system.phonon_valid_mask
+    if config.active_phonon_branches is not None:
+        br_mask = np.zeros((n_modes,), dtype=bool)
+        for br in config.active_phonon_branches:
+            br_mask[int(br)] = True
+        valid = valid & br_mask[None, :]
+
+    n_b = _compute_bose_einstein(system.phonon_freqs_ev, valid, config.temperature_k)
+    if config.phonon_amplitude_mode == "quantum_fgr":
+        occ_fac = np.where(valid, n_b + 1.0, 0.0)
+    elif config.phonon_amplitude_mode == "classical":
+        kbt = KB_EV_K * max(float(config.temperature_k), 0.0)
+        hw_safe = np.where(valid, system.phonon_freqs_ev, 1.0)
+        occ_fac = np.where(valid, kbt / hw_safe, 0.0)
+    else:
+        # Exact `NAMDinMomentumSpace` (`calcPhQ`): `|PhQ|^2 = n_B + 0.5`
+        occ_fac = np.where(valid, n_b + 0.5, 0.0)
+
+    sigma = (
+        float(config.epc_sigma_ev)
+        if config.epc_sigma_ev is not None
+        else max(KB_EV_K * float(config.temperature_k), 1.0e-3)
+    )
+    pref = math.sqrt(2.0 * math.pi) / sigma
+
+    # Vectorized over (I, J, nu): g_scaled_ev already contains 1 / sqrt(N_q)!
+    de = system.state_energies_ev[:, None] - system.state_energies_ev[None, :]  # (N_st, N_st)
+    hw_ij = system.phonon_freqs_ev[system.q_idx_mat]  # (N_st, N_st, N_modes)
+    occ_ij = occ_fac[system.q_idx_mat]  # (N_st, N_st, N_modes)
+    g2_ij = np.abs(system.g_scaled_ev) ** 2  # (N_st, N_st, N_modes)
+
+    gauss_emit = np.exp(-0.5 * ((de[:, :, None] - hw_ij) / sigma) ** 2)
+    gauss_abs = np.exp(-0.5 * ((de[:, :, None] + hw_ij) / sigma) ** 2)
+    h_eff = pref * np.sum(g2_ij * occ_ij * (gauss_emit + gauss_abs), axis=-1)
+    h_eff = 0.5 * (h_eff + h_eff.T)
+    np.fill_diagonal(h_eff, 0.0)
+    return h_eff.astype(np.float64)
+
+
 def _estimate_dish_dephasing_rates_fs_inv(
     system: MomentumSpaceNAMDSystem,
     config: MomentumSpaceNAMDConfig,
+    alpha_sample_np: np.ndarray | None = None,
 ) -> tuple[np.ndarray, float]:
     """Compute symmetric pairwise pure-dephasing rate matrix `r_{IJ} = 1 / tau_{IJ}` in fs^-1.
 
     If `config.dish_dephasing_fs` is specified, uses uniform `r_{IJ} = 1 / tau_deph` for `I != J`.
-    Otherwise estimates `r_{IJ}` from the short-time optical-response cumulant formula
-    `r_{IJ} = sqrt(Var[delta E_{IJ}]) / hbar` using the exact harmonic variance of diagonal
-    electron-phonon energy fluctuations `delta E_{IJ}(t) = H^{e-ph}_{II}(t) - H^{e-ph}_{JJ}(t)`.
+    Otherwise computes state-pair-resolved pure-dephasing rates `r_{IJ}` via the optical-response
+    2nd-order cumulant formula on thermal energy-level fluctuations `delta E_I(t) = E_I^{(1)}(t) + E_I^{(2)}(t)`:
+      - `E_I^{(1)}(t) = H^{e-ph}_{II}(t)` (1st-order `q=0` optical modulation),
+      - `E_I^{(2)}(t) = sum_{K != I} |H^{e-ph}_{IK}(t)|^2 * (E_I - E_K) / ((E_I - E_K)^2 + eta^2)`
+        (2nd-order thermal adiabatic level shift),
+    giving distinct, non-synchronized `tau_{IJ}` for every pair `(I, J)` with zero free parameters.
     """
     n_st = system.n_states
     if config.dish_dephasing_fs is not None:
@@ -578,30 +636,76 @@ def _estimate_dish_dephasing_rates_fs_inv(
         np.fill_diagonal(r_mat, 0.0)
         return r_mat, tau
 
-    # Diagonal e-ph couplings g_{II, nu}(q=0): shape (N_state, N_modes)
-    diag_idx = np.arange(n_st)
-    iq0 = int(system.q_idx_mat[0, 0])
-    g_diag = np.real(system.g_scaled_ev[diag_idx, diag_idx, :])  # (N_state, N_modes)
-    valid0 = system.phonon_valid_mask[iq0]
-    n_b0 = _compute_bose_einstein(system.phonon_freqs_ev[iq0], valid0, config.temperature_k)
-    q_var0 = np.where(valid0, 2.0 * n_b0 + 1.0, 0.0)  # <|Q_{0,nu}|^2>
+    # Sample thermal trajectory of per-state fluctuating energies E_I(t) over `n_t` steps
+    n_t = 96
+    dt_samp = 1.0
+    if alpha_sample_np is None:
+        rng_tmp = np.random.default_rng(config.seed + 999)
+        alpha_0 = _sample_phonon_amplitudes(system, config, rng_tmp)[0]
+    else:
+        alpha_0 = alpha_sample_np[0]
 
-    # Var[E_I(t) - E_J(t)] = sum_nu (g_{II,nu} - g_{JJ,nu})^2 * <|Q_{0,nu}|^2>
-    dg = g_diag[:, None, :] - g_diag[None, :, :]  # (N_state, N_state, N_modes)
-    var_de_ev2 = np.sum((dg**2) * q_var0[None, None, :], axis=-1)
-    # Fallback floor using off-diagonal RMS thermal broadening if q=0 optical modes vanish
-    # (e.g. monatomic Bravais crystals like fcc Pb have no optical modes at q=0)
-    if float(np.max(var_de_ev2)) < 1.0e-12:
+    omega_fs = system.phonon_freqs_ev / HBAR_EV_FS  # (N_q, N_modes)
+    de_mat = system.state_energies_ev[:, None] - system.state_energies_ev[None, :]  # (N_st, N_st)
+    eta = max(KB_EV_K * float(config.temperature_k), 0.025)
+    denom_pt2 = de_mat / (de_mat * de_mat + eta * eta)
+    np.fill_diagonal(denom_pt2, 0.0)
+
+    e_traj = np.zeros((n_t, n_st), dtype=np.float64)
+    diag_idx = np.arange(n_st)
+    for it in range(n_t):
+        t_val = float(it) * dt_samp
+        exp_m = np.exp((-1.0j * t_val) * omega_fs)
+        q_t = alpha_0 * exp_m + np.conj(alpha_0[system.minus_q_idx]) * np.conj(exp_m)
+        h_t = np.sum(system.g_scaled_ev * q_t[system.q_idx_mat], axis=-1)
+        e1 = np.real(h_t[diag_idx, diag_idx])
+        e2 = np.sum((np.abs(h_t) ** 2) * denom_pt2, axis=-1)
+        e_traj[it] = e1 + e2
+
+    # Remove per-state time mean: delta_e (N_t, N_st)
+    de_t = e_traj - np.mean(e_traj, axis=0, keepdims=True)
+    # Pairwise variance C_{IJ}(0) = Var[delta_e_I - delta_e_J] = Var_I + Var_J - 2 Cov_{IJ}
+    cov0 = (de_t.T @ de_t) / float(n_t)  # (N_st, N_st)
+    var_diag = np.diag(cov0)
+    c0_ij = np.maximum(var_diag[:, None] + var_diag[None, :] - 2.0 * cov0, 0.0)
+
+    # Compute pairwise autocorrelation time via lag-averaged C_{IJ}(tau) for optical-response cumulant:
+    # g_{IJ}(t) = (1/hbar^2) int_0^t (t - tau) C_{IJ}(tau) dtau; D_{IJ}(t) = exp(-g_{IJ}(t))
+    n_lag = min(48, n_t // 2)
+    c_lags = np.zeros((n_lag, n_st, n_st), dtype=np.float64)
+    c_lags[0] = c0_ij
+    for lag in range(1, n_lag):
+        cov_l = (de_t[:-lag].T @ de_t[lag:]) / float(n_t - lag)
+        cov_l = 0.5 * (cov_l + cov_l.T)
+        vd_l = np.diag(cov_l)
+        c_lags[lag] = vd_l[:, None] + vd_l[None, :] - 2.0 * cov_l
+
+    # Integrate g_{IJ}(t_k) using trapezoidal rule: tau_IJ = time where g_{IJ}(t) crosses 0.5 (1/sqrt(e) decay)
+    # Fallback to short-time Gaussian cumulant rate r_{IJ} = sqrt(C_{IJ}(0)) / hbar when g stays < 0.5
+    r_short = np.sqrt(np.maximum(c0_ij, 0.0)) / HBAR_EV_FS
+    g_cum = np.zeros((n_lag, n_st, n_st), dtype=np.float64)
+    for k in range(1, n_lag):
+        # int_0^{t_k} (t_k - tau) C(tau) dtau via discrete trapezoid
+        weights = np.arange(k, -1, -1, dtype=np.float64) * dt_samp
+        weights[0] *= 0.5
+        weights[-1] *= 0.5
+        g_cum[k] = np.tensordot(weights * dt_samp, c_lags[: k + 1], axes=([0], [0])) / (HBAR_EV_FS**2)
+
+    crossed = g_cum >= 0.5  # (n_lag, N_st, N_st)
+    any_cross = np.any(crossed, axis=0)
+    first_k = np.argmax(crossed, axis=0)  # (N_st, N_st)
+    tau_cross = np.maximum(first_k.astype(np.float64) * dt_samp, dt_samp)
+    r_mat = np.where(any_cross, 1.0 / tau_cross, r_short)
+
+    # Safety floor only if every single fluctuation is identically zero (e.g. T=0 & g=0)
+    if float(np.max(r_mat)) < 1.0e-12:
         n_b = _compute_bose_einstein(system.phonon_freqs_ev, system.phonon_valid_mask, config.temperature_k)
         q_var = np.where(system.phonon_valid_mask, 2.0 * n_b + 1.0, 0.0)
         w_pair = np.sum((np.abs(system.g_scaled_ev) ** 2) * q_var[system.q_idx_mat], axis=-1)
-        rms_ev = math.sqrt(max(float(np.mean(np.sum(w_pair, axis=-1))), 1.0e-12))
-        rate_floor = rms_ev / HBAR_EV_FS
-        r_mat = np.full((n_st, n_st), rate_floor, dtype=np.float64)
-        np.fill_diagonal(r_mat, 0.0)
-        return r_mat, 1.0 / max(rate_floor, 1.0e-12)
+        rms_state = np.sqrt(np.maximum(np.sum(w_pair, axis=-1), 1.0e-12))
+        r_mat = 0.5 * (rms_state[:, None] + rms_state[None, :]) / HBAR_EV_FS
 
-    r_mat = np.sqrt(np.maximum(var_de_ev2, 0.0)) / HBAR_EV_FS
+    r_mat = 0.5 * (r_mat + r_mat.T)
     np.fill_diagonal(r_mat, 0.0)
     nz = r_mat[r_mat > 0.0]
     mean_tau = float(1.0 / np.mean(nz)) if len(nz) > 0 else float("inf")
@@ -708,21 +812,26 @@ def _run_cpa_fssh_single_phonon_jax(
     alpha_q_nu: jax.Array,
     sh_keys: jax.Array,
     c0: jax.Array,
-    init_state_idx: int,
+    init_states_sh: jax.Array,
     energies_shifted_ev: jax.Array,
     g_scaled_ev: jax.Array,
     q_idx_mat: jax.Array,
     minus_q_idx: jax.Array,
     omega_fs_inv: jax.Array,
     boltz_ij: jax.Array,
+    h_eff_epc: jax.Array,
     dt_fs: float,
     n_steps: int,
     n_substeps: int,
     run_sh: bool,
+    use_epc_flux: bool,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     """Factorized CPA propagation for one phonon trajectory + `N_sh` batched FSSH trajectories.
 
-    Returns `(tdse_pops[T+1, N_st], sh_pops[T+1, N_st], max_norm_drift)`.
+    Supports both standard Tully FSSH (`use_epc_flux=False`) and Zheng et al. (2023)
+    energy-conserving Gaussian-filtered `fssh_epc` (`use_epc_flux=True`, matching
+    `NAMDinMomentumSpace` `calcEPC` + `calcprop_EPC_mpi`), as well as multi-state initial
+    ensembles (`init_states_sh` of shape `(N_sh,)`).
     """
     dt_sub = dt_fs / float(n_substeps)
     n_st = c0.shape[0]
@@ -741,12 +850,12 @@ def _run_cpa_fssh_single_phonon_jax(
             omega_fs_inv,
             alpha_q_nu,
         )
-        c_mid = 0.5 * (c_cur + c_nxt)
-        # Flux from I -> J: b_{JI} = +(2 / hbar) Im(c_J^* H_{JI} c_I)
-        # Store as matrix flux_ij[I, J] = b_{JI} * dt_sub
-        b_ji = (2.0 / HBAR_EV_FS) * jnp.imag(jnp.conj(c_mid)[:, None] * h_mid * c_mid[None, :])
-        flux_ij = b_ji.T * dt_sub
-        return (c_nxt, t_cur + dt_sub, flux_acc + flux_ij), None
+        if not use_epc_flux:
+            c_mid = 0.5 * (c_cur + c_nxt)
+            # Flux from I -> J: b_{JI} = +(2 / hbar) Im(c_J^* H_{JI} c_I)
+            b_ji = (2.0 / HBAR_EV_FS) * jnp.imag(jnp.conj(c_mid)[:, None] * h_mid * c_mid[None, :])
+            flux_acc = flux_acc + b_ji.T * dt_sub
+        return (c_nxt, t_cur + dt_sub, flux_acc), None
 
     def _step_tdse(carry, step_idx):
         c_cur = carry
@@ -757,12 +866,20 @@ def _run_cpa_fssh_single_phonon_jax(
             (c_cur, t0, jnp.zeros((n_st, n_st), dtype=jnp.float64)),
             jnp.arange(n_substeps),
         )
-        # Raw hop probability P_{I -> J} = max(0, int b_{JI} dt / |c_I(t)|^2) * B_{IJ}
-        denom = jnp.maximum(pop_start, 1.0e-15)[:, None]
-        p_ij = jnp.maximum(0.0, flux_ij / denom) * eye_mask * boltz_ij
+        pop_end = jnp.abs(c_nxt) ** 2
+        if use_epc_flux:
+            # Exact `SurfHop.f90` (`calcprop_EPC_mpi`):
+            # B_{IJ} = -(2 / hbar) * Im(conj(c_I) * c_J * H_eff[I, J]) * dt / |c_I|^2 * B_{IJ}
+            b_ij = (-2.0 / HBAR_EV_FS) * jnp.imag(
+                jnp.conj(c_nxt)[:, None] * c_nxt[None, :] * h_eff_epc
+            )
+            denom = jnp.maximum(pop_end, 1.0e-15)[:, None]
+            p_ij = jnp.maximum(0.0, (b_ij * dt_fs) / denom) * eye_mask * boltz_ij
+        else:
+            denom = jnp.maximum(pop_start, 1.0e-15)[:, None]
+            p_ij = jnp.maximum(0.0, flux_ij / denom) * eye_mask * boltz_ij
         row_sum = jnp.sum(p_ij, axis=-1, keepdims=True)
         p_ij = jnp.where(row_sum > 1.0, p_ij / jnp.maximum(row_sum, 1.0e-15), p_ij)
-        pop_end = jnp.abs(c_nxt) ** 2
         norm_err = jnp.abs(jnp.sum(pop_end) - 1.0)
         return c_nxt, (pop_end, p_ij, norm_err)
 
@@ -776,24 +893,21 @@ def _run_cpa_fssh_single_phonon_jax(
     # Vectorized stochastic surface-hopping over `n_sh` trajectories using precomputed `p_ij_seq`
     cdf_seq = jnp.cumsum(p_ij_seq, axis=-1)  # (N_steps, N_st, N_st)
 
-    def _run_one_sh(rng_key):
+    def _run_one_sh(rng_key, init_i):
         u_draws = jax.random.uniform(rng_key, shape=(n_steps,), dtype=jnp.float64)
 
         def _hop_step(active_i, inputs):
             cdf_mat, u_val = inputs
             cdf_row = cdf_mat[active_i]
             total_p = cdf_row[-1]
-            # First J with u_val < cdf_row[J]
             next_j = jnp.argmax(u_val < cdf_row).astype(jnp.int32)
             new_i = jnp.where(u_val < total_p, next_j, active_i)
             return new_i, new_i
 
-        init_i = jnp.asarray(init_state_idx, dtype=jnp.int32)
         _, traj_states = jax.lax.scan(_hop_step, init_i, (cdf_seq, u_draws))
         return jnp.concatenate([init_i[None], traj_states], axis=0)  # (N_steps + 1,)
 
-    all_states = jax.vmap(_run_one_sh)(sh_keys)  # (N_sh, N_steps + 1)
-    # Histogram active state counts at each time step -> (N_steps + 1, N_st)
+    all_states = jax.vmap(_run_one_sh)(sh_keys, init_states_sh)  # (N_sh, N_steps + 1)
     one_hot = jax.nn.one_hot(all_states, num_classes=n_st, dtype=jnp.float64)
     sh_pops = jnp.mean(one_hot, axis=0)
     return tdse_pops, sh_pops, max_norm_drift
@@ -803,18 +917,20 @@ def _run_coupled_decoherence_single_phonon_jax(
     alpha_q_nu: jax.Array,
     sh_keys: jax.Array,
     c0: jax.Array,
-    init_state_idx: int,
+    init_states_sh: jax.Array,
     energies_shifted_ev: jax.Array,
     g_scaled_ev: jax.Array,
     q_idx_mat: jax.Array,
     minus_q_idx: jax.Array,
     omega_fs_inv: jax.Array,
     boltz_ij: jax.Array,
+    h_eff_epc: jax.Array,
     r_deph_ij: jax.Array,
     dt_fs: float,
     n_steps: int,
     n_substeps: int,
     use_dish: bool,
+    use_epc_flux: bool,
     edc_c_ev: float,
     kbt_ev: float,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
@@ -868,7 +984,7 @@ def _run_coupled_decoherence_single_phonon_jax(
             k4 = inv_ihbar * (pc_full * (v1 @ (p_full * (cb + dt_sub * k3))))
             cb_nxt = p_full * (cb + (dt_sub / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4))
 
-            if not use_dish:
+            if (not use_dish) and (not use_epc_flux):
                 c_mid = 0.5 * (cb + cb_nxt)
                 c_act = c_mid[active_i, sh_idx]  # (N_sh,)
                 vm_cols = vm[:, active_i]  # (N_st, N_sh): vm[J, active_i[s]]
@@ -885,9 +1001,17 @@ def _run_coupled_decoherence_single_phonon_jax(
         norm_err = jnp.max(jnp.abs(jnp.sum(pop_raw, axis=0) - 1.0))
 
         if not use_dish:
-            # --- FSSH + Granucci-Persico EDC (vectorized across N_sh) ---
-            # flux_j_s: (N_st, N_sh) -> transpose to (N_sh, N_st)
-            p_mat = jnp.maximum(0.0, flux_j_s.T / jnp.maximum(pop_start_active, 1.0e-15)[:, None])
+            # --- FSSH / FSSH-EPC + Granucci-Persico EDC (vectorized across N_sh) ---
+            if use_epc_flux:
+                c_act_end = c_nxt[active_i, sh_idx]  # (N_sh,)
+                h_eff_cols = h_eff_epc[:, active_i]  # (N_st, N_sh)
+                b_j_s = (-2.0 / HBAR_EV_FS) * jnp.imag(
+                    jnp.conj(c_act_end)[None, :] * c_nxt * h_eff_cols
+                )
+                pop_end_act = jnp.abs(c_act_end) ** 2
+                p_mat = jnp.maximum(0.0, (b_j_s.T * dt_fs) / jnp.maximum(pop_end_act, 1.0e-15)[:, None])
+            else:
+                p_mat = jnp.maximum(0.0, flux_j_s.T / jnp.maximum(pop_start_active, 1.0e-15)[:, None])
             p_mat = p_mat * eye_mask[active_i] * boltz_ij[active_i]  # (N_sh, N_st)
             s_p = jnp.sum(p_mat, axis=-1, keepdims=True)
             p_mat = jnp.where(s_p > 1.0, p_mat / jnp.maximum(s_p, 1.0e-15), p_mat)
@@ -954,7 +1078,7 @@ def _run_coupled_decoherence_single_phonon_jax(
         return (c_out, new_i, clocks_out), (pop_mean, sh_mean, norm_err)
 
     c0_batch = jnp.broadcast_to(c0[:, None], (n_st, n_sh))
-    init_i_vec = jnp.full((n_sh,), int(init_state_idx), dtype=jnp.int32)
+    init_i_vec = init_states_sh
     init_clocks = jnp.zeros((n_st, n_sh), dtype=jnp.float64)
     _, (pops_seq, sh_seq, norm_errs) = jax.lax.scan(
         _step_body,
@@ -962,7 +1086,7 @@ def _run_coupled_decoherence_single_phonon_jax(
         (jnp.arange(n_steps), u_hop_all),
     )
     pop0 = jnp.abs(c0) ** 2
-    sh0 = jax.nn.one_hot(jnp.asarray(init_state_idx, dtype=jnp.int32), num_classes=n_st, dtype=jnp.float64)
+    sh0 = jnp.mean(jax.nn.one_hot(init_i_vec, num_classes=n_st, dtype=jnp.float64), axis=0)
     tdse_pops = jnp.concatenate([pop0[None, :], pops_seq], axis=0)
     sh_pops = jnp.concatenate([sh0[None, :], sh_seq], axis=0)
     return tdse_pops, sh_pops, jnp.max(norm_errs)
@@ -977,20 +1101,25 @@ def run_momentum_space_namd(
     system: MomentumSpaceNAMDSystem,
     *,
     initial_state_idx: int | None = None,
+    initial_state_indices: Sequence[int] | None = None,
     initial_energy_ev: float | None = None,
     config: MomentumSpaceNAMDConfig | None = None,
 ) -> MomentumSpaceNAMDResult:
-    """Run momentum-space NAMD_k (TDSE / FSSH / EDC / DISH) on `MomentumSpaceNAMDSystem`.
+    """Run momentum-space NAMD_k (TDSE / FSSH / FSSH-EPC / EDC / DISH) on `MomentumSpaceNAMDSystem`.
 
     Parameters
     ----------
     system : MomentumSpaceNAMDSystem
         Active electronic states and time-reversal-symmetric EPC couplings.
     initial_state_idx : int, optional
-        Initial excited electronic state index `I_0 in [0, N_states)`.
+        Single initial excited electronic state index `I_0 in [0, N_states)`.
+    initial_state_indices : Sequence[int], optional
+        Multi-state initial ring/ensemble (e.g., symmetric K-valley ring in Zheng et al. 2023):
+        initial coherent wavefunction `c_I(0) = 1 / sqrt(N_ini)` and SH trajectories distributed
+        uniformly across all listed states.
     initial_energy_ev : float, optional
-        If `initial_state_idx` is None, picks the active state closest in energy to
-        `initial_energy_ev` (defaults to the highest-energy active state if both are None).
+        If both `initial_state_idx` and `initial_state_indices` are None, picks the active state
+        closest in energy to `initial_energy_ev` (defaults to the highest-energy active state).
     config : MomentumSpaceNAMDConfig, optional
         Dynamics configuration (temperature, time step, method, decoherence, trajectory counts).
     """
@@ -999,14 +1128,25 @@ def run_momentum_space_namd(
     if n_st == 0:
         raise ValueError("MomentumSpaceNAMDSystem contains zero active states.")
 
-    if initial_state_idx is not None:
-        i0 = int(initial_state_idx)
-        if not (0 <= i0 < n_st):
-            raise ValueError(f"initial_state_idx={i0} out of range [0, {n_st}).")
+    if initial_state_indices is not None:
+        init_list = [int(i) for i in initial_state_indices]
+        if len(init_list) == 0:
+            raise ValueError("initial_state_indices must not be empty.")
+        for idx in init_list:
+            if not (0 <= idx < n_st):
+                raise ValueError(f"initial_state_indices entry {idx} out of range [0, {n_st}).")
+    elif initial_state_idx is not None:
+        i0_single = int(initial_state_idx)
+        if not (0 <= i0_single < n_st):
+            raise ValueError(f"initial_state_idx={i0_single} out of range [0, {n_st}).")
+        init_list = [i0_single]
     elif initial_energy_ev is not None:
-        i0 = int(np.argmin(np.abs(system.state_energies_ev - float(initial_energy_ev))))
+        init_list = [int(np.argmin(np.abs(system.state_energies_ev - float(initial_energy_ev))))]
     else:
-        i0 = n_st - 1
+        init_list = [n_st - 1]
+
+    i0 = init_list[0]
+    init_tuple = tuple(init_list)
 
     # Ensure RK4 substeps resolve the active electronic bandwidth cleanly
     e_mean = float(np.mean(system.state_energies_ev))
@@ -1020,6 +1160,12 @@ def run_momentum_space_namd(
     boltz_np = _build_boltzmann_matrix(
         system.state_energies_ev, cfg.temperature_k, cfg.enforce_detailed_balance
     )
+    use_epc_flux = cfg.method == "fssh_epc"
+    h_eff_epc_np = (
+        _build_epc_effective_coupling_matrix(system, cfg)
+        if use_epc_flux
+        else np.zeros((n_st, n_st), dtype=np.float64)
+    )
     omega_fs_inv_np = system.phonon_freqs_ev / HBAR_EV_FS
 
     # Transfer static arrays to JAX
@@ -1029,20 +1175,27 @@ def run_momentum_space_namd(
     mq_idx_j = jnp.asarray(system.minus_q_idx, dtype=jnp.int32)
     omega_j = jnp.asarray(omega_fs_inv_np, dtype=jnp.float64)
     boltz_j = jnp.asarray(boltz_np, dtype=jnp.float64)
+    h_eff_epc_j = jnp.asarray(h_eff_epc_np, dtype=jnp.float64)
     alpha_j = jnp.asarray(alpha_np, dtype=jnp.complex128)
 
     c0_np = np.zeros(n_st, dtype=np.complex128)
-    c0_np[i0] = 1.0 + 0.0j
+    amp_ini = 1.0 / math.sqrt(float(len(init_list)))
+    for idx in init_list:
+        c0_np[idx] = amp_ini + 0.0j
     c0_j = jnp.asarray(c0_np, dtype=jnp.complex128)
 
     master_key = jax.random.PRNGKey(cfg.seed + 10_007)
     n_ph = int(cfg.n_phonon_trajectories)
-    n_sh = int(cfg.n_sh_per_phonon) if cfg.method == "fssh" else 1
+    run_sh = cfg.method in ("fssh", "fssh_epc")
+    n_sh = int(cfg.n_sh_per_phonon) if run_sh else 1
+    # Distribute SH trajectories evenly across all initial ring states
+    init_arr = np.asarray(init_list, dtype=np.int32)
+    init_states_sh_np = init_arr[np.arange(n_sh, dtype=np.int32) % len(init_arr)]
+    init_states_sh_j = jnp.asarray(init_states_sh_np, dtype=jnp.int32)
     deph_tau_used: float | None = None
 
-    if cfg.method == "tdse" or cfg.decoherence == "none":
+    if (not run_sh) or cfg.decoherence == "none":
         keys = jax.random.split(master_key, n_ph * n_sh).reshape(n_ph, n_sh, 2)
-        run_sh = cfg.method == "fssh"
 
         @jax.jit
         def _batch_cpa(alphas, k_batch):
@@ -1051,17 +1204,19 @@ def run_momentum_space_namd(
                     a,
                     ks,
                     c0_j,
-                    i0,
+                    init_states_sh_j,
                     e_shift_j,
                     g_scaled_j,
                     q_idx_j,
                     mq_idx_j,
                     omega_j,
                     boltz_j,
+                    h_eff_epc_j,
                     float(cfg.dt_fs),
                     int(cfg.n_steps),
                     n_sub,
                     run_sh,
+                    use_epc_flux,
                 )
             )(alphas, k_batch)
 
@@ -1073,7 +1228,7 @@ def run_momentum_space_namd(
     else:
         use_dish = cfg.decoherence == "dish"
         r_deph_np, deph_tau_used = (
-            _estimate_dish_dephasing_rates_fs_inv(system, cfg)
+            _estimate_dish_dephasing_rates_fs_inv(system, cfg, alpha_sample_np=alpha_np)
             if use_dish
             else (np.zeros((n_st, n_st), dtype=np.float64), None)
         )
@@ -1091,18 +1246,20 @@ def run_momentum_space_namd(
                     a,
                     ks,
                     c0_j,
-                    i0,
+                    init_states_sh_j,
                     e_shift_j,
                     g_scaled_j,
                     q_idx_j,
                     mq_idx_j,
                     omega_j,
                     boltz_j,
+                    h_eff_epc_j,
                     r_deph_j,
                     float(cfg.dt_fs),
                     int(cfg.n_steps),
                     n_sub,
                     use_dish,
+                    use_epc_flux,
                     float(cfg.edc_constant_ev),
                     kbt_ev,
                 )
@@ -1134,6 +1291,7 @@ def run_momentum_space_namd(
         phonon_amplitude_mode=cfg.phonon_amplitude_mode,
         n_total_trajectories=n_total,
         dephasing_time_fs_used=deph_tau_used,
+        initial_state_indices=init_tuple,
     )
 
 

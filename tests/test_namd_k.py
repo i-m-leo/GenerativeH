@@ -23,7 +23,9 @@ from generative_h.physics import (
 )
 from generative_h.physics.elements import KB_EV_K
 from generative_h.physics.namd_k import (
+    _build_epc_effective_coupling_matrix,
     _compute_bose_einstein,
+    _estimate_dish_dephasing_rates_fs_inv,
     _eval_hamiltonian_t_jax,
     _sample_phonon_amplitudes,
 )
@@ -462,3 +464,83 @@ def test_namd_k_detailed_balance_boltzmann_equilibrium_and_edc():
     e_eq_dish = float(np.mean(res_dish.mean_energy_sh_ev[1800:]))
     assert np.max(np.abs(p_eq_dish - p_boltz)) < 0.05, f"DISH P={p_eq_dish} vs Boltzmann {p_boltz}"
     assert abs(e_eq_dish - e_boltz) < 0.002, f"DISH expected E_boltz={e_boltz:.4f} eV, got {e_eq_dish:.4f} eV"
+
+
+def test_namd_k_fssh_epc_ring_init_and_per_pair_dish():
+    """Verify Zheng et al. (2023) Gaussian-filtered fssh_epc, multi-state ring init, and per-pair DISH tau_IJ."""
+    hw = 0.16  # 160 meV optical phonon (graphene-like)
+    # States: 0 (0.0 eV, off-resonant from 0.32 eV), 1 (0.16 eV, resonant!), 2 & 3 (0.32 eV degenerate ring)
+    energies = np.array([0.0, hw, 2.0 * hw, 2.0 * hw], dtype=np.float64)
+    n_st = 4
+    g_sc = np.zeros((n_st, n_st, 1), dtype=np.complex128)
+    for i in range(n_st):
+        for j in range(i + 1, n_st):
+            g_sc[i, j, 0] = 0.025
+            g_sc[j, i, 0] = 0.025
+
+    sys_ring = MomentumSpaceNAMDSystem(
+        kmesh=(1, 1, 1),
+        fermi_energy_ev=0.0,
+        state_k_idx=np.zeros(n_st, dtype=np.int32),
+        state_band_idx=np.arange(n_st, dtype=np.int32),
+        state_k_frac=np.zeros((n_st, 3), dtype=np.float64),
+        state_energies_ev=energies,
+        q_frac=np.zeros((1, 3), dtype=np.float64),
+        minus_q_idx=np.array([0], dtype=np.int32),
+        phonon_freqs_ev=np.array([[hw]], dtype=np.float64),
+        phonon_valid_mask=np.array([[True]], dtype=bool),
+        q_idx_mat=np.zeros((n_st, n_st), dtype=np.int32),
+        g_scaled_ev=g_sc,
+        hermiticity_max_err_ev=0.0,
+    )
+
+    cfg_epc = MomentumSpaceNAMDConfig(
+        temperature_k=300.0,
+        dt_fs=1.0,
+        n_steps=200,
+        n_substeps=6,
+        method="fssh_epc",
+        decoherence="none",
+        phonon_amplitude_mode="harmonic_zpe",
+        n_phonon_trajectories=12,
+        n_sh_per_phonon=64,
+        enforce_detailed_balance=True,
+        seed=77,
+    )
+
+    # 1. Verify calcEPC Gaussian energy conservation: resonant (2->1) >> off-resonant (2->0)
+    h_eff = _build_epc_effective_coupling_matrix(sys_ring, cfg_epc)
+    assert h_eff[2, 1] > 1.0e5 * h_eff[2, 0]
+    assert np.allclose(h_eff, h_eff.T)
+
+    # 2. Verify multi-state ring initialization & fssh_epc cascade cooling
+    res_epc = run_momentum_space_namd(sys_ring, initial_state_indices=[2, 3], config=cfg_epc)
+    assert res_epc.initial_state_indices == (2, 3)
+    np.testing.assert_allclose(res_epc.tdse_populations[0], [0.0, 0.0, 0.5, 0.5], atol=1.0e-12)
+    np.testing.assert_allclose(res_epc.sh_populations[0], [0.0, 0.0, 0.5, 0.5], atol=1.0e-12)
+    np.testing.assert_allclose(np.sum(res_epc.sh_populations, axis=-1), 1.0, atol=1.0e-12)
+    assert res_epc.mean_energy_sh_ev[-1] < res_epc.mean_energy_sh_ev[0] - 0.05
+
+    # 3. Verify per-pair optical-response autocorrelation DISH produces distinct pairwise r_{IJ}
+    cfg_dish = MomentumSpaceNAMDConfig(
+        temperature_k=300.0,
+        dt_fs=1.0,
+        n_steps=60,
+        n_substeps=6,
+        method="fssh",
+        decoherence="dish",
+        phonon_amplitude_mode="harmonic_zpe",
+        n_phonon_trajectories=6,
+        n_sh_per_phonon=16,
+        seed=78,
+    )
+    r_mat, mean_tau = _estimate_dish_dephasing_rates_fs_inv(sys_ring, cfg_dish)
+    assert np.allclose(r_mat, r_mat.T)
+    assert np.allclose(np.diag(r_mat), 0.0)
+    off = r_mat[np.triu_indices(n_st, k=1)]
+    # Symmetry-identical states (2, 3) have zero relative gap fluctuation; non-degenerate pairs are positive & distinct
+    assert r_mat[2, 3] < 1.0e-12
+    assert np.all(off >= 0.0) and int(np.sum(off > 0.0)) == 5 and float(np.std(off)) > 0.0
+    assert math.isfinite(mean_tau) and mean_tau > 0.0
+    res_dish = run_momentum_space_namd(sys_ring, initial_state_indices=[2, 3], config=cfg_dish)
+    np.testing.assert_allclose(np.sum(res_dish.sh_populations, axis=-1), 1.0, atol=1.0e-12)
