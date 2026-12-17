@@ -1114,6 +1114,7 @@ def run_momentum_space_namd(
     initial_state_idx: int | None = None,
     initial_state_indices: Sequence[int] | None = None,
     initial_energy_ev: float | None = None,
+    initial_ensemble_mode: Literal["incoherent", "coherent"] = "incoherent",
     config: MomentumSpaceNAMDConfig | None = None,
 ) -> MomentumSpaceNAMDResult:
     """Run momentum-space NAMD_k (TDSE / FSSH / FSSH-EPC / EDC / DISH) on `MomentumSpaceNAMDSystem`.
@@ -1125,9 +1126,12 @@ def run_momentum_space_namd(
     initial_state_idx : int, optional
         Single initial excited electronic state index `I_0 in [0, N_states)`.
     initial_state_indices : Sequence[int], optional
-        Multi-state initial ring/ensemble (e.g., symmetric K-valley ring in Zheng et al. 2023):
-        initial coherent wavefunction `c_I(0) = 1 / sqrt(N_ini)` and SH trajectories distributed
-        uniformly across all listed states.
+        Multi-state initial ring/ensemble (e.g., symmetric K-valley ring in Zheng et al. 2023).
+        Under `initial_ensemble_mode="incoherent"` (default, matching `NAMDinMomentumSpace`
+        `NSAMPLE` / `INICON`), each listed state is propagated from a pure single-state
+        initial condition `c_I(0) = delta_{I, I_0}` and ensemble-averaged without artificial
+        multi-k initial phase interference. Under `"coherent"` (`LCPROP = .TRUE.`), all listed
+        states start in an equal-weight coherent superposition `1 / sqrt(N_ini)`.
     initial_energy_ev : float, optional
         If both `initial_state_idx` and `initial_state_indices` are None, picks the active state
         closest in energy to `initial_energy_ev` (defaults to the highest-energy active state).
@@ -1189,33 +1193,49 @@ def run_momentum_space_namd(
     h_eff_epc_j = jnp.asarray(h_eff_epc_np, dtype=jnp.float64)
     alpha_j = jnp.asarray(alpha_np, dtype=jnp.complex128)
 
-    c0_np = np.zeros(n_st, dtype=np.complex128)
-    amp_ini = 1.0 / math.sqrt(float(len(init_list)))
-    for idx in init_list:
-        c0_np[idx] = amp_ini + 0.0j
-    c0_j = jnp.asarray(c0_np, dtype=jnp.complex128)
-
     master_key = jax.random.PRNGKey(cfg.seed + 10_007)
     n_ph = int(cfg.n_phonon_trajectories)
     run_sh = cfg.method in ("fssh", "fssh_epc")
     n_sh = int(cfg.n_sh_per_phonon) if run_sh else 1
-    # Distribute SH trajectories evenly across all initial ring states
-    init_arr = np.asarray(init_list, dtype=np.int32)
-    init_states_sh_np = init_arr[np.arange(n_sh, dtype=np.int32) % len(init_arr)]
-    init_states_sh_j = jnp.asarray(init_states_sh_np, dtype=jnp.int32)
     deph_tau_used: float | None = None
 
-    if (not run_sh) or cfg.decoherence == "none":
-        keys = jax.random.split(master_key, n_ph * n_sh).reshape(n_ph, n_sh, 2)
+    use_incoherent_ring = (len(init_list) > 1) and (initial_ensemble_mode == "incoherent")
+    if use_incoherent_ring:
+        n_sh_each = max(8, (n_sh + len(init_list) - 1) // len(init_list)) if run_sh else 1
+        samples_c0_sh: list[tuple[jax.Array, jax.Array]] = []
+        for idx in init_list:
+            c_one = np.zeros(n_st, dtype=np.complex128)
+            c_one[idx] = 1.0 + 0.0j
+            samples_c0_sh.append(
+                (
+                    jnp.asarray(c_one, dtype=jnp.complex128),
+                    jnp.full((n_sh_each,), idx, dtype=jnp.int32),
+                )
+            )
+    else:
+        c0_np = np.zeros(n_st, dtype=np.complex128)
+        amp_ini = 1.0 / math.sqrt(float(len(init_list)))
+        for idx in init_list:
+            c0_np[idx] = amp_ini + 0.0j
+        init_arr = np.asarray(init_list, dtype=np.int32)
+        init_states_sh_np = init_arr[np.arange(n_sh, dtype=np.int32) % len(init_arr)]
+        n_sh_each = n_sh
+        samples_c0_sh = [
+            (
+                jnp.asarray(c0_np, dtype=jnp.complex128),
+                jnp.asarray(init_states_sh_np, dtype=jnp.int32),
+            )
+        ]
 
+    if (not run_sh) or cfg.decoherence == "none":
         @jax.jit
-        def _batch_cpa(alphas, k_batch):
+        def _batch_cpa(alphas, k_batch, c0_arg, init_sh_arg):
             return jax.vmap(
                 lambda a, ks: _run_cpa_fssh_single_phonon_jax(
                     a,
                     ks,
-                    c0_j,
-                    init_states_sh_j,
+                    c0_arg,
+                    init_sh_arg,
                     e_shift_j,
                     g_scaled_j,
                     q_idx_j,
@@ -1231,11 +1251,19 @@ def run_momentum_space_namd(
                 )
             )(alphas, k_batch)
 
-        tdse_all, sh_all, norm_drifts = _batch_cpa(alpha_j, keys)
-        tdse_pops = np.asarray(jnp.mean(tdse_all, axis=0), dtype=np.float64)
-        sh_pops = np.asarray(jnp.mean(sh_all, axis=0), dtype=np.float64)
-        max_norm_drift = float(jnp.max(norm_drifts))
-        n_total = n_ph * n_sh
+        tdse_acc = np.zeros((cfg.n_steps + 1, n_st), dtype=np.float64)
+        sh_acc = np.zeros((cfg.n_steps + 1, n_st), dtype=np.float64)
+        max_norm_drift = 0.0
+        for s_idx, (c0_s, init_sh_s) in enumerate(samples_c0_sh):
+            k_sub = master_key if len(samples_c0_sh) == 1 else jax.random.fold_in(master_key, s_idx)
+            keys = jax.random.split(k_sub, n_ph * n_sh_each).reshape(n_ph, n_sh_each, 2)
+            tdse_all, sh_all, norm_drifts = _batch_cpa(alpha_j, keys, c0_s, init_sh_s)
+            tdse_acc += np.asarray(jnp.mean(tdse_all, axis=0), dtype=np.float64)
+            sh_acc += np.asarray(jnp.mean(sh_all, axis=0), dtype=np.float64)
+            max_norm_drift = max(max_norm_drift, float(jnp.max(norm_drifts)))
+        tdse_pops = tdse_acc / float(len(samples_c0_sh))
+        sh_pops = sh_acc / float(len(samples_c0_sh))
+        n_total = len(samples_c0_sh) * n_ph * n_sh_each
     else:
         use_dish = cfg.decoherence == "dish"
         r_deph_np, deph_tau_used = (
@@ -1246,18 +1274,14 @@ def run_momentum_space_namd(
         r_deph_j = jnp.asarray(r_deph_np, dtype=jnp.float64)
         kbt_ev = KB_EV_K * max(float(cfg.temperature_k), 0.0)
 
-        # Share each phonon realization H(t) across all `n_sh` stochastic trajectories
-        n_total = n_ph * n_sh
-        keys = jax.random.split(master_key, n_total).reshape(n_ph, n_sh, 2)
-
         @jax.jit
-        def _batch_coupled(alphas, k_batch):
+        def _batch_coupled(alphas, k_batch, c0_arg, init_sh_arg):
             return jax.vmap(
                 lambda a, ks: _run_coupled_decoherence_single_phonon_jax(
                     a,
                     ks,
-                    c0_j,
-                    init_states_sh_j,
+                    c0_arg,
+                    init_sh_arg,
                     e_shift_j,
                     g_scaled_j,
                     q_idx_j,
@@ -1276,10 +1300,19 @@ def run_momentum_space_namd(
                 )
             )(alphas, k_batch)
 
-        tdse_all, sh_all, norm_drifts = _batch_coupled(alpha_j, keys)
-        tdse_pops = np.asarray(jnp.mean(tdse_all, axis=0), dtype=np.float64)
-        sh_pops = np.asarray(jnp.mean(sh_all, axis=0), dtype=np.float64)
-        max_norm_drift = float(jnp.max(norm_drifts))
+        tdse_acc = np.zeros((cfg.n_steps + 1, n_st), dtype=np.float64)
+        sh_acc = np.zeros((cfg.n_steps + 1, n_st), dtype=np.float64)
+        max_norm_drift = 0.0
+        for s_idx, (c0_s, init_sh_s) in enumerate(samples_c0_sh):
+            k_sub = master_key if len(samples_c0_sh) == 1 else jax.random.fold_in(master_key, s_idx)
+            keys = jax.random.split(k_sub, n_ph * n_sh_each).reshape(n_ph, n_sh_each, 2)
+            tdse_all, sh_all, norm_drifts = _batch_coupled(alpha_j, keys, c0_s, init_sh_s)
+            tdse_acc += np.asarray(jnp.mean(tdse_all, axis=0), dtype=np.float64)
+            sh_acc += np.asarray(jnp.mean(sh_all, axis=0), dtype=np.float64)
+            max_norm_drift = max(max_norm_drift, float(jnp.max(norm_drifts)))
+        tdse_pops = tdse_acc / float(len(samples_c0_sh))
+        sh_pops = sh_acc / float(len(samples_c0_sh))
+        n_total = len(samples_c0_sh) * n_ph * n_sh_each
 
     times_fs = np.arange(cfg.n_steps + 1, dtype=np.float64) * float(cfg.dt_fs)
     mean_e_sh = sh_pops @ system.state_energies_ev
