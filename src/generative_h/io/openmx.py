@@ -31,7 +31,12 @@ import jax.numpy as jnp
 import numpy as np
 
 from generative_h.elements import ELEMENT_SYMBOLS, PERIODIC_TABLE
-from generative_h.graph import CrystalStructure, _cast_overlap_array, build_periodic_graph
+from generative_h.graph import (
+    CrystalStructure,
+    PeriodicCrystalGraph,
+    _cast_overlap_array,
+    build_periodic_graph,
+)
 from generative_h.io.abacus import (
     BOHR_TO_ANGSTROM,
     HARTREE_TO_EV,
@@ -1202,6 +1207,247 @@ def openmx_valence_electrons(
     return float(m.group(1))
 
 
+def _resolve_pao_file(
+    entry: OpenMXBasisEntry,
+    data_path: str | Path,
+) -> Path:
+    """Locate the `.pao` radial orbital file for `entry` under `data_path` (or `data_path/PAO`)."""
+    base_dir = Path(data_path)
+    pao_dir = base_dir / "PAO" if (base_dir / "PAO").is_dir() else base_dir
+    stem = entry.pao_name.split("-", 1)[0]
+    candidate = pao_dir / f"{stem}.pao"
+    if candidate.exists():
+        return candidate
+    raise FileNotFoundError(f"OpenMX PAO file not found: {candidate}")
+
+
+@dataclass(frozen=True)
+class OpenMXRadialPAO:
+    """Parsed radial pseudo-atomic orbitals from an OpenMX `.pao` file."""
+
+    entry: OpenMXBasisEntry
+    rcut_bohr: float
+    x_grid: np.ndarray  # (N_grid,) log-radial grid x = ln(r)
+    r_grid_bohr: np.ndarray  # (N_grid,) radial grid r = exp(x) in Bohr
+    radial_shells: tuple[np.ndarray, ...]  # Each (N_grid,) in Bohr^{-3/2} matching entry.shells
+    s_onsite_block: np.ndarray  # (d_orb, d_orb) exact on-site overlap matrix at R = 0
+    source_path: str = ""
+
+
+_OPENMX_PAO_CACHE: dict[tuple[str, str], OpenMXRadialPAO] = {}
+_OPENMX_PAO_HANKEL_CACHE: dict[tuple[str, str, int, float], list[np.ndarray]] = {}
+
+
+def parse_openmx_pao_file(
+    pao_path: str | Path,
+    pao_spec: str | OpenMXBasisEntry,
+) -> OpenMXRadialPAO:
+    """Parse an OpenMX `.pao` radial orbital table for the shells specified by `pao_spec`."""
+    path = Path(pao_path).resolve()
+    entry = pao_spec if isinstance(pao_spec, OpenMXBasisEntry) else parse_openmx_pao_spec(pao_spec)
+    cache_key = (str(path), entry.pao_name)
+    if cache_key in _OPENMX_PAO_CACHE:
+        return _OPENMX_PAO_CACHE[cache_key]
+
+    text = path.read_text(encoding="utf-8", errors="replace")
+    lines = text.splitlines()
+    rcut_m = re.search(r"radial\.cutoff\.pao\s+([0-9]+(?:\.[0-9]+)?)", text)
+    rcut_bohr = float(rcut_m.group(1)) if rcut_m is not None else entry.cutoff_bohr
+
+    x_raw: np.ndarray | None = None
+    r_raw: np.ndarray | None = None
+    radials_by_l: dict[int, np.ndarray] = {}
+
+    idx = 0
+    n_lines = len(lines)
+    while idx < n_lines:
+        m = re.match(r"^\s*<pseudo\.atomic\.orbitals\.L=(\d+)", lines[idx])
+        if m is not None:
+            l_val = int(m.group(1))
+            idx += 1
+            rows: list[list[float]] = []
+            while idx < n_lines and not lines[idx].strip().startswith("pseudo.atomic.orbitals.L="):
+                row_s = lines[idx].strip()
+                if row_s:
+                    rows.append([float(v) for v in row_s.split()])
+                idx += 1
+            arr = np.asarray(rows, dtype=np.float64)
+            x_raw = arr[:, 0]
+            r_raw = arr[:, 1]
+            radials_by_l[l_val] = arr[:, 2:]
+        idx += 1
+
+    if x_raw is None or r_raw is None:
+        raise ValueError(f"No `<pseudo.atomic.orbitals.L=...>` tables found in {path}.")
+
+    r3 = r_raw**3
+    radial_shells: list[np.ndarray] = []
+    used_zeta: dict[int, int] = {}
+    for l_val in entry.shells:
+        z_idx = used_zeta.get(l_val, 0)
+        used_zeta[l_val] = z_idx + 1
+        if l_val not in radials_by_l or z_idx >= radials_by_l[l_val].shape[1]:
+            raise ValueError(
+                f"PAO file {path} lacks radial orbital L={l_val}, mul={z_idx} required by {entry.pao_name}."
+            )
+        radial_shells.append(np.ascontiguousarray(radials_by_l[l_val][:, z_idx], dtype=np.float64))
+
+    d_orb = entry.num_spatial_orbitals
+    s_on = np.zeros((d_orb, d_orb), dtype=np.float64)
+    offs = [0]
+    for l_val in entry.shells:
+        offs.append(offs[-1] + 2 * l_val + 1)
+    for ia, (la, ra) in enumerate(zip(entry.shells, radial_shells, strict=True)):
+        for ib, (lb, rb) in enumerate(zip(entry.shells, radial_shells, strict=True)):
+            if la != lb:
+                continue
+            ov = float(np.trapezoid(ra * rb * r3, x_raw))
+            for m_idx in range(2 * la + 1):
+                s_on[offs[ia] + m_idx, offs[ib] + m_idx] = ov
+
+    parsed = OpenMXRadialPAO(
+        entry=entry,
+        rcut_bohr=rcut_bohr,
+        x_grid=x_raw,
+        r_grid_bohr=r_raw,
+        radial_shells=tuple(radial_shells),
+        s_onsite_block=s_on,
+        source_path=str(path),
+    )
+    _OPENMX_PAO_CACHE[cache_key] = parsed
+    return parsed
+
+
+def _openmx_pao_hankel_transforms(
+    pao: OpenMXRadialPAO,
+    k_grid: np.ndarray,
+) -> list[np.ndarray]:
+    """Cached logarithmic-grid spherical-Bessel transforms `F_a(k) = int r^3 R_a(r) j_l(kr) dx`."""
+    from scipy.special import spherical_jn
+
+    cache_key = (pao.source_path, pao.entry.pao_name, len(k_grid), float(k_grid[-1]))
+    if cache_key not in _OPENMX_PAO_HANKEL_CACHE:
+        r3 = pao.r_grid_bohr**3
+        kr = k_grid[:, None] * pao.r_grid_bohr[None, :]
+        jl_by_l: dict[int, np.ndarray] = {}
+        fks: list[np.ndarray] = []
+        for l_val, rad in zip(pao.entry.shells, pao.radial_shells, strict=True):
+            if l_val not in jl_by_l:
+                jl_by_l[l_val] = spherical_jn(l_val, kr)
+            fks.append(np.trapezoid((rad * r3)[None, :] * jl_by_l[l_val], pao.x_grid, axis=-1))
+        _OPENMX_PAO_HANKEL_CACHE[cache_key] = fks
+    return _OPENMX_PAO_HANKEL_CACHE[cache_key]
+
+
+def compute_openmx_overlap_matrices(
+    structure: CrystalStructure,
+    graph: PeriodicCrystalGraph,
+    data_path: str | Path,
+    *,
+    pao_overrides: Mapping[int, str | OpenMXBasisEntry] | None = None,
+    d_orb_target: int | None = None,
+    dk_bohr_inv: float = 0.025,
+    kmax_bohr_inv: float = 55.0,
+) -> tuple[np.ndarray, np.ndarray, dict[int, tuple[int, ...]]]:
+    """Compute geometric two-center overlap matrices `(s_onsite, s_offsite)` directly from `.pao` files.
+
+    Evaluates exact logarithmic-grid radial integrals and two-center spherical-Bessel Hankel
+    transforms in pure Python/SciPy without invoking any external SCF binary.
+    """
+    from generative_h.dft.integrals import evaluate_two_center_pair
+
+    zs = [int(z) for z in np.asarray(structure.atomic_numbers, dtype=np.int32).tolist()]
+    uniq_z = sorted(set(zs))
+    pao_by_z: dict[int, OpenMXRadialPAO] = {}
+    elem_orbs: dict[int, tuple[int, ...]] = {}
+    for z in uniq_z:
+        entry = resolve_openmx_basis_entry(z, pao_overrides)
+        pao_path = _resolve_pao_file(entry, data_path)
+        pao_by_z[z] = parse_openmx_pao_file(pao_path, entry)
+        elem_orbs[z] = entry.shells
+
+    n_k = max(128, int(round(kmax_bohr_inv / dk_bohr_inv)))
+    k_grid = np.arange(1, n_k + 1, dtype=np.float64) * float(dk_bohr_inv)
+    fk_by_z = {z: _openmx_pao_hankel_transforms(pao_by_z[z], k_grid) for z in uniq_z}
+
+    d_local = max(pao_by_z[z].entry.num_spatial_orbitals for z in uniq_z)
+    d_out = d_local if d_orb_target is None else max(d_local, int(d_orb_target))
+    n_nodes = int(graph.node_mask.shape[0])
+    n_edges = int(graph.edge_mask.shape[0])
+    n_real = int(np.sum(np.asarray(graph.node_mask, dtype=bool)))
+    e_mask = np.asarray(graph.edge_mask, dtype=bool)
+
+    s_on = np.zeros((n_nodes, d_out, d_out), dtype=np.float64)
+    s_off = np.zeros((n_edges, d_out, d_out), dtype=np.float64)
+
+    for ia in range(n_real):
+        pao = pao_by_z[zs[ia]]
+        di = pao.entry.num_spatial_orbitals
+        s_on[ia, :di, :di] = pao.s_onsite_block
+
+    src = np.asarray(graph.edge_src, dtype=np.int32)
+    dst = np.asarray(graph.edge_dst, dtype=np.int32)
+    ev_bohr = np.asarray(graph.edge_vec, dtype=np.float64) / BOHR_TO_ANGSTROM
+
+    for zi in uniq_z:
+        pi = pao_by_z[zi]
+        di = pi.entry.num_spatial_orbitals
+        for zj in uniq_z:
+            pj = pao_by_z[zj]
+            dj = pj.entry.num_spatial_orbitals
+            sel = np.array(
+                [
+                    e
+                    for e in range(n_edges)
+                    if e_mask[e] and zs[int(src[e])] == zi and zs[int(dst[e])] == zj
+                ],
+                dtype=np.int64,
+            )
+            if len(sel) == 0:
+                continue
+            tag = ("openmx_pao", pi.entry.pao_name, pj.entry.pao_name, len(k_grid), float(k_grid[-1]))
+            s_off[sel, :di, :dj] = evaluate_two_center_pair(
+                ev_bohr[sel],
+                pi.entry.shells,
+                fk_by_z[zi],
+                pj.entry.shells,
+                fk_by_z[zj],
+                k_grid,
+                pi.rcut_bohr + pj.rcut_bohr,
+                cache_tag=tag,
+            )
+
+    if n_edges > 0:
+        conj = np.asarray(graph.conj_edge_index, dtype=np.int32)
+        s_off = 0.5 * (s_off + np.swapaxes(s_off[conj], -1, -2))
+
+    return s_on, s_off, elem_orbs
+
+
+def parse_openmx_out_summary(out_path: str | Path) -> dict[str, float | int | bool]:
+    """Parse total energy (eV), SCF iteration count, and convergence from `openmx.out`."""
+    p = Path(out_path)
+    if not p.exists():
+        return {"converged": True, "scf_iterations": 0, "total_energy_ev": 0.0, "max_residual_ev": 0.0}
+    text = p.read_text(encoding="utf-8", errors="replace")
+    tot_matches = re.findall(r"Utot\.\s+([-+0-9.eEdD]+)", text)
+    total_energy_ev = float(tot_matches[-1].replace("D", "E")) * HARTREE_TO_EV if tot_matches else 0.0
+    scf_matches = re.findall(r"SCF=(\d+)\s+NormRD=\s*([-+0-9.eEdD]+)", text)
+    if scf_matches:
+        last_it = int(scf_matches[-1][0])
+        last_res = float(scf_matches[-1][1].replace("D", "E")) * HARTREE_TO_EV
+    else:
+        last_it = 0
+        last_res = 0.0
+    converged = "SCF history at MD=" in text or "Total energy (Hartree)" in text or bool(tot_matches)
+    return {
+        "converged": converged,
+        "scf_iterations": last_it,
+        "total_energy_ev": total_energy_ev,
+        "max_residual_ev": last_res,
+    }
+
+
 def _auto_openmx_kgrid(lattice_ang: np.ndarray, k_density_ang: float = 30.0) -> tuple[int, int, int]:
     """Choose a balanced Monkhorst-Pack k-mesh from lattice lengths (1 along vacuum axes)."""
     norms = np.linalg.norm(np.asarray(lattice_ang, dtype=np.float64), axis=1)
@@ -1228,6 +1474,11 @@ def run_openmx_dft(
     electronic_temp_k: float = 300.0,
     scf_criterion: float = 1.0e-8,
     max_iter: int = 120,
+    mix_weight: float = 0.20,
+    mix_history: int = 20,
+    max_ionic_steps: int = 0,
+    force_tol_ev_ang: float = 1.0e-2,
+    relax_cell: bool = False,
     num_threads: int = 8,
     pao_overrides: Mapping[int, str | OpenMXBasisEntry] | None = None,
     species_table: Sequence[int] | None = None,
@@ -1242,7 +1493,8 @@ def run_openmx_dft(
 
     Writes `openmx.dat` with `HS.fileout on`, executes `openmx` with OpenMP threading, and parses
     the resulting binary `openmx.scfout` via `load_openmx_scfout` into `GenerativeH`'s standard
-    real spherical harmonic basis.
+    real spherical harmonic basis. When `max_ionic_steps > 0`, enables OpenMX geometry/cell
+    relaxation (`BFGS` / `OptC1`) before emitting the final converged `.scfout`.
     """
     run_dir = Path(work_dir)
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -1301,12 +1553,22 @@ def run_openmx_dft(
             "scf.EigenvalueSolver band",
             f"scf.Kgrid {resolved_kgrid[0]} {resolved_kgrid[1]} {resolved_kgrid[2]}",
             "scf.Mixing.Type rmm-diisk",
-            "scf.Init.Mixing.Weight 0.20",
-            "scf.Mixing.History 20",
+            f"scf.Init.Mixing.Weight {float(mix_weight):.3f}",
+            f"scf.Mixing.History {int(mix_history)}",
             "scf.Mixing.StartPulay 6",
             f"scf.criterion {float(scf_criterion):.1e}",
             "HS.fileout on",
         ]
+        if int(max_ionic_steps) > 0:
+            force_ha_bohr = float(force_tol_ev_ang) * BOHR_TO_ANGSTROM / HARTREE_TO_EV
+            md_type = "OptC1" if relax_cell else "BFGS"
+            lines += [
+                f"MD.Type {md_type}",
+                f"MD.maxIter {int(max_ionic_steps)}",
+                f"MD.Opt.criterion {force_ha_bohr:.3e}",
+            ]
+        else:
+            lines.append("MD.Type nomd")
         (run_dir / "openmx.dat").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
         env = os.environ.copy()

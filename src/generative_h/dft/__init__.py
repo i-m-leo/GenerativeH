@@ -26,6 +26,12 @@ from generative_h.dft.ad_forces import (
     solve_realspace_rho_and_ew_jax,
     update_graph_coords_jax,
 )
+from generative_h.dft.calculator import (
+    DFTCalculatorBackend,
+    DFTResult,
+    KohnShamDFT,
+    run_dft,
+)
 from generative_h.dft.density_matrix import (
     assemble_bloch_jax,
     bloch_to_real_space_density_jax,
@@ -145,6 +151,8 @@ __all__ = [
     "CompiledOrbitalBasisTable",
     "CompiledSmoothOrbitalBasisTable",
     "DFTBackend",
+    "DFTCalculatorBackend",
+    "DFTResult",
     "DifferentiableKSContext",
     "DryRunSummary",
     "DynamicTargetStore",
@@ -155,6 +163,7 @@ __all__ = [
     "GeometryRecord",
     "InnerBlochBundle",
     "KBProjectorRadial",
+    "KohnShamDFT",
     "NormConservingUPF",
     "NumericalOrbitalBasis",
     "ONCVPSPMetadata",
@@ -240,6 +249,7 @@ __all__ = [
     "regular_solid_harmonics_jax",
     "relax_structure_jax",
     "resolve_supercell_kmesh",
+    "run_dft",
     "run_differentiable_scf",
     "run_nao_scf",
     "run_streaming_unsupervised_schedule",
