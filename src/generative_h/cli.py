@@ -12,6 +12,11 @@ import jax.numpy as jnp
 import numpy as np
 
 from generative_h.io.abacus import AbacusSample, load_sample_auto
+from generative_h.io.openmx import (
+    openmx_species_cutoffs_angstrom,
+    recommended_openmx_cutoff,
+)
+from generative_h.io.shards import ShardedHamiltonianDataset
 from generative_h.model import GenerativeHConfig, GenerativeHModel
 from generative_h.physics.band import compute_band_structure, plot_band_comparison
 from generative_h.train import (
@@ -19,8 +24,11 @@ from generative_h.train import (
     compute_shape_buckets,
     evaluate_samples,
     evaluate_species_pairs,
+    load_model_checkpoint,
     predict_sample,
+    save_model_checkpoint,
     train_generative_h,
+    train_generative_h_streaming,
 )
 
 jax.config.update("jax_enable_x64", True)
@@ -94,7 +102,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
         "--dataset-dir",
         type=Path,
         default=_default_dataset_dir(),
-        help="Path to dataset directory containing splits.json and ABACUS or DeepH-HDF5 subfolders.",
+        help="Path to dataset directory containing splits.json (or sharded manifest.json) and ABACUS/OpenMX/DeepH subfolders.",
+    )
+    parser.add_argument(
+        "--universal-basis",
+        action="store_true",
+        help="Enable O(S) universal super-basis orbital projection for multi-element periodic-table training.",
+    )
+    parser.add_argument(
+        "--openmx-pbe19-cutoffs",
+        action="store_true",
+        help="Use per-species OpenMX PBE19 PAO cutoff radii r_c(Z_i)+r_c(Z_j) during periodic graph construction.",
     )
     parser.add_argument(
         "--dtype",
@@ -183,6 +201,24 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Explicit weight for balanced on-site vs off-site loss (>0 enables separate mean balance).",
     )
     parser.add_argument(
+        "--soc-loss-weight",
+        type=float,
+        default=0.0,
+        help="Additional scale-balanced weight on l_s=1 SOC channels when spinful_soc=True.",
+    )
+    parser.add_argument(
+        "--grad-accum-steps",
+        type=int,
+        default=1,
+        help="Gradient accumulation steps for sharded streaming training.",
+    )
+    parser.add_argument(
+        "--refine-float64-epochs",
+        type=int,
+        default=0,
+        help="Optional Stage-2 float64 refinement epochs after float32 streaming pretraining.",
+    )
+    parser.add_argument(
         "--gauge-align-overlap",
         action="store_true",
         help="Remove optimal uniform energy shift c_H * S in loss & evaluation (DeepH-Polar / UniTB gauge invariance).",
@@ -228,60 +264,107 @@ def main(argv: list[str] | None = None) -> dict:
         flush=True,
     )
 
-    splits = json.loads((args.dataset_dir / "splits.json").read_text(encoding="utf-8"))
-    val_key = "val" if "val" in splits else "validation"
-    train_names = list(splits["train"])
-    val_names = list(splits.get(val_key, []))
-    test_names = list(splits.get("test", []))
+    is_sharded = (args.dataset_dir / "manifest.json").exists()
+    sharded_ds: ShardedHamiltonianDataset | None = None
 
-    global_species = _infer_global_species_table(
-        args.dataset_dir, train_names + val_names + test_names
-    )
+    if is_sharded:
+        sharded_ds = ShardedHamiltonianDataset(args.dataset_dir)
+        species_table = sharded_ds.manifest.species_table
+        species_shell_ls = sharded_ds.manifest.species_shell_ls
+        shell_ls = species_shell_ls[0]
+        is_hetero = len(set(species_shell_ls)) > 1
+        cutoff = sharded_ds.manifest.cutoff
+        sample_probe = [
+            sharded_ds.load_sample(i, dtype=dtype)
+            for i in sharded_ds.split_indices("train")[: min(8, len(sharded_ds))]
+        ]
+        spinful_soc, magnetic = _infer_spin_and_magnetic_flags(
+            sample_probe, args.spinful_soc, args.magnetic
+        )
+        train_samples = []
+        val_samples = [
+            sharded_ds.load_sample(i, dtype=dtype) for i in sharded_ds.split_indices("val")
+        ]
+        test_samples = [
+            sharded_ds.load_sample(i, dtype=dtype) for i in sharded_ds.split_indices("test")
+        ]
+        print(
+            f"Opened sharded dataset {args.dataset_dir} "
+            f"(train={len(sharded_ds.split_indices('train'))}, val={len(val_samples)}, "
+            f"test={len(test_samples)}, species={species_table}).",
+            flush=True,
+        )
+    else:
+        splits = json.loads((args.dataset_dir / "splits.json").read_text(encoding="utf-8"))
+        val_key = "val" if "val" in splits else "validation"
+        train_names = list(splits["train"])
+        val_names = list(splits.get(val_key, []))
+        test_names = list(splits.get("test", []))
 
-    train_samples = [
-        load_sample_auto(
-            args.dataset_dir / name,
-            cutoff=args.cutoff,
-            species_table=global_species,
-            dtype=dtype,
+        global_species = _infer_global_species_table(
+            args.dataset_dir, train_names + val_names + test_names
         )
-        for name in train_names
-    ]
-    val_samples = [
-        load_sample_auto(
-            args.dataset_dir / name,
-            cutoff=args.cutoff,
-            species_table=global_species,
-            dtype=dtype,
+        sp_cutoffs = (
+            openmx_species_cutoffs_angstrom(global_species)
+            if (args.openmx_pbe19_cutoffs and global_species is not None)
+            else None
         )
-        for name in val_names
-    ]
-    test_samples = [
-        load_sample_auto(
-            args.dataset_dir / name,
-            cutoff=args.cutoff,
-            species_table=global_species,
-            dtype=dtype,
+        cutoff = (
+            max(args.cutoff, recommended_openmx_cutoff(global_species))
+            if (args.openmx_pbe19_cutoffs and global_species is not None)
+            else args.cutoff
         )
-        for name in test_names
-    ]
-    print(
-        f"Loaded {len(train_samples)} train, {len(val_samples)} val, {len(test_samples)} test crystals.",
-        flush=True,
-    )
 
-    first = train_samples[0]
-    species_table = (
-        global_species
-        if global_species is not None
-        else tuple(sorted(first.element_orbitals.keys()))
-    )
-    species_shell_ls = tuple(first.element_orbitals[z] for z in species_table)
-    shell_ls = species_shell_ls[0]
-    is_hetero = len(set(species_shell_ls)) > 1
-    spinful_soc, magnetic = _infer_spin_and_magnetic_flags(
-        train_samples, args.spinful_soc, args.magnetic
-    )
+        train_samples = [
+            load_sample_auto(
+                args.dataset_dir / name,
+                cutoff=cutoff,
+                species_table=global_species,
+                species_cutoffs=sp_cutoffs,
+                dtype=dtype,
+            )
+            for name in train_names
+        ]
+        val_samples = [
+            load_sample_auto(
+                args.dataset_dir / name,
+                cutoff=cutoff,
+                species_table=global_species,
+                species_cutoffs=sp_cutoffs,
+                dtype=dtype,
+            )
+            for name in val_names
+        ]
+        test_samples = [
+            load_sample_auto(
+                args.dataset_dir / name,
+                cutoff=cutoff,
+                species_table=global_species,
+                species_cutoffs=sp_cutoffs,
+                dtype=dtype,
+            )
+            for name in test_names
+        ]
+        print(
+            f"Loaded {len(train_samples)} train, {len(val_samples)} val, {len(test_samples)} test crystals.",
+            flush=True,
+        )
+
+        all_elem_orbs: dict[int, tuple[int, ...]] = {}
+        for s in train_samples + val_samples + test_samples:
+            for z, ls in s.element_orbitals.items():
+                all_elem_orbs[int(z)] = tuple(ls)
+        species_table = (
+            global_species if global_species is not None else tuple(sorted(all_elem_orbs.keys()))
+        )
+        species_shell_ls = tuple(all_elem_orbs[z] for z in species_table)
+        shell_ls = species_shell_ls[0]
+        is_hetero = len(set(species_shell_ls)) > 1
+        spinful_soc, magnetic = _infer_spin_and_magnetic_flags(
+            train_samples, args.spinful_soc, args.magnetic
+        )
+
+    use_universal_basis = bool(args.universal_basis or is_sharded)
 
     lr_use_monopole = args.lr_multipoles in ("both", "monopole")
     lr_use_dipole = args.lr_multipoles in ("both", "dipole")
@@ -301,7 +384,8 @@ def main(argv: list[str] | None = None) -> dict:
     model_cfg = GenerativeHConfig(
         shell_ls=shell_ls,
         species_table=species_table,
-        species_shell_ls=species_shell_ls if is_hetero else None,
+        species_shell_ls=species_shell_ls if (is_hetero or use_universal_basis) else None,
+        universal_basis=use_universal_basis,
         lmax=lmax,
         c_model=max(channels_by_l) if channels_by_l is not None else args.c_model,
         channels_by_l=channels_by_l,
@@ -310,7 +394,7 @@ def main(argv: list[str] | None = None) -> dict:
         ffn_hidden=args.ffn_hidden,
         num_radial_basis=args.num_radial_basis,
         radial_dim=args.radial_dim,
-        cutoff=args.cutoff,
+        cutoff=cutoff,
         activation_mode=args.activation_mode,
         spinful_soc=spinful_soc,
         magnetic=magnetic,
@@ -326,8 +410,14 @@ def main(argv: list[str] | None = None) -> dict:
     model = GenerativeHModel(model_cfg, dtype=dtype, key=jax.random.PRNGKey(2026 + args.seed))
 
     if args.init_checkpoint is not None:
-        model = eqx.tree_deserialise_leaves(args.init_checkpoint, model)
-        print(f"Loaded pretrained weights from {args.init_checkpoint}", flush=True)
+        if args.init_checkpoint.with_suffix(".config.json").exists():
+            model = load_model_checkpoint(args.init_checkpoint, dtype=dtype)
+        else:
+            model = eqx.tree_deserialise_leaves(args.init_checkpoint, model)
+        print(
+            f"Loaded pretrained weights from {args.init_checkpoint} (target dtype={args.dtype})",
+            flush=True,
+        )
 
     trainable_params = sum(
         x.size for x in jax.tree_util.tree_leaves(eqx.filter(model, eqx.is_inexact_array))
@@ -352,6 +442,7 @@ def main(argv: list[str] | None = None) -> dict:
         huber_delta=args.huber_delta,
         mae_loss_weight=args.mae_loss_weight,
         onsite_loss_weight=args.onsite_loss_weight,
+        soc_loss_weight=args.soc_loss_weight,
         gauge_align_overlap=args.gauge_align_overlap,
         scheduler=args.scheduler,
         lr_factor=args.lr_factor,
@@ -364,17 +455,28 @@ def main(argv: list[str] | None = None) -> dict:
         log_every=args.log_every,
         seed=args.seed,
     )
-    trained_model, history = train_generative_h(model, train_samples, val_samples, train_cfg)
-    eqx.tree_serialise_leaves(ckpt_path, trained_model)
+    if sharded_ds is not None:
+        trained_model, history = train_generative_h_streaming(
+            model,
+            sharded_ds,
+            train_cfg,
+            grad_accum_steps=args.grad_accum_steps,
+            refine_float64_epochs=args.refine_float64_epochs,
+        )
+        sharded_ds.close()
+    else:
+        trained_model, history = train_generative_h(model, train_samples, val_samples, train_cfg)
+    save_model_checkpoint(trained_model, ckpt_path)
 
     @eqx.filter_jit
     def _jit_eval(m: GenerativeHModel, g):
         return m(g)
 
+    eval_pool_all = list(train_samples) + list(val_samples) + list(test_samples)
     eval_buckets = compute_shape_buckets(
-        list(train_samples) + list(val_samples) + list(test_samples),
+        eval_pool_all,
         num_buckets=args.num_buckets,
-    )
+    ) if eval_pool_all else None
 
     val_metrics = (
         evaluate_samples(
@@ -475,7 +577,7 @@ def main(argv: list[str] | None = None) -> dict:
         and bool(test_samples)
         and species_table == (6,)
         and test_samples[0].structure.num_atoms == 2
-        and not first.spinful
+        and not test_samples[0].spinful
     )
     if is_graphene_benchmark:
         eq_sample = test_samples[0]

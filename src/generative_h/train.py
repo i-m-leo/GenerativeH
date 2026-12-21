@@ -5,6 +5,10 @@ overlap-proportional `mu * S` gauge-invariant loss alignment).
 
 from __future__ import annotations
 
+import dataclasses
+import json
+import queue
+import threading
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -20,8 +24,10 @@ from jax import Array
 
 from generative_h.graph import PeriodicCrystalGraph, _cast_overlap_array
 from generative_h.io.abacus import AbacusSample
+from generative_h.io.shards import ShardedHamiltonianDataset
 from generative_h.long_range import enumerate_reciprocal_half_space
-from generative_h.model import GenerativeHModel
+from generative_h.model import GenerativeHConfig, GenerativeHModel
+from generative_h.symmetry import SpinorSOCConverter
 
 SchedulerMode = Literal["cosine", "plateau"]
 
@@ -39,6 +45,7 @@ class TrainConfig:
     huber_delta: float = 0.05
     mae_loss_weight: float = 0.35
     onsite_loss_weight: float = 0.0
+    soc_loss_weight: float = 0.0
     gauge_align_overlap: bool = False
     scheduler: SchedulerMode = "cosine"
     lr_factor: float = 0.5
@@ -128,10 +135,11 @@ def compute_species_mean_onsite(
     z_to_idx = {int(z): i for i, z in enumerate(species_table)}
 
     if species_spatial_dims is None:
-        first = samples[0]
-        sp_dims = tuple(
-            sum(2 * l + 1 for l in first.element_orbitals[int(z)]) for z in species_table
-        )
+        all_orbs: dict[int, tuple[int, ...]] = {}
+        for s in samples:
+            for z, ls in s.element_orbitals.items():
+                all_orbs[int(z)] = tuple(ls)
+        sp_dims = tuple(sum(2 * l + 1 for l in all_orbs[int(z)]) for z in species_table)
     else:
         sp_dims = tuple(int(d) for d in species_spatial_dims)
 
@@ -196,6 +204,7 @@ def hamiltonian_loss(
     mae_weight: float = 0.35,
     onsite_loss_weight: float = 0.0,
     gauge_align_overlap: bool = False,
+    soc_loss_weight: float = 0.0,
 ) -> tuple[Array, tuple[Array, Array]]:
     """Masked Huber + L1 Hamiltonian block loss over valid (non-padded) nodes and edges."""
     pred_on, pred_off = model(graph)
@@ -266,6 +275,63 @@ def hamiltonian_loss(
         mae_all = (jnp.sum(diff_on) + jnp.sum(diff_off)) / tot_entries
         total_loss = (one - w_mae) * loss_huber + w_mae * mae_all
 
+    if model.config.spinful_soc and soc_loss_weight > 0.0:
+        # Scale-balanced supervision on l_s = 1 spin-orbit coupling channels
+        d_sp_max = model.config.max_orbital_dim // 2
+        if model.config.is_heterogeneous_basis:
+            sp_d_arr = jnp.asarray(model.config.species_spatial_dims, dtype=jnp.int32)
+            node_ds = sp_d_arr[graph.species_idx]
+            idx_sp = jnp.arange(d_sp_max, dtype=jnp.int32)
+            on_sp = (idx_sp[None, :, None] < node_ds[:, None, None]) & (
+                idx_sp[None, None, :] < node_ds[:, None, None]
+            )
+            off_sp = (idx_sp[None, :, None] < node_ds[graph.edge_src][:, None, None]) & (
+                idx_sp[None, None, :] < node_ds[graph.edge_dst][:, None, None]
+            )
+            # Repack packed [:2*d_i, :2*d_j] blocks into uniform 2x2 [d_sp_max, d_sp_max] quadrants
+            def _unpack_quad(blk: Array, dr: Array, dc: Array) -> Array:
+                b_n = blk.shape[0]
+                ar_b = jnp.arange(b_n, dtype=jnp.int32)
+                idx_q = jnp.arange(d_sp_max, dtype=jnp.int32)[None, :]
+                r_dn = jnp.clip(dr[:, None] + idx_q, 0, 2 * d_sp_max - 1)
+                c_dn = jnp.clip(dc[:, None] + idx_q, 0, 2 * d_sp_max - 1)
+                r_up = jnp.clip(idx_q, 0, 2 * d_sp_max - 1)
+                c_up = jnp.clip(idx_q, 0, 2 * d_sp_max - 1)
+                uu = blk[ar_b[:, None, None], r_up[:, :, None], c_up[:, None, :]]
+                ud = blk[ar_b[:, None, None], r_up[:, :, None], c_dn[:, None, :]]
+                du = blk[ar_b[:, None, None], r_dn[:, :, None], c_up[:, None, :]]
+                dd = blk[ar_b[:, None, None], r_dn[:, :, None], c_dn[:, None, :]]
+                return jnp.concatenate(
+                    [jnp.concatenate([uu, ud], axis=-1), jnp.concatenate([du, dd], axis=-1)],
+                    axis=-2,
+                )
+
+            raw_on_q = _unpack_quad(raw_on, node_ds, node_ds)
+            raw_off_q = _unpack_quad(raw_off, node_ds[graph.edge_src], node_ds[graph.edge_dst])
+            n_sp_m = (n_mask * on_sp.astype(r_dt))[:, None, :, :]
+            e_sp_m = (e_mask * off_sp.astype(r_dt))[:, None, :, :]
+        else:
+            raw_on_q = raw_on
+            raw_off_q = raw_off
+            n_sp_m = jnp.broadcast_to(n_mask[:, None, :, :], (raw_on.shape[0], 3, d_sp_max, d_sp_max))
+            e_sp_m = jnp.broadcast_to(e_mask[:, None, :, :], (raw_off.shape[0], 3, d_sp_max, d_sp_max))
+
+        dec_on = SpinorSOCConverter.decompose_spin_block(raw_on_q)
+        dec_off = SpinorSOCConverter.decompose_spin_block(raw_off_q)
+        soc_on = jnp.abs(dec_on["ls1_t_even"]) + (
+            jnp.abs(dec_on["ls1_t_odd"]) if model.config.magnetic else 0.0
+        )
+        soc_off = jnp.abs(dec_off["ls1_t_even"]) + (
+            jnp.abs(dec_off["ls1_t_odd"]) if model.config.magnetic else 0.0
+        )
+        soc_tot_m = jnp.maximum(
+            jnp.sum(jnp.broadcast_to(n_sp_m, soc_on.shape))
+            + jnp.sum(jnp.broadcast_to(e_sp_m, soc_off.shape)),
+            one,
+        )
+        soc_mae = (jnp.sum(soc_on * n_sp_m) + jnp.sum(soc_off * e_sp_m)) / soc_tot_m
+        total_loss = total_loss + jnp.asarray(soc_loss_weight, dtype=r_dt) * soc_mae
+
     return total_loss, (mae_on, mae_off)
 
 
@@ -279,10 +345,11 @@ def batched_hamiltonian_loss(
     mae_weight: float = 0.35,
     onsite_loss_weight: float = 0.0,
     gauge_align_overlap: bool = False,
+    soc_loss_weight: float = 0.0,
 ) -> tuple[Array, tuple[Array, Array]]:
     """Vectorized `jax.vmap` mini-batch loss normalized over valid (non-dummy) batch items."""
     losses, (maes_on, maes_off) = jax.vmap(
-        hamiltonian_loss, in_axes=(None, 0, 0, 0, None, None, None, None)
+        hamiltonian_loss, in_axes=(None, 0, 0, 0, None, None, None, None, None)
     )(
         model,
         batched_graph,
@@ -292,6 +359,7 @@ def batched_hamiltonian_loss(
         mae_weight,
         onsite_loss_weight,
         gauge_align_overlap,
+        soc_loss_weight,
     )
     w = sample_weights.astype(losses.dtype)
     denom = jnp.maximum(jnp.sum(w), jnp.ones((), dtype=losses.dtype))
@@ -342,6 +410,7 @@ def predict_sample(
     m_dt = model.node_species_emb.dtype
 
     if jit_eval_fn is not None:
+        d_orb_m = model.config.max_orbital_dim
         if padded_graph is not None:
             p_graph = padded_graph
         elif buckets is not None:
@@ -351,6 +420,7 @@ def predict_sample(
                 be,
                 model.config.cutoff,
                 dtype=m_dt,
+                max_orb_dim=d_orb_m,
                 lr_k_cutoff=lr_k_cut,
                 max_k=max_k,
             )
@@ -360,6 +430,7 @@ def predict_sample(
                 max_edges,
                 model.config.cutoff,
                 dtype=m_dt,
+                max_orb_dim=d_orb_m,
                 lr_k_cutoff=lr_k_cut,
                 max_k=max_k,
             )
@@ -369,6 +440,7 @@ def predict_sample(
                 e_real,
                 model.config.cutoff,
                 dtype=m_dt,
+                max_orb_dim=d_orb_m,
                 lr_k_cutoff=lr_k_cut,
                 max_k=max_k,
             )
@@ -376,18 +448,85 @@ def predict_sample(
         return np.asarray(pred_on_p)[:n_real], np.asarray(pred_off_p)[:e_real]
 
     g_eager = sample.graph
-    if g_eager.s_onsite is None or g_eager.s_offsite is None:
+    d_orb_m = model.config.max_orbital_dim
+    d_cur = int(sample.s_onsite.shape[-1])
+    if (
+        g_eager.s_onsite is None
+        or g_eager.s_offsite is None
+        or int(g_eager.s_onsite.shape[-1]) != d_orb_m
+    ):
+        d_pad = max(0, d_orb_m - d_cur)
+        s_on_a = (
+            np.pad(sample.s_onsite, ((0, 0), (0, d_pad), (0, d_pad)), constant_values=0.0)
+            if d_pad > 0
+            else sample.s_onsite
+        )
+        s_off_a = (
+            np.pad(sample.s_offsite, ((0, 0), (0, d_pad), (0, d_pad)), constant_values=0.0)
+            if d_pad > 0
+            else sample.s_offsite
+        )
         g_eager = eqx.tree_at(
             lambda g: (g.s_onsite, g.s_offsite),
             g_eager,
             (
-                _cast_overlap_array(sample.s_onsite, m_dt),
-                _cast_overlap_array(sample.s_offsite, m_dt),
+                _cast_overlap_array(s_on_a, m_dt),
+                _cast_overlap_array(s_off_a, m_dt),
             ),
             is_leaf=lambda x: x is None,
         )
     pred_on_j, pred_off_j = model(g_eager)
     return np.asarray(pred_on_j), np.asarray(pred_off_j)
+
+
+def predict_hamiltonian_blocks(
+    model: GenerativeHModel,
+    sample: AbacusSample,
+    *,
+    gauge_align_to_reference: bool = False,
+) -> tuple[np.ndarray, np.ndarray, float]:
+    """Predict crystal Hamiltonian blocks `(h_onsite, h_offsite)` trimmed to `sample`'s orbital width.
+
+    When `gauge_align_to_reference=True`, removes the optimal overlap-proportional constant energy
+    reference offset `c_H * S` against `sample.h_onsite / h_offsite` and returns `c_H` (in eV).
+    """
+    pred_on_full, pred_off_full = predict_sample(model, sample)
+    d_loc = int(sample.h_onsite.shape[-1])
+    h_on = np.asarray(pred_on_full[:, :d_loc, :d_loc])
+    h_off = np.asarray(pred_off_full[:, :d_loc, :d_loc])
+
+    gauge_shift_ev = 0.0
+    if gauge_align_to_reference:
+        spin_fac = 2 if sample.spinful else 1
+        site_norbs = [
+            spin_fac * sum(2 * l + 1 for l in sample.element_orbitals[int(z)])
+            for z in sample.structure.atomic_numbers
+        ]
+        n_atoms = len(site_norbs)
+        n_edges = int(sample.h_offsite.shape[0])
+        src_np = np.asarray(sample.graph.edge_src, dtype=np.int32)
+        dst_np = np.asarray(sample.graph.edge_dst, dtype=np.int32)
+
+        mask_on = np.zeros((n_atoms, d_loc, d_loc), dtype=np.float64)
+        for ia, di in enumerate(site_norbs):
+            mask_on[ia, :di, :di] = 1.0
+        mask_off = np.zeros((n_edges, d_loc, d_loc), dtype=np.float64)
+        for e in range(n_edges):
+            mask_off[e, : site_norbs[src_np[e]], : site_norbs[dst_np[e]]] = 1.0
+
+        c_arr = optimal_overlap_gauge_shift(
+            jnp.asarray(h_on - sample.h_onsite),
+            jnp.asarray(h_off - sample.h_offsite),
+            jnp.asarray(sample.s_onsite),
+            jnp.asarray(sample.s_offsite),
+            jnp.asarray(mask_on),
+            jnp.asarray(mask_off),
+        )
+        gauge_shift_ev = float(c_arr)
+        h_on = h_on - gauge_shift_ev * np.asarray(sample.s_onsite)
+        h_off = h_off - gauge_shift_ev * np.asarray(sample.s_offsite)
+
+    return h_on, h_off, gauge_shift_ev
 
 
 def evaluate_samples(
@@ -417,8 +556,9 @@ def evaluate_samples(
             max_edges=max_edges,
             padded_graph=p_g,
         )
-        raw_on = pred_on - s.h_onsite
-        raw_off = pred_off - s.h_offsite
+        d_s = int(s.h_onsite.shape[-1])
+        raw_on = pred_on[:, :d_s, :d_s] - s.h_onsite
+        raw_off = pred_off[:, :d_s, :d_s] - s.h_offsite
 
         if gauge_align_overlap:
             if model.config.is_heterogeneous_basis:
@@ -513,8 +653,9 @@ def evaluate_species_pairs(
         dim_by_z = {
             int(z): spin_fac * sum(2 * l + 1 for l in ls) for z, ls in s.element_orbitals.items()
         }
-        err_on = np.abs(pred_on - s.h_onsite)
-        err_off = np.abs(pred_off - s.h_offsite)
+        d_s = int(s.h_onsite.shape[-1])
+        err_on = np.abs(pred_on[:, :d_s, :d_s] - s.h_onsite)
+        err_off = np.abs(pred_off[:, :d_s, :d_s] - s.h_offsite)
 
         for ia, zi in enumerate(zs):
             di = dim_by_z[int(zi)]
@@ -596,6 +737,7 @@ def train_generative_h(
             bucket_max_k[b_key] = mk
 
     bucket_groups: dict[tuple[int, int], list[tuple[PeriodicCrystalGraph, Array, Array]]] = {}
+    d_orb_m = model.config.max_orbital_dim
     for s in train_samples:
         b_key = select_shape_bucket(buckets, s.h_onsite.shape[0], s.h_offsite.shape[0])
         bucket_groups.setdefault(b_key, []).append(
@@ -604,6 +746,7 @@ def train_generative_h(
                 b_key[1],
                 cutoff,
                 dtype=m_dtype,
+                max_orb_dim=d_orb_m,
                 lr_k_cutoff=lr_k_cut,
                 max_k=bucket_max_k.get(b_key),
             )
@@ -618,6 +761,7 @@ def train_generative_h(
             b_key[1],
             cutoff,
             dtype=m_dtype,
+            max_orb_dim=d_orb_m,
             lr_k_cutoff=lr_k_cut,
             max_k=bucket_max_k.get(b_key),
         )
@@ -685,6 +829,7 @@ def train_generative_h(
             train_cfg.mae_loss_weight,
             train_cfg.onsite_loss_weight,
             train_cfg.gauge_align_overlap,
+            train_cfg.soc_loss_weight,
         )
         updates, new_state = optimizer.update(grads, state, eqx.filter(m, eqx.is_inexact_array))
         new_m = eqx.apply_updates(m, updates)
@@ -827,5 +972,510 @@ def train_generative_h(
                 f"best={best_val_mae:.3f}) [{rec['elapsed_sec']:.1f}s]",
                 flush=True,
             )
+
+    return best_model, history
+
+
+def _config_to_json_dict(cfg: GenerativeHConfig, dtype: jnp.dtype) -> dict:
+    raw = dataclasses.asdict(cfg)
+    raw["dtype"] = "float32" if jnp.dtype(dtype) == jnp.float32 else "float64"
+    return raw
+
+
+def _config_from_json_dict(raw: dict) -> tuple[GenerativeHConfig, jnp.dtype]:
+    d = dict(raw)
+    dt_str = str(d.pop("dtype", "float64"))
+    dt = jnp.float32 if dt_str == "float32" else jnp.float64
+    if d.get("shell_ls") is not None:
+        d["shell_ls"] = tuple(int(x) for x in d["shell_ls"])
+    if d.get("species_table") is not None:
+        d["species_table"] = tuple(int(x) for x in d["species_table"])
+    if d.get("species_shell_ls") is not None:
+        d["species_shell_ls"] = tuple(tuple(int(x) for x in row) for row in d["species_shell_ls"])
+    if d.get("super_basis_shells") is not None:
+        d["super_basis_shells"] = tuple(int(x) for x in d["super_basis_shells"])
+    if d.get("channels_by_l") is not None:
+        d["channels_by_l"] = tuple(int(x) for x in d["channels_by_l"])
+    return GenerativeHConfig(**d), dt
+
+
+def cast_model_dtype(model: GenerativeHModel, target_dtype: jnp.dtype) -> GenerativeHModel:
+    """Cast all floating-point leaves of `model` to `target_dtype` (`float32` or `float64`)."""
+    t_dt = jnp.dtype(target_dtype)
+
+    def _cast_leaf(x):
+        if eqx.is_inexact_array(x):
+            if jnp.iscomplexobj(x):
+                c_dt = jnp.complex64 if t_dt == jnp.float32 else jnp.complex128
+                return x.astype(c_dt)
+            return x.astype(t_dt)
+        return x
+
+    return jax.tree_util.tree_map(_cast_leaf, model)
+
+
+def save_model_checkpoint(model: GenerativeHModel, checkpoint_path: str | Path) -> Path:
+    """Atomically save `model` weights (`.eqx`) and companion `.config.json` metadata."""
+    ckpt = Path(checkpoint_path)
+    ckpt.parent.mkdir(parents=True, exist_ok=True)
+    tmp_ckpt = ckpt.with_name(ckpt.name + ".tmp")
+    eqx.tree_serialise_leaves(tmp_ckpt, model)
+    tmp_ckpt.replace(ckpt)
+
+    cfg_path = ckpt.with_suffix(".config.json")
+    cfg_dict = _config_to_json_dict(model.config, model.node_species_emb.dtype)
+    tmp_cfg = cfg_path.with_name(cfg_path.name + ".tmp")
+    tmp_cfg.write_text(json.dumps(cfg_dict, indent=2), encoding="utf-8")
+    tmp_cfg.replace(cfg_path)
+    return ckpt
+
+
+def load_model_checkpoint(
+    checkpoint_path: str | Path,
+    *,
+    dtype: jnp.dtype | None = None,
+) -> GenerativeHModel:
+    """Load a self-describing `GenerativeHModel` checkpoint (`.eqx` + `.config.json`)."""
+    ckpt = Path(checkpoint_path)
+    cfg_path = ckpt.with_suffix(".config.json")
+    if not cfg_path.exists():
+        raise FileNotFoundError(
+            f"Companion config metadata not found: {cfg_path}; pass explicit model skeleton to "
+            f"eqx.tree_deserialise_leaves for legacy checkpoints."
+        )
+    cfg, saved_dt = _config_from_json_dict(json.loads(cfg_path.read_text(encoding="utf-8")))
+    skeleton = GenerativeHModel(cfg, dtype=saved_dt, key=jax.random.PRNGKey(0))
+    loaded = eqx.tree_deserialise_leaves(ckpt, skeleton)
+    if dtype is not None and jnp.dtype(dtype) != saved_dt:
+        loaded = cast_model_dtype(loaded, jnp.dtype(dtype))
+    return loaded
+
+
+def _run_streaming_phase(
+    model: GenerativeHModel,
+    dataset: ShardedHamiltonianDataset,
+    train_indices: list[int],
+    val_indices: list[int],
+    buckets: list[tuple[int, int]],
+    train_cfg: TrainConfig,
+    *,
+    epochs: int,
+    learning_rate: float,
+    min_learning_rate: float,
+    grad_accum_steps: int,
+    ckpt_path: Path | None,
+    phase_label: str,
+) -> tuple[GenerativeHModel, list[dict[str, float]]]:
+    cutoff = model.config.cutoff
+    m_dtype = model.node_species_emb.dtype
+    d_orb_m = model.config.max_orbital_dim
+    req_batch_size = max(1, int(train_cfg.batch_size))
+    accum_steps = max(1, int(grad_accum_steps))
+    lr_k_cut = model.config.lr_k_cutoff if model.config.long_range else None
+
+    bucket_index_groups: dict[tuple[int, int], list[int]] = {}
+    for idx in train_indices:
+        meta = dataset.manifest.samples[idx]
+        b_key = select_shape_bucket(buckets, meta.n_atoms, meta.n_edges)
+        bucket_index_groups.setdefault(b_key, []).append(idx)
+
+    # Pre-plan max_k per bucket only when long_range=True
+    bucket_max_k: dict[tuple[int, int], int | None] = {b: None for b in buckets}
+    if model.config.long_range:
+        max_k_raw: dict[tuple[int, int], int] = {b: 1 for b in buckets}
+        for idx in train_indices + val_indices:
+            meta = dataset.manifest.samples[idx]
+            b_key = select_shape_bucket(buckets, meta.n_atoms, meta.n_edges)
+            s_tmp = dataset.load_sample(idx, dtype=m_dtype)
+            mk = int(
+                enumerate_reciprocal_half_space(
+                    s_tmp.structure.lattice, model.config.lr_k_cutoff
+                ).shape[0]
+            )
+            max_k_raw[b_key] = max(max_k_raw.get(b_key, 1), mk, 1)
+        for b_key, mk in max_k_raw.items():
+            bucket_max_k[b_key] = mk
+
+    micro_steps_per_epoch = sum(
+        (len(idxs) + min(req_batch_size, len(idxs)) - 1) // min(req_batch_size, len(idxs))
+        for idxs in bucket_index_groups.values()
+    )
+    opt_steps_per_epoch = max(1, (micro_steps_per_epoch + accum_steps - 1) // accum_steps)
+    total_opt_steps = max(epochs * opt_steps_per_epoch, 10)
+    warmup_steps = min(
+        max(opt_steps_per_epoch * train_cfg.warmup_epochs, 5),
+        max(total_opt_steps // 5, 1),
+    )
+
+    schedule_fn = optax.warmup_cosine_decay_schedule(
+        init_value=learning_rate * 0.1,
+        peak_value=learning_rate,
+        warmup_steps=warmup_steps,
+        decay_steps=total_opt_steps,
+        end_value=min_learning_rate,
+    )
+    optimizer = optax.chain(
+        optax.clip_by_global_norm(train_cfg.grad_clip_norm),
+        optax.adamw(learning_rate=schedule_fn, weight_decay=train_cfg.weight_decay),
+    )
+    opt_state = optimizer.init(eqx.filter(model, eqx.is_inexact_array))
+
+    @eqx.filter_jit
+    def _micro_grad_fn(
+        m: GenerativeHModel,
+        b_g: PeriodicCrystalGraph,
+        b_yon: Array,
+        b_yoff: Array,
+        b_weights: Array,
+    ):
+        (loss_val, (mae_on, mae_off)), grads = eqx.filter_value_and_grad(
+            batched_hamiltonian_loss, has_aux=True
+        )(
+            m,
+            b_g,
+            b_yon,
+            b_yoff,
+            b_weights,
+            train_cfg.huber_delta,
+            train_cfg.mae_loss_weight,
+            train_cfg.onsite_loss_weight,
+            train_cfg.gauge_align_overlap,
+            train_cfg.soc_loss_weight,
+        )
+        return loss_val, mae_on, mae_off, grads
+
+    @eqx.filter_jit
+    def _apply_grads(m: GenerativeHModel, state: optax.OptState, grads):
+        updates, new_state = optimizer.update(grads, state, eqx.filter(m, eqx.is_inexact_array))
+        return eqx.apply_updates(m, updates), new_state
+
+    @eqx.filter_jit
+    def _scale_grads(grads, scale: Array):
+        return jax.tree_util.tree_map(
+            lambda g: g * scale.astype(g.dtype) if g is not None else None, grads
+        )
+
+    @eqx.filter_jit
+    def _add_scaled_grads(acc, grads, scale: Array):
+        return jax.tree_util.tree_map(
+            lambda a, g: (a + g * scale.astype(g.dtype)) if (a is not None and g is not None) else a,
+            acc,
+            grads,
+        )
+
+    @eqx.filter_jit
+    def _apply_scaled_grads(m: GenerativeHModel, state: optax.OptState, acc, inv_scale: Array):
+        mean_grads = jax.tree_util.tree_map(
+            lambda g: g * inv_scale.astype(g.dtype) if g is not None else None, acc
+        )
+        updates, new_state = optimizer.update(
+            mean_grads, state, eqx.filter(m, eqx.is_inexact_array)
+        )
+        return eqx.apply_updates(m, updates), new_state
+
+    @eqx.filter_jit
+    def _eval_forward(m: GenerativeHModel, g: PeriodicCrystalGraph) -> tuple[Array, Array]:
+        return m(g)
+
+    def _batch_np_to_jax(
+        g_np: dict[str, np.ndarray | None],
+        hon_np: np.ndarray,
+        hoff_np: np.ndarray,
+        w_np: np.ndarray,
+    ) -> tuple[PeriodicCrystalGraph, Array, Array, Array]:
+        b_g = PeriodicCrystalGraph(
+            atomic_numbers=jnp.asarray(g_np["atomic_numbers"]),
+            species_idx=jnp.asarray(g_np["species_idx"]),
+            magnetic_moments=jnp.asarray(g_np["magnetic_moments"]),
+            edge_src=jnp.asarray(g_np["edge_src"]),
+            edge_dst=jnp.asarray(g_np["edge_dst"]),
+            cell_shifts=jnp.asarray(g_np["cell_shifts"]),
+            edge_vec=jnp.asarray(g_np["edge_vec"]),
+            edge_dist=jnp.asarray(g_np["edge_dist"]),
+            conj_edge_index=jnp.asarray(g_np["conj_edge_index"]),
+            node_mask=jnp.asarray(g_np["node_mask"]),
+            edge_mask=jnp.asarray(g_np["edge_mask"]),
+            lattice=jnp.asarray(g_np["lattice"]),
+            cart_coords=jnp.asarray(g_np["cart_coords"]),
+            k_miller=jnp.asarray(g_np["k_miller"]) if g_np["k_miller"] is not None else None,
+            k_mask=jnp.asarray(g_np["k_mask"]) if g_np["k_mask"] is not None else None,
+            s_onsite=jnp.asarray(g_np["s_onsite"]),
+            s_offsite=jnp.asarray(g_np["s_offsite"]),
+        )
+        return b_g, jnp.asarray(hon_np), jnp.asarray(hoff_np), jnp.asarray(w_np)
+
+    eval_indices = val_indices if val_indices else train_indices[: min(len(train_indices), 64)]
+    cached_val_samples = [dataset.load_sample(i, dtype=m_dtype) for i in eval_indices]
+    cached_padded_val = [
+        s.padded_for_training(
+            *select_shape_bucket(buckets, s.h_onsite.shape[0], s.h_offsite.shape[0]),
+            cutoff,
+            dtype=m_dtype,
+            max_orb_dim=d_orb_m,
+            lr_k_cutoff=lr_k_cut,
+            max_k=bucket_max_k.get(
+                select_shape_bucket(buckets, s.h_onsite.shape[0], s.h_offsite.shape[0])
+            ),
+        )[0]
+        for s in cached_val_samples
+    ]
+
+    def _evaluate_streaming(m: GenerativeHModel) -> EvaluationMetrics:
+        return evaluate_samples(
+            m,
+            cached_val_samples,
+            jit_eval_fn=_eval_forward,
+            padded_graphs=cached_padded_val,
+            gauge_align_overlap=train_cfg.gauge_align_overlap,
+        )
+
+    print(
+        f"[Streaming {phase_label}] dtype={m_dtype} | train={len(train_indices)} | "
+        f"val={len(eval_indices)} | buckets={len(bucket_index_groups)} | "
+        f"batch<={req_batch_size} | grad_accum={accum_steps} | "
+        + ", ".join(f"(N<={bn}, E<={be})" for bn, be in sorted(bucket_index_groups.keys())),
+        flush=True,
+    )
+
+    rng = np.random.default_rng(train_cfg.seed)
+    best_model = model
+    best_val_mae = float("inf")
+    opt_step_count = 0
+    history: list[dict[str, float]] = []
+    t_start = time.time()
+
+    for epoch in range(1, epochs + 1):
+        # Build shuffled schedule of (b_key, sample_idx_chunk, eff_b) without preloading arrays
+        batch_plan: list[tuple[tuple[int, int], list[int], int]] = []
+        for b_key, idxs in bucket_index_groups.items():
+            eff_b = min(req_batch_size, len(idxs))
+            perm = rng.permutation(len(idxs))
+            for start in range(0, len(idxs), eff_b):
+                chunk_ids = [idxs[int(p)] for p in perm[start : start + eff_b]]
+                batch_plan.append((b_key, chunk_ids, eff_b))
+        plan_order = rng.permutation(len(batch_plan))
+        ordered_plan = [batch_plan[int(p)] for p in plan_order]
+
+        # Single-thread pure-NumPy HDF5 prefetch queue (thread-safe for h5py, overlaps I/O with GPU)
+        prefetch_q: queue.Queue = queue.Queue(maxsize=4)
+        stop_event = threading.Event()
+        sentinel = object()
+        prefetch_exc: list[BaseException] = []
+
+        def _prefetch_worker(
+            plan: list[tuple[tuple[int, int], list[int], int]],
+            out_q: queue.Queue,
+            ev: threading.Event,
+            done_token: object,
+            exc_box: list[BaseException],
+        ) -> None:
+            try:
+                for b_key, chunk_ids, eff_b in plan:
+                    if ev.is_set():
+                        break
+                    batch_np = dataset.load_padded_batch_numpy(
+                        chunk_ids,
+                        eff_b,
+                        b_key[0],
+                        b_key[1],
+                        cutoff,
+                        max_orb_dim=d_orb_m,
+                        dtype=m_dtype,
+                        lr_k_cutoff=lr_k_cut,
+                        max_k=bucket_max_k.get(b_key),
+                    )
+                    while not ev.is_set():
+                        try:
+                            out_q.put(batch_np, timeout=0.5)
+                            break
+                        except queue.Full:
+                            continue
+            except BaseException as exc:  # noqa: BLE001
+                exc_box.append(exc)
+            finally:
+                while True:
+                    try:
+                        out_q.put(done_token, timeout=0.5)
+                        break
+                    except queue.Full:
+                        if ev.is_set():
+                            break
+
+        loader_thread = threading.Thread(
+            target=_prefetch_worker,
+            args=(ordered_plan, prefetch_q, stop_event, sentinel, prefetch_exc),
+            daemon=True,
+        )
+        loader_thread.start()
+
+        ep_loss_sum = jnp.asarray(0.0, dtype=jnp.float32)
+        ep_on_sum = jnp.asarray(0.0, dtype=jnp.float32)
+        ep_off_sum = jnp.asarray(0.0, dtype=jnp.float32)
+        ep_weight_sum = 0.0
+        accum_grads = None
+        accum_weight = 0.0
+        micro_in_accum = 0
+
+        try:
+            while True:
+                item = prefetch_q.get()
+                if item is sentinel:
+                    break
+                g_np, hon_np, hoff_np, w_np, real_count = item
+                b_g, b_yon, b_yoff, b_w = _batch_np_to_jax(g_np, hon_np, hoff_np, w_np)
+
+                l_val, m_on, m_off, grads = _micro_grad_fn(model, b_g, b_yon, b_yoff, b_w)
+                w_f = float(real_count)
+                w_arr = jnp.asarray(w_f, dtype=jnp.float32)
+                ep_loss_sum = ep_loss_sum + l_val.astype(jnp.float32) * w_arr
+                ep_on_sum = ep_on_sum + m_on.astype(jnp.float32) * (1e3 * w_arr)
+                ep_off_sum = ep_off_sum + m_off.astype(jnp.float32) * (1e3 * w_arr)
+                ep_weight_sum += w_f
+
+                if accum_steps == 1:
+                    model, opt_state = _apply_grads(model, opt_state, grads)
+                    opt_step_count += 1
+                else:
+                    if accum_grads is None:
+                        accum_grads = _scale_grads(grads, w_arr)
+                    else:
+                        accum_grads = _add_scaled_grads(accum_grads, grads, w_arr)
+                    accum_weight += w_f
+                    micro_in_accum += 1
+                    if micro_in_accum >= accum_steps:
+                        inv_w = jnp.asarray(1.0 / max(accum_weight, 1.0), dtype=jnp.float32)
+                        model, opt_state = _apply_scaled_grads(model, opt_state, accum_grads, inv_w)
+                        opt_step_count += 1
+                        accum_grads = None
+                        accum_weight = 0.0
+                        micro_in_accum = 0
+        finally:
+            stop_event.set()
+            while not prefetch_q.empty():
+                try:
+                    prefetch_q.get_nowait()
+                except queue.Empty:
+                    break
+            loader_thread.join(timeout=5.0)
+
+        if prefetch_exc:
+            raise prefetch_exc[0]
+
+        if accum_grads is not None and accum_weight > 0.0:
+            inv_w = jnp.asarray(1.0 / accum_weight, dtype=jnp.float32)
+            model, opt_state = _apply_scaled_grads(model, opt_state, accum_grads, inv_w)
+            opt_step_count += 1
+
+        if epoch == 1 or epoch % train_cfg.log_every == 0 or epoch == epochs:
+            val_metrics = _evaluate_streaming(model)
+            if val_metrics.overall_mae_mev < best_val_mae:
+                best_val_mae = val_metrics.overall_mae_mev
+                best_model = model
+                if ckpt_path is not None:
+                    save_model_checkpoint(best_model, ckpt_path)
+
+            denom_w = max(ep_weight_sum, 1.0)
+            rec = {
+                "epoch": float(epoch),
+                "lr": float(schedule_fn(opt_step_count)),
+                "train_loss": float(ep_loss_sum) / denom_w,
+                "train_onsite_mae_mev": float(ep_on_sum) / denom_w,
+                "train_offsite_mae_mev": float(ep_off_sum) / denom_w,
+                "val_overall_mae_mev": val_metrics.overall_mae_mev,
+                "val_onsite_mae_mev": val_metrics.onsite_mae_mev,
+                "val_offsite_mae_mev": val_metrics.offsite_mae_mev,
+                "val_max_error_mev": val_metrics.max_error_mev,
+                "elapsed_sec": time.time() - t_start,
+            }
+            history.append(rec)
+            print(
+                f"[{phase_label} {epoch:03d}/{epochs:03d}] "
+                f"lr={rec['lr']:.2e} | "
+                f"train_on={rec['train_onsite_mae_mev']:.3f} meV | "
+                f"train_off={rec['train_offsite_mae_mev']:.3f} meV | "
+                f"val_MAE={rec['val_overall_mae_mev']:.3f} meV "
+                f"(on={rec['val_onsite_mae_mev']:.3f}, off={rec['val_offsite_mae_mev']:.3f}, "
+                f"best={best_val_mae:.3f}) [{rec['elapsed_sec']:.1f}s]",
+                flush=True,
+            )
+
+    return best_model, history
+
+
+def train_generative_h_streaming(
+    model: GenerativeHModel,
+    dataset: ShardedHamiltonianDataset,
+    train_cfg: TrainConfig,
+    *,
+    train_split: str = "train",
+    val_split: str = "val",
+    grad_accum_steps: int = 1,
+    val_max_samples: int | None = None,
+    refine_float64_epochs: int = 0,
+    refine_lr_scale: float = 0.2,
+) -> tuple[GenerativeHModel, list[dict[str, float]]]:
+    """Stream-train `GenerativeHModel` on a sharded multi-material HDF5 dataset.
+
+    Supports bounded-memory shard loading, global streaming `L=0` on-site trace initialization,
+    static bucket compilation, gradient accumulation, and optional two-stage `float32 -> float64`
+    refinement for large-scale universal OpenMX / ABACUS training.
+    """
+    train_indices = dataset.split_indices(train_split)
+    if not train_indices:
+        raise ValueError(f"No samples found in split {train_split!r} of {dataset.dataset_dir}.")
+    val_indices = dataset.split_indices(val_split)
+    if val_max_samples is not None and len(val_indices) > val_max_samples:
+        val_indices = val_indices[: int(val_max_samples)]
+
+    if train_cfg.init_onsite_bias:
+        mean_onsite = dataset.compute_species_mean_onsite(split=train_split)
+        model = model.with_onsite_trace_init(mean_onsite)
+
+    buckets = dataset.compute_shape_buckets(
+        splits=(train_split, val_split), num_buckets=train_cfg.num_buckets
+    )
+    ckpt_path = Path(train_cfg.checkpoint_path) if train_cfg.checkpoint_path is not None else None
+
+    best_model, history = _run_streaming_phase(
+        model=model,
+        dataset=dataset,
+        train_indices=train_indices,
+        val_indices=val_indices,
+        buckets=buckets,
+        train_cfg=train_cfg,
+        epochs=train_cfg.epochs,
+        learning_rate=train_cfg.learning_rate,
+        min_learning_rate=train_cfg.min_learning_rate,
+        grad_accum_steps=grad_accum_steps,
+        ckpt_path=ckpt_path,
+        phase_label="Stage1",
+    )
+
+    if refine_float64_epochs > 0:
+        jax.clear_caches()
+        if jnp.dtype(best_model.node_species_emb.dtype) != jnp.float64:
+            best_model = cast_model_dtype(best_model, jnp.float64)
+        f64_batch = max(1, train_cfg.batch_size // 2) if train_cfg.batch_size >= 4 else train_cfg.batch_size
+        f64_accum = max(1, int(grad_accum_steps) * (train_cfg.batch_size // f64_batch))
+        f64_cfg = dataclasses.replace(train_cfg, batch_size=f64_batch)
+        best_model, hist_f64 = _run_streaming_phase(
+            model=best_model,
+            dataset=dataset,
+            train_indices=train_indices,
+            val_indices=val_indices,
+            buckets=buckets,
+            train_cfg=f64_cfg,
+            epochs=int(refine_float64_epochs),
+            learning_rate=train_cfg.learning_rate * float(refine_lr_scale),
+            min_learning_rate=train_cfg.min_learning_rate * 0.5,
+            grad_accum_steps=f64_accum,
+            ckpt_path=ckpt_path,
+            phase_label="Stage2-FP64",
+        )
+        epoch_offset = float(train_cfg.epochs)
+        for rec in hist_f64:
+            rec_copy = dict(rec)
+            rec_copy["epoch"] = rec_copy["epoch"] + epoch_offset
+            history.append(rec_copy)
 
     return best_model, history

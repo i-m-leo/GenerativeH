@@ -153,15 +153,40 @@ def build_periodic_graph(
     explicit_pairs: np.ndarray | None = None,
     dtype: jnp.dtype = jnp.float64,
     *,
+    species_cutoffs: Mapping[int, float] | None = None,
     lr_k_cutoff: float | None = None,
     max_k: int | None = None,
     s_onsite: np.ndarray | Array | None = None,
     s_offsite: np.ndarray | Array | None = None,
 ) -> PeriodicCrystalGraph:
-    """Construct a periodic crystal multi-graph with exact conjugate-pair indexing."""
+    """Construct a periodic crystal multi-graph with exact conjugate-pair indexing.
+
+    Parameters
+    ----------
+    species_cutoffs:
+        Optional mapping `{Z: r_c_angstrom}` specifying per-element orbital cutoff radii
+        (in Angstrom). When provided, pair `(i, j)` is connected iff
+        `r_ij <= min(cutoff, r_c(Z_i) + r_c(Z_j))`, which is symmetric in `(i, j)` and
+        eliminates redundant zero-overlap edges in heterogeneous multi-element crystals.
+    """
     n_atoms = structure.num_atoms
     z_to_idx = {int(z): idx for idx, z in enumerate(species_table)}
     species_idx = np.array([z_to_idx[int(z)] for z in structure.atomic_numbers], dtype=np.int32)
+
+    site_rcut: np.ndarray | None = None
+    if species_cutoffs is not None:
+        rcut_map = {int(k): float(v) for k, v in species_cutoffs.items()}
+        missing = [int(z) for z in np.unique(structure.atomic_numbers) if int(z) not in rcut_map]
+        if missing:
+            raise KeyError(
+                f"species_cutoffs is missing orbital radii for atomic numbers {missing}."
+            )
+        site_rcut = np.array(
+            [rcut_map[int(z)] for z in structure.atomic_numbers], dtype=np.float64
+        )
+        effective_search_cutoff = min(float(cutoff), float(2.0 * np.max(site_rcut)))
+    else:
+        effective_search_cutoff = float(cutoff)
 
     if structure.magnetic_moments is None:
         mag_np = np.zeros((n_atoms, 3), dtype=np.float64)
@@ -192,7 +217,12 @@ def build_periodic_graph(
                 )
                 - structure.cart_coords[ia]
             )
-            if float(np.linalg.norm(vec)) <= cutoff:
+            pair_limit = (
+                min(float(cutoff), float(site_rcut[ia] + site_rcut[ja]))
+                if site_rcut is not None
+                else float(cutoff)
+            )
+            if float(np.linalg.norm(vec)) <= pair_limit:
                 pair_set.add((r1, r2, r3, ia, ja))
                 pair_set.add((-r1, -r2, -r3, ja, ia))
         sorted_keys = sorted(pair_set)
@@ -206,7 +236,7 @@ def build_periodic_graph(
             src = np.zeros((0,), dtype=np.int32)
             dst = np.zeros((0,), dtype=np.int32)
     else:
-        grid_r = enumerate_lattice_translations(structure.lattice, cutoff)
+        grid_r = enumerate_lattice_translations(structure.lattice, effective_search_cutoff)
         shift_cart = grid_r @ structure.lattice
         diff = (
             structure.cart_coords[None, None, :, :]
@@ -216,7 +246,11 @@ def build_periodic_graph(
         dist = np.linalg.norm(diff, axis=-1)
         is_zero_r = np.all(grid_r == 0, axis=-1)[:, None, None]
         is_diag = np.eye(n_atoms, dtype=bool)[None, :, :]
-        valid = (dist <= cutoff) & ~(is_zero_r & is_diag)
+        if site_rcut is not None:
+            pair_limit_mat = np.minimum(float(cutoff), site_rcut[:, None] + site_rcut[None, :])
+            valid = (dist <= pair_limit_mat[None, :, :]) & ~(is_zero_r & is_diag)
+        else:
+            valid = (dist <= cutoff) & ~(is_zero_r & is_diag)
         g_idx, i_idx, j_idx = np.where(valid)
 
         tuples = [
@@ -224,10 +258,15 @@ def build_periodic_graph(
             for g, i, j in zip(g_idx, i_idx, j_idx, strict=True)
         ]
         tuples.sort()
-        arr = np.array(tuples, dtype=np.int32)
-        shifts = arr[:, :3]
-        src = arr[:, 3]
-        dst = arr[:, 4]
+        if tuples:
+            arr = np.array(tuples, dtype=np.int32)
+            shifts = arr[:, :3]
+            src = arr[:, 3]
+            dst = arr[:, 4]
+        else:
+            shifts = np.zeros((0, 3), dtype=np.int32)
+            src = np.zeros((0,), dtype=np.int32)
+            dst = np.zeros((0,), dtype=np.int32)
 
     edge_vec = structure.cart_coords[dst] + shifts @ structure.lattice - structure.cart_coords[src]
     edge_dist = np.linalg.norm(edge_vec, axis=-1)
@@ -306,37 +345,80 @@ def pad_periodic_graph(
     dn = max_nodes - n_real
     de = max_edges - e_real
     target_dtype = graph.edge_vec.dtype if dtype is None else jnp.dtype(dtype)
+    np_r_dtype = np.float32 if target_dtype == jnp.float32 else np.float64
     dummy_node = n_real if dn > 0 else 0
 
-    atomic_numbers = jnp.pad(
-        graph.atomic_numbers, (0, dn), constant_values=int(graph.atomic_numbers[0])
+    # Pad in NumPy on host so variable `(n_real, e_real)` never triggers per-shape XLA/ptxas compiles.
+    an_np = np.asarray(graph.atomic_numbers, dtype=np.int32)
+    atomic_numbers = jnp.asarray(
+        np.pad(an_np, (0, dn), constant_values=int(an_np[0])), dtype=jnp.int32
     )
-    species_idx = jnp.pad(graph.species_idx, (0, dn), constant_values=0)
-    magnetic_moments = jnp.pad(
-        graph.magnetic_moments.astype(target_dtype), ((0, dn), (0, 0)), constant_values=0.0
+    species_idx = jnp.asarray(
+        np.pad(np.asarray(graph.species_idx, dtype=np.int32), (0, dn), constant_values=0),
+        dtype=jnp.int32,
     )
-    node_mask = jnp.pad(graph.node_mask, (0, dn), constant_values=False)
-
-    edge_src = jnp.pad(graph.edge_src, (0, de), constant_values=dummy_node)
-    edge_dst = jnp.pad(graph.edge_dst, (0, de), constant_values=dummy_node)
-    cell_shifts = jnp.pad(graph.cell_shifts, ((0, de), (0, 0)), constant_values=0)
-
-    dummy_vec = jnp.broadcast_to(jnp.array([0.0, 0.0, cutoff + 1.0], dtype=target_dtype), (de, 3))
-    edge_vec = jnp.concatenate([graph.edge_vec.astype(target_dtype), dummy_vec], axis=0)
-    edge_dist = jnp.concatenate(
-        [
-            graph.edge_dist.astype(target_dtype),
-            jnp.full((de,), cutoff + 1.0, dtype=target_dtype),
-        ],
-        axis=0,
+    magnetic_moments = jnp.asarray(
+        np.pad(
+            np.asarray(graph.magnetic_moments, dtype=np_r_dtype),
+            ((0, dn), (0, 0)),
+            constant_values=0.0,
+        ),
+        dtype=target_dtype,
     )
-    dummy_conj = jnp.arange(e_real, max_edges, dtype=jnp.int32)
-    conj_edge_index = jnp.concatenate([graph.conj_edge_index, dummy_conj], axis=0)
-    edge_mask = jnp.pad(graph.edge_mask, (0, de), constant_values=False)
+    node_mask = jnp.asarray(
+        np.pad(np.asarray(graph.node_mask, dtype=bool), (0, dn), constant_values=False),
+        dtype=bool,
+    )
 
-    lattice = graph.lattice.astype(target_dtype) if graph.lattice is not None else None
+    edge_src = jnp.asarray(
+        np.pad(np.asarray(graph.edge_src, dtype=np.int32), (0, de), constant_values=dummy_node),
+        dtype=jnp.int32,
+    )
+    edge_dst = jnp.asarray(
+        np.pad(np.asarray(graph.edge_dst, dtype=np.int32), (0, de), constant_values=dummy_node),
+        dtype=jnp.int32,
+    )
+    cell_shifts = jnp.asarray(
+        np.pad(np.asarray(graph.cell_shifts, dtype=np.int32), ((0, de), (0, 0)), constant_values=0),
+        dtype=jnp.int32,
+    )
+
+    ev_buf = np.zeros((max_edges, 3), dtype=np_r_dtype)
+    if e_real > 0:
+        ev_buf[:e_real] = np.asarray(graph.edge_vec, dtype=np_r_dtype)
+    if de > 0:
+        ev_buf[e_real:, 2] = cutoff + 1.0
+    edge_vec = jnp.asarray(ev_buf, dtype=target_dtype)
+
+    ed_buf = np.full((max_edges,), cutoff + 1.0, dtype=np_r_dtype)
+    if e_real > 0:
+        ed_buf[:e_real] = np.asarray(graph.edge_dist, dtype=np_r_dtype)
+    edge_dist = jnp.asarray(ed_buf, dtype=target_dtype)
+
+    conj_buf = np.arange(max_edges, dtype=np.int32)
+    if e_real > 0:
+        conj_buf[:e_real] = np.asarray(graph.conj_edge_index, dtype=np.int32)
+    conj_edge_index = jnp.asarray(conj_buf, dtype=jnp.int32)
+
+    edge_mask = jnp.asarray(
+        np.pad(np.asarray(graph.edge_mask, dtype=bool), (0, de), constant_values=False),
+        dtype=bool,
+    )
+
+    lattice = (
+        jnp.asarray(np.asarray(graph.lattice, dtype=np_r_dtype), dtype=target_dtype)
+        if graph.lattice is not None
+        else None
+    )
     cart_coords = (
-        jnp.pad(graph.cart_coords.astype(target_dtype), ((0, dn), (0, 0)), constant_values=0.0)
+        jnp.asarray(
+            np.pad(
+                np.asarray(graph.cart_coords, dtype=np_r_dtype),
+                ((0, dn), (0, 0)),
+                constant_values=0.0,
+            ),
+            dtype=target_dtype,
+        )
         if graph.cart_coords is not None
         else None
     )
@@ -349,30 +431,32 @@ def pad_periodic_graph(
                 f"Target max_k ({target_mk}) smaller than graph k_miller ({mk_cur})."
             )
         dk = target_mk - mk_cur
-        dummy_k = jnp.broadcast_to(jnp.array([1, 0, 0], dtype=jnp.int32), (dk, 3))
-        k_miller = jnp.concatenate([graph.k_miller, dummy_k], axis=0)
-        k_mask = jnp.pad(graph.k_mask, (0, dk), constant_values=False)
+        km_buf = np.zeros((target_mk, 3), dtype=np.int32)
+        if mk_cur > 0:
+            km_buf[:mk_cur] = np.asarray(graph.k_miller, dtype=np.int32)
+        if dk > 0:
+            km_buf[mk_cur:, 0] = 1
+        k_miller = jnp.asarray(km_buf, dtype=jnp.int32)
+        k_mask = jnp.asarray(
+            np.pad(np.asarray(graph.k_mask, dtype=bool), (0, dk), constant_values=False),
+            dtype=bool,
+        )
     else:
         k_miller, k_mask = None, None
 
-    s_onsite = (
-        jnp.pad(
-            _cast_overlap_array(graph.s_onsite, target_dtype),
-            ((0, dn), (0, 0), (0, 0)),
-            constant_values=0.0,
-        )
-        if graph.s_onsite is not None
-        else None
-    )
-    s_offsite = (
-        jnp.pad(
-            _cast_overlap_array(graph.s_offsite, target_dtype),
-            ((0, de), (0, 0), (0, 0)),
-            constant_values=0.0,
-        )
-        if graph.s_offsite is not None
-        else None
-    )
+    if graph.s_onsite is not None:
+        son_np = np.asarray(graph.s_onsite)
+        son_np = np.pad(son_np, ((0, dn), (0, 0), (0, 0)), constant_values=0.0)
+        s_onsite = _cast_overlap_array(son_np, target_dtype)
+    else:
+        s_onsite = None
+
+    if graph.s_offsite is not None:
+        soff_np = np.asarray(graph.s_offsite)
+        soff_np = np.pad(soff_np, ((0, de), (0, 0), (0, 0)), constant_values=0.0)
+        s_offsite = _cast_overlap_array(soff_np, target_dtype)
+    else:
+        s_offsite = None
 
     return PeriodicCrystalGraph(
         atomic_numbers=atomic_numbers,

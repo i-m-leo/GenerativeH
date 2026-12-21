@@ -221,6 +221,27 @@ def openmx_to_standard_block(
     return block[full_idx1, :][:, full_idx2]
 
 
+def standard_to_openmx_block(
+    block: np.ndarray,
+    ls_row: Sequence[int],
+    ls_col: Sequence[int],
+    spinful: bool = False,
+) -> np.ndarray:
+    """Inverse transformation from standard physical real SH order back to native OpenMX order."""
+    idx1 = openmx_orbital_perm(ls_row)
+    idx2 = openmx_orbital_perm(ls_col)
+    inv_idx1 = np.argsort(idx1)
+    inv_idx2 = np.argsort(idx2)
+    if not spinful:
+        return block[inv_idx1, :][:, inv_idx2]
+    n1, n2 = len(inv_idx1), len(inv_idx2)
+    if block.shape != (2 * n1, 2 * n2):
+        raise ValueError(f"Expected spinful block shape {(2 * n1, 2 * n2)}, got {block.shape}")
+    full_inv1 = np.concatenate([inv_idx1, n1 + inv_idx1])
+    full_inv2 = np.concatenate([inv_idx2, n2 + inv_idx2])
+    return block[full_inv1, :][:, full_inv2]
+
+
 # ---------------------------------------------------------------------------
 # E(3) x {I, T} Time-Reversal & Spin-Orbit Coupling (SOC) Primitives
 # (References: He Li PhD Dissertation Ch. 4, xDeepH; Gong et al. DeepH-E3;

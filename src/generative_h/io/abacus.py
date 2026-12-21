@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -57,19 +57,35 @@ class AbacusSample:
         cutoff: float,
         dtype: jnp.dtype | None = None,
         *,
+        max_orb_dim: int | None = None,
         lr_k_cutoff: float | None = None,
         max_k: int | None = None,
     ) -> tuple[PeriodicCrystalGraph, jnp.ndarray, jnp.ndarray]:
         """Return statically padded `(graph, h_onsite, h_offsite)` JAX arrays for `jax.jit`."""
         base_g = self.graph
         target_r_dt = base_g.edge_vec.dtype if dtype is None else jnp.dtype(dtype)
-        if base_g.s_onsite is None or base_g.s_offsite is None:
+        d_cur = int(self.h_onsite.shape[-1])
+        d_target = d_cur if max_orb_dim is None else max(d_cur, int(max_orb_dim))
+        d_pad = d_target - d_cur
+
+        s_on_arr = self.s_onsite
+        s_off_arr = self.s_offsite
+        if d_pad > 0:
+            s_on_arr = np.pad(s_on_arr, ((0, 0), (0, d_pad), (0, d_pad)), constant_values=0.0)
+            s_off_arr = np.pad(s_off_arr, ((0, 0), (0, d_pad), (0, d_pad)), constant_values=0.0)
+
+        need_s_update = (
+            base_g.s_onsite is None
+            or base_g.s_offsite is None
+            or int(base_g.s_onsite.shape[-1]) != d_target
+        )
+        if need_s_update:
             base_g = eqx.tree_at(
                 lambda g: (g.s_onsite, g.s_offsite),
                 base_g,
                 (
-                    _cast_overlap_array(self.s_onsite, target_r_dt),
-                    _cast_overlap_array(self.s_offsite, target_r_dt),
+                    _cast_overlap_array(s_on_arr, target_r_dt),
+                    _cast_overlap_array(s_off_arr, target_r_dt),
                 ),
                 is_leaf=lambda x: x is None,
             )
@@ -88,11 +104,11 @@ class AbacusSample:
         else:
             h_dtype = jnp.dtype(dtype)
         h_on = jnp.asarray(
-            np.pad(self.h_onsite, ((0, dn), (0, 0), (0, 0)), constant_values=0.0),
+            np.pad(self.h_onsite, ((0, dn), (0, d_pad), (0, d_pad)), constant_values=0.0),
             dtype=h_dtype,
         )
         h_off = jnp.asarray(
-            np.pad(self.h_offsite, ((0, de), (0, 0), (0, 0)), constant_values=0.0),
+            np.pad(self.h_offsite, ((0, de), (0, d_pad), (0, d_pad)), constant_values=0.0),
             dtype=h_dtype,
         )
         return p_graph, h_on, h_off
@@ -230,6 +246,7 @@ def load_abacus_directory(
     *,
     cutoff: float = 8.7,
     species_table: Sequence[int] | None = None,
+    species_cutoffs: Mapping[int, float] | None = None,
     out_subdir: str = "OUT.ABACUS",
     dtype: jnp.dtype = jnp.float64,
 ) -> AbacusSample:
@@ -268,6 +285,7 @@ def load_abacus_directory(
         structure=structure,
         cutoff=cutoff,
         species_table=resolved_species,
+        species_cutoffs=species_cutoffs,
         dtype=dtype,
     )
 
@@ -430,6 +448,7 @@ def load_deeph_hdf5(
     *,
     cutoff: float = 8.7,
     species_table: Sequence[int] | None = None,
+    species_cutoffs: Mapping[int, float] | None = None,
     dtype: jnp.dtype = jnp.float64,
 ) -> AbacusSample:
     """Load a DeepH-dock / GenerativeH HDF5 directory (`info.json`, `hamiltonian.h5`, `overlap.h5`)."""
@@ -465,7 +484,11 @@ def load_deeph_hdf5(
         h_entries = hf["entries"][:]
 
     graph = build_periodic_graph(
-        structure=structure, cutoff=cutoff, species_table=resolved_species, dtype=dtype
+        structure=structure,
+        cutoff=cutoff,
+        species_table=resolved_species,
+        species_cutoffs=species_cutoffs,
+        dtype=dtype,
     )
     spin_fac = 2 if spinful else 1
     d_orb = max(spin_fac * sum(2 * l + 1 for l in ls) for ls in elem_orbitals.values())
@@ -541,10 +564,63 @@ def load_sample_auto(
     *,
     cutoff: float = 8.7,
     species_table: Sequence[int] | None = None,
+    species_cutoffs: Mapping[int, float] | None = None,
     dtype: jnp.dtype = jnp.float64,
 ) -> AbacusSample:
-    """Auto-detect and load either a DeepH HDF5 folder (`info.json`) or raw ABACUS folder."""
+    """Auto-detect and load OpenMX (`.scfout` / DeepH-native / `.npz`), DeepH HDF5, or ABACUS."""
     p = Path(path)
+    if p.is_file():
+        from generative_h.io.openmx import load_openmx_npz, load_openmx_scfout
+
+        if p.suffix.lower() == ".scfout":
+            return load_openmx_scfout(
+                p,
+                cutoff=cutoff,
+                species_table=species_table,
+                species_cutoffs=species_cutoffs,
+                dtype=dtype,
+            )
+        if p.suffix.lower() == ".npz":
+            return load_openmx_npz(
+                p,
+                cutoff=cutoff,
+                species_table=species_table,
+                species_cutoffs=species_cutoffs,
+                dtype=dtype,
+            )
     if (p / "info.json").exists() and (p / "hamiltonian.h5").exists():
-        return load_deeph_hdf5(p, cutoff=cutoff, species_table=species_table, dtype=dtype)
-    return load_abacus_directory(p, cutoff=cutoff, species_table=species_table, dtype=dtype)
+        return load_deeph_hdf5(
+            p,
+            cutoff=cutoff,
+            species_table=species_table,
+            species_cutoffs=species_cutoffs,
+            dtype=dtype,
+        )
+    if (p / "lat.dat").exists() and (p / "hamiltonians.h5").exists():
+        from generative_h.io.openmx import load_openmx_deeph_directory
+
+        return load_openmx_deeph_directory(
+            p,
+            cutoff=cutoff,
+            species_table=species_table,
+            species_cutoffs=species_cutoffs,
+            dtype=dtype,
+        )
+    scfout_files = sorted(p.glob("*.scfout")) if p.is_dir() else []
+    if scfout_files:
+        from generative_h.io.openmx import load_openmx_scfout
+
+        return load_openmx_scfout(
+            scfout_files[0],
+            cutoff=cutoff,
+            species_table=species_table,
+            species_cutoffs=species_cutoffs,
+            dtype=dtype,
+        )
+    return load_abacus_directory(
+        p,
+        cutoff=cutoff,
+        species_table=species_table,
+        species_cutoffs=species_cutoffs,
+        dtype=dtype,
+    )

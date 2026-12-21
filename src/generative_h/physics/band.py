@@ -167,6 +167,7 @@ def compute_band_structure(
     ),
     points_per_segment: int = 60,
     fermi_energy_ev: float | None = None,
+    site_norbs: Sequence[int] | None = None,
 ) -> BandPathResult:
     """Solve `H(k) v_{nk} = E_{nk} S(k) v_{nk}` along a high-symmetry crystal k-path."""
     k_frac, k_dist, tick_pos, tick_lbls = make_kpath(
@@ -179,6 +180,7 @@ def compute_band_structure(
         np.asarray(h_offsite),
         np.asarray(s_onsite),
         np.asarray(s_offsite),
+        site_norbs=site_norbs,
     )
 
     e_fermi = structure.fermi_energy_ev if fermi_energy_ev is None else float(fermi_energy_ev)
