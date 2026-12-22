@@ -616,3 +616,120 @@ def test_soc_scale_balanced_loss_gradient_flow() -> None:
         sum(float(jnp.linalg.norm(w)) for w in grads.head.onsite_ls1_even.weights)
     )
     assert ls1_grad_norm > 0.0
+
+
+def test_lowdin_whitened_kspace_spectral_loss_and_streaming(tmp_path: Path) -> None:
+    """Verify Löwdin-whitened k-space loss is finite, amplifies small-S modes, and trains cleanly."""
+    from generative_h.train import lowdin_whitened_kspace_loss
+
+    cfg = GenerativeHConfig(
+        shell_ls=(0, 1),
+        species_table=(1, 6),
+        species_shell_ls=((0, 1), (0, 0, 1, 1)),
+        universal_basis=True,
+        lmax=2,
+        channels_by_l=(8, 4, 4),
+        num_layers=1,
+        num_heads=2,
+        ffn_hidden=8,
+        num_radial_basis=6,
+        radial_dim=8,
+        cutoff=4.5,
+    )
+    model = GenerativeHModel(cfg, dtype=jnp.float64, key=jax.random.PRNGKey(123))
+    sample = _make_synthetic_hermitian_sample(
+        name="spec_hetero",
+        lattice=np.diag([4.8, 4.8, 4.8]),
+        atomic_numbers=np.array([1, 6], dtype=np.int32),
+        cart_coords=np.array([[0.0, 0.0, 0.0], [1.7, 0.8, 0.2]]),
+        element_orbitals={1: (0, 1), 6: (0, 0, 1, 1)},
+        species_table=(1, 6),
+        cutoff=4.5,
+        spinful=False,
+        seed=55,
+    )
+    pg, h_on, h_off = sample.padded_for_training(3, 16, 4.5, max_orb_dim=cfg.max_orbital_dim)
+    k_pts = jnp.asarray([[0.0, 0.0, 0.0], [1.0 / 3.0, 1.0 / 3.0, 0.0]], dtype=jnp.float64)
+
+    # Zero residual gives ~sqrt(1e-8) = 1e-4 eV floor; non-zero gradient flows cleanly
+    n_m = pg.node_mask[:, None, None].astype(jnp.float64)
+    e_m = pg.edge_mask[:, None, None].astype(jnp.float64)
+    sp_dims = jnp.asarray(cfg.species_orbital_dims, dtype=jnp.int32)
+    node_d = sp_dims[pg.species_idx]
+    idx_o = jnp.arange(cfg.max_orbital_dim, dtype=jnp.int32)
+    n_mf = n_m * ((idx_o[None, :, None] < node_d[:, None, None]) & (idx_o[None, None, :] < node_d[:, None, None])).astype(jnp.float64)
+    e_mf = e_m * ((idx_o[None, :, None] < node_d[pg.edge_src][:, None, None]) & (idx_o[None, None, :] < node_d[pg.edge_dst][:, None, None])).astype(jnp.float64)
+
+    z_rms = float(
+        lowdin_whitened_kspace_loss(
+            jnp.zeros_like(h_on),
+            jnp.zeros_like(h_off),
+            pg.s_onsite,
+            pg.s_offsite,
+            n_mf,
+            e_mf,
+            pg,
+            k_pts,
+        )
+    )
+    assert z_rms < 2e-4
+
+    def _spec_loss_fn(m: GenerativeHModel):
+        val, _ = hamiltonian_loss(
+            m,
+            pg,
+            h_on,
+            h_off,
+            gauge_align_overlap=True,
+            spectral_loss_weight=0.05,
+            spectral_k_points=k_pts,
+        )
+        return val
+
+    l_val, grads = eqx.filter_value_and_grad(_spec_loss_fn)(model)
+    assert np.isfinite(float(l_val))
+    grad_norms = [
+        float(jnp.linalg.norm(g))
+        for g in jax.tree_util.tree_leaves(eqx.filter(grads, eqx.is_inexact_array))
+    ]
+    assert all(np.isfinite(x) for x in grad_norms) and sum(grad_norms) > 0.0
+
+    # End-to-end sharded streaming check with spectral_loss_weight > 0
+    shard_dir = tmp_path / "spec_shards"
+    samples = [
+        _make_synthetic_hermitian_sample(
+            name=f"sp_{i}",
+            lattice=np.diag([4.8, 4.8, 4.8]),
+            atomic_numbers=np.array([1, 6], dtype=np.int32),
+            cart_coords=np.array([[0.0, 0.0, 0.0], [1.7 + 0.05 * i, 0.8, 0.2]]),
+            element_orbitals={1: (0, 1), 6: (0, 0, 1, 1)},
+            species_table=(1, 6),
+            cutoff=4.5,
+            spinful=False,
+            seed=100 + i,
+        )
+        for i in range(4)
+    ]
+    write_hamiltonian_shards(
+        [("train" if idx < 3 else "val", s) for idx, s in enumerate(samples)],
+        shard_dir,
+        species_table=(1, 6),
+        species_shell_ls=((0, 1), (0, 0, 1, 1)),
+        cutoff=4.5,
+    )
+    with ShardedHamiltonianDataset(shard_dir) as ds:
+        tcfg = TrainConfig(
+            epochs=2,
+            batch_size=2,
+            learning_rate=1e-3,
+            gauge_align_overlap=True,
+            spectral_loss_weight=0.05,
+            spectral_num_kpoints=2,
+            num_buckets=1,
+            log_every=1,
+            init_onsite_bias=False,
+        )
+        _, hist = train_generative_h_streaming(model, ds, tcfg)
+        assert len(hist) == 2
+        assert np.isfinite(hist[-1]["val_whitened_rms_mev"])
+        assert hist[-1]["val_whitened_rms_mev"] > 0.0

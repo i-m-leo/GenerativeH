@@ -46,6 +46,10 @@ class TrainConfig:
     mae_loss_weight: float = 0.35
     onsite_loss_weight: float = 0.0
     soc_loss_weight: float = 0.0
+    spectral_loss_weight: float = 0.0
+    spectral_num_kpoints: int = 3
+    spectral_s_floor: float = 1.0e-4
+    spectral_s_cut: float = 1.0e-5
     gauge_align_overlap: bool = False
     scheduler: SchedulerMode = "cosine"
     lr_factor: float = 0.5
@@ -195,6 +199,82 @@ def optimal_overlap_gauge_shift(
     return (num / den).astype(r_dt)
 
 
+def lowdin_whitened_kspace_loss(
+    raw_on: Array,
+    raw_off: Array,
+    s_on: Array,
+    s_off: Array,
+    n_mask_full: Array,
+    e_mask_full: Array,
+    graph: PeriodicCrystalGraph,
+    k_points: Array,
+    *,
+    s_floor: float = 1.0e-4,
+    s_cut: float = 1.0e-5,
+) -> Array:
+    """Compute the Löwdin-whitened Bloch k-space RMS spectral residual (in eV).
+
+    Assembles `dH(k)` and `S(k)` on `k_points` of shape `(K, 3)`, forms the stop-gradient
+    orthogonalization operator `W(k) = S(k)^{-1/2}` on well-conditioned active subspaces
+    (`lambda > s_cut`, bounded by `s_floor`), and returns the mean Hoffman-Wielandt RMS bound
+    `mean_k sqrt(||W(k) dH(k) W(k)^dagger||_F^2 / M_active + eps)`.
+    """
+    r_dt = n_mask_full.dtype
+    c_dt = jnp.complex128 if r_dt == jnp.float64 else jnp.complex64
+    one = jnp.ones((), dtype=r_dt)
+
+    n_nodes, d_orb, _ = raw_on.shape
+    m_tot = n_nodes * d_orb
+    n_k = k_points.shape[0]
+
+    dh_on = (raw_on * n_mask_full).astype(c_dt)
+    dh_off = (raw_off * e_mask_full).astype(c_dt)
+    so_m = (s_on * n_mask_full).astype(c_dt)
+    sf_m = (s_off * e_mask_full).astype(c_dt)
+
+    active_flat = jnp.diagonal(n_mask_full, axis1=-2, axis2=-1).reshape((m_tot,)) > 0.5
+    m_act = jnp.maximum(jnp.sum(active_flat.astype(r_dt)), one)
+
+    shifts = graph.cell_shifts.astype(r_dt)
+    k_r = k_points.astype(r_dt)
+    angles = (2.0 * jnp.pi) * (k_r @ shifts.T)  # (K, E)
+    phases = (jnp.cos(angles) + 1.0j * jnp.sin(angles)).astype(c_dt)
+    phases = phases * graph.edge_mask[None, :].astype(r_dt)
+
+    idx_n = jnp.arange(n_nodes, dtype=jnp.int32)
+    src = graph.edge_src
+    dst = graph.edge_dst
+
+    def _assemble_bloch(on_blk: Array, off_blk: Array) -> Array:
+        blk = jnp.zeros((n_k, n_nodes, n_nodes, d_orb, d_orb), dtype=c_dt)
+        blk = blk.at[:, idx_n, idx_n, :, :].set(on_blk[None, :, :, :])
+        blk = blk.at[:, src, dst, :, :].add(phases[:, :, None, None] * off_blk[None, :, :, :])
+        mat = blk.transpose(0, 1, 3, 2, 4).reshape((n_k, m_tot, m_tot))
+        return 0.5 * (mat + jnp.conj(jnp.swapaxes(mat, -1, -2)))
+
+    dh_k = _assemble_bloch(dh_on, dh_off)
+    s_k = _assemble_bloch(so_m, sf_m)
+
+    # Set unit diagonal on inactive/padded orbital slots so `eigh(S(k))` stays strictly well-posed
+    inactive_diag = jnp.diag((~active_flat).astype(r_dt)).astype(c_dt)
+    s_k_reg = jax.lax.stop_gradient(s_k + inactive_diag[None, :, :])
+
+    s_vals, s_vecs = jnp.linalg.eigh(s_k_reg)
+    inv_sqrt = jnp.where(
+        s_vals > jnp.asarray(s_cut, dtype=r_dt),
+        jax.lax.rsqrt(jnp.maximum(s_vals, jnp.asarray(s_floor, dtype=r_dt))),
+        jnp.zeros_like(s_vals),
+    )
+    w_mat = jax.lax.stop_gradient(
+        jnp.einsum("kij,kj,klj->kil", s_vecs, inv_sqrt.astype(c_dt), jnp.conj(s_vecs))
+    )
+
+    dh_w = w_mat @ dh_k @ jnp.conj(jnp.swapaxes(w_mat, -1, -2))
+    frob2 = jnp.sum(jnp.real(dh_w * jnp.conj(dh_w)), axis=(-2, -1)) / m_act
+    rms_ev = jnp.sqrt(jnp.maximum(frob2, jnp.zeros_like(frob2)) + jnp.asarray(1.0e-8, dtype=r_dt))
+    return jnp.mean(rms_ev).astype(r_dt)
+
+
 def hamiltonian_loss(
     model: GenerativeHModel,
     graph: PeriodicCrystalGraph,
@@ -205,6 +285,10 @@ def hamiltonian_loss(
     onsite_loss_weight: float = 0.0,
     gauge_align_overlap: bool = False,
     soc_loss_weight: float = 0.0,
+    spectral_loss_weight: float = 0.0,
+    spectral_k_points: Array | None = None,
+    spectral_s_floor: float = 1.0e-4,
+    spectral_s_cut: float = 1.0e-5,
 ) -> tuple[Array, tuple[Array, Array]]:
     """Masked Huber + L1 Hamiltonian block loss over valid (non-padded) nodes and edges."""
     pred_on, pred_off = model(graph)
@@ -332,6 +416,26 @@ def hamiltonian_loss(
         soc_mae = (jnp.sum(soc_on * n_sp_m) + jnp.sum(soc_off * e_sp_m)) / soc_tot_m
         total_loss = total_loss + jnp.asarray(soc_loss_weight, dtype=r_dt) * soc_mae
 
+    if (
+        spectral_loss_weight > 0.0
+        and spectral_k_points is not None
+        and graph.s_onsite is not None
+        and graph.s_offsite is not None
+    ):
+        spec_rms = lowdin_whitened_kspace_loss(
+            raw_on,
+            raw_off,
+            graph.s_onsite.astype(pred_on.dtype),
+            graph.s_offsite.astype(pred_off.dtype),
+            n_mask_full,
+            e_mask_full,
+            graph,
+            spectral_k_points,
+            s_floor=spectral_s_floor,
+            s_cut=spectral_s_cut,
+        )
+        total_loss = total_loss + jnp.asarray(spectral_loss_weight, dtype=r_dt) * spec_rms
+
     return total_loss, (mae_on, mae_off)
 
 
@@ -346,10 +450,15 @@ def batched_hamiltonian_loss(
     onsite_loss_weight: float = 0.0,
     gauge_align_overlap: bool = False,
     soc_loss_weight: float = 0.0,
+    spectral_loss_weight: float = 0.0,
+    spectral_k_points: Array | None = None,
+    spectral_s_floor: float = 1.0e-4,
+    spectral_s_cut: float = 1.0e-5,
 ) -> tuple[Array, tuple[Array, Array]]:
     """Vectorized `jax.vmap` mini-batch loss normalized over valid (non-dummy) batch items."""
     losses, (maes_on, maes_off) = jax.vmap(
-        hamiltonian_loss, in_axes=(None, 0, 0, 0, None, None, None, None, None)
+        hamiltonian_loss,
+        in_axes=(None, 0, 0, 0, None, None, None, None, None, None, None, None, None),
     )(
         model,
         batched_graph,
@@ -360,6 +469,10 @@ def batched_hamiltonian_loss(
         onsite_loss_weight,
         gauge_align_overlap,
         soc_loss_weight,
+        spectral_loss_weight,
+        spectral_k_points,
+        spectral_s_floor,
+        spectral_s_cut,
     )
     w = sample_weights.astype(losses.dtype)
     denom = jnp.maximum(jnp.sum(w), jnp.ones((), dtype=losses.dtype))
@@ -1120,6 +1233,30 @@ def _run_streaming_phase(
     )
     opt_state = optimizer.init(eqx.filter(model, eqx.is_inexact_array))
 
+    use_spectral = float(train_cfg.spectral_loss_weight) > 0.0
+    n_spec_k = max(1, int(train_cfg.spectral_num_kpoints))
+    _hs_k_pool = np.array(
+        [
+            [0.5, 0.0, 0.0],
+            [1.0 / 3.0, 1.0 / 3.0, 0.0],
+            [0.5, 0.0, 0.5],
+            [0.5, 0.5, 0.5],
+            [0.0, 0.0, 0.5],
+            [1.0 / 3.0, 1.0 / 3.0, 0.5],
+            [0.5, 0.5, 0.0],
+        ],
+        dtype=np.float64,
+    )
+    val_spec_k_jax = jnp.asarray(
+        [
+            [0.0, 0.0, 0.0],
+            [0.5, 0.0, 0.0],
+            [1.0 / 3.0, 1.0 / 3.0, 0.0],
+            [0.5, 0.5, 0.5],
+        ],
+        dtype=m_dtype,
+    )
+
     @eqx.filter_jit
     def _micro_grad_fn(
         m: GenerativeHModel,
@@ -1127,6 +1264,7 @@ def _run_streaming_phase(
         b_yon: Array,
         b_yoff: Array,
         b_weights: Array,
+        k_pts: Array | None,
     ):
         (loss_val, (mae_on, mae_off)), grads = eqx.filter_value_and_grad(
             batched_hamiltonian_loss, has_aux=True
@@ -1141,8 +1279,65 @@ def _run_streaming_phase(
             train_cfg.onsite_loss_weight,
             train_cfg.gauge_align_overlap,
             train_cfg.soc_loss_weight,
+            train_cfg.spectral_loss_weight if use_spectral else 0.0,
+            k_pts if use_spectral else None,
+            train_cfg.spectral_s_floor,
+            train_cfg.spectral_s_cut,
         )
         return loss_val, mae_on, mae_off, grads
+
+    @eqx.filter_jit
+    def _eval_whitened_rms_single(
+        m: GenerativeHModel,
+        g: PeriodicCrystalGraph,
+        y_on: Array,
+        y_off: Array,
+    ) -> Array:
+        pred_on, pred_off = m(g)
+        r_dt = jnp.real(pred_on).dtype
+        n_m = g.node_mask[:, None, None].astype(r_dt)
+        e_m = g.edge_mask[:, None, None].astype(r_dt)
+        if m.config.is_heterogeneous_basis:
+            d_max = m.config.max_orbital_dim
+            sp_dims = jnp.asarray(m.config.species_orbital_dims, dtype=jnp.int32)
+            node_d = sp_dims[g.species_idx]
+            idx_orb = jnp.arange(d_max, dtype=jnp.int32)
+            on_orb = (idx_orb[None, :, None] < node_d[:, None, None]) & (
+                idx_orb[None, None, :] < node_d[:, None, None]
+            )
+            off_orb = (idx_orb[None, :, None] < node_d[g.edge_src][:, None, None]) & (
+                idx_orb[None, None, :] < node_d[g.edge_dst][:, None, None]
+            )
+            n_mf = n_m * on_orb.astype(r_dt)
+            e_mf = e_m * off_orb.astype(r_dt)
+        else:
+            n_mf = jnp.broadcast_to(n_m, pred_on.shape)
+            e_mf = jnp.broadcast_to(e_m, pred_off.shape)
+        raw_on = pred_on - y_on
+        raw_off = pred_off - y_off
+        if train_cfg.gauge_align_overlap and g.s_onsite is not None and g.s_offsite is not None:
+            c_sh = optimal_overlap_gauge_shift(
+                raw_on,
+                raw_off,
+                g.s_onsite.astype(pred_on.dtype),
+                g.s_offsite.astype(pred_off.dtype),
+                n_mf,
+                e_mf,
+            )
+            raw_on = raw_on - c_sh.astype(pred_on.dtype) * g.s_onsite.astype(pred_on.dtype)
+            raw_off = raw_off - c_sh.astype(pred_off.dtype) * g.s_offsite.astype(pred_off.dtype)
+        return lowdin_whitened_kspace_loss(
+            raw_on,
+            raw_off,
+            g.s_onsite.astype(pred_on.dtype),
+            g.s_offsite.astype(pred_off.dtype),
+            n_mf,
+            e_mf,
+            g,
+            val_spec_k_jax,
+            s_floor=train_cfg.spectral_s_floor,
+            s_cut=train_cfg.spectral_s_cut,
+        )
 
     @eqx.filter_jit
     def _apply_grads(m: GenerativeHModel, state: optax.OptState, grads):
@@ -1206,7 +1401,7 @@ def _run_streaming_phase(
 
     eval_indices = val_indices if val_indices else train_indices[: min(len(train_indices), 64)]
     cached_val_samples = [dataset.load_sample(i, dtype=m_dtype) for i in eval_indices]
-    cached_padded_val = [
+    cached_val_padded_triples = [
         s.padded_for_training(
             *select_shape_bucket(buckets, s.h_onsite.shape[0], s.h_offsite.shape[0]),
             cutoff,
@@ -1216,29 +1411,43 @@ def _run_streaming_phase(
             max_k=bucket_max_k.get(
                 select_shape_bucket(buckets, s.h_onsite.shape[0], s.h_offsite.shape[0])
             ),
-        )[0]
+        )
         for s in cached_val_samples
     ]
+    cached_padded_val = [t[0] for t in cached_val_padded_triples]
 
-    def _evaluate_streaming(m: GenerativeHModel) -> EvaluationMetrics:
-        return evaluate_samples(
+    def _evaluate_streaming(m: GenerativeHModel) -> tuple[EvaluationMetrics, float]:
+        ev_m = evaluate_samples(
             m,
             cached_val_samples,
             jit_eval_fn=_eval_forward,
             padded_graphs=cached_padded_val,
             gauge_align_overlap=train_cfg.gauge_align_overlap,
         )
+        if not use_spectral:
+            return ev_m, 0.0
+        rms_vals = [
+            float(_eval_whitened_rms_single(m, pg, pyon, pyoff)) * 1e3
+            for pg, pyon, pyoff in cached_val_padded_triples
+        ]
+        return ev_m, float(np.mean(rms_vals)) if rms_vals else 0.0
 
+    spec_msg = (
+        f" | spectral_w={train_cfg.spectral_loss_weight:g} (K={n_spec_k}, s_floor={train_cfg.spectral_s_floor:.0e})"
+        if use_spectral
+        else ""
+    )
     print(
         f"[Streaming {phase_label}] dtype={m_dtype} | train={len(train_indices)} | "
         f"val={len(eval_indices)} | buckets={len(bucket_index_groups)} | "
-        f"batch<={req_batch_size} | grad_accum={accum_steps} | "
+        f"batch<={req_batch_size} | grad_accum={accum_steps}{spec_msg} | "
         + ", ".join(f"(N<={bn}, E<={be})" for bn, be in sorted(bucket_index_groups.keys())),
         flush=True,
     )
 
     rng = np.random.default_rng(train_cfg.seed)
     best_model = model
+    best_val_score = float("inf")
     best_val_mae = float("inf")
     opt_step_count = 0
     history: list[dict[str, float]] = []
@@ -1324,7 +1533,18 @@ def _run_streaming_phase(
                 g_np, hon_np, hoff_np, w_np, real_count = item
                 b_g, b_yon, b_yoff, b_w = _batch_np_to_jax(g_np, hon_np, hoff_np, w_np)
 
-                l_val, m_on, m_off, grads = _micro_grad_fn(model, b_g, b_yon, b_yoff, b_w)
+                if use_spectral:
+                    k_rows = [np.zeros((3,), dtype=np.float64)]
+                    for _ in range(n_spec_k - 1):
+                        if float(rng.random()) < 0.5:
+                            k_rows.append(_hs_k_pool[int(rng.integers(0, len(_hs_k_pool)))])
+                        else:
+                            k_rows.append(rng.random(3))
+                    k_pts_j: Array | None = jnp.asarray(np.stack(k_rows, axis=0), dtype=m_dtype)
+                else:
+                    k_pts_j = None
+
+                l_val, m_on, m_off, grads = _micro_grad_fn(model, b_g, b_yon, b_yoff, b_w, k_pts_j)
                 w_f = float(real_count)
                 w_arr = jnp.asarray(w_f, dtype=jnp.float32)
                 ep_loss_sum = ep_loss_sum + l_val.astype(jnp.float32) * w_arr
@@ -1367,8 +1587,15 @@ def _run_streaming_phase(
             opt_step_count += 1
 
         if epoch == 1 or epoch % train_cfg.log_every == 0 or epoch == epochs:
-            val_metrics = _evaluate_streaming(model)
-            if val_metrics.overall_mae_mev < best_val_mae:
+            val_metrics, val_whiten_rms_mev = _evaluate_streaming(model)
+            val_score = (
+                val_metrics.overall_mae_mev
+                + float(train_cfg.spectral_loss_weight) * val_whiten_rms_mev
+                if use_spectral
+                else val_metrics.overall_mae_mev
+            )
+            if val_score < best_val_score:
+                best_val_score = val_score
                 best_val_mae = val_metrics.overall_mae_mev
                 best_model = model
                 if ckpt_path is not None:
@@ -1385,9 +1612,15 @@ def _run_streaming_phase(
                 "val_onsite_mae_mev": val_metrics.onsite_mae_mev,
                 "val_offsite_mae_mev": val_metrics.offsite_mae_mev,
                 "val_max_error_mev": val_metrics.max_error_mev,
+                "val_whitened_rms_mev": val_whiten_rms_mev,
                 "elapsed_sec": time.time() - t_start,
             }
             history.append(rec)
+            spec_log = (
+                f" | val_spec_RMS={val_whiten_rms_mev:.1f} meV"
+                if use_spectral
+                else ""
+            )
             print(
                 f"[{phase_label} {epoch:03d}/{epochs:03d}] "
                 f"lr={rec['lr']:.2e} | "
@@ -1395,7 +1628,7 @@ def _run_streaming_phase(
                 f"train_off={rec['train_offsite_mae_mev']:.3f} meV | "
                 f"val_MAE={rec['val_overall_mae_mev']:.3f} meV "
                 f"(on={rec['val_onsite_mae_mev']:.3f}, off={rec['val_offsite_mae_mev']:.3f}, "
-                f"best={best_val_mae:.3f}) [{rec['elapsed_sec']:.1f}s]",
+                f"best={best_val_mae:.3f}){spec_log} [{rec['elapsed_sec']:.1f}s]",
                 flush=True,
             )
 

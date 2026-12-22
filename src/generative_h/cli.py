@@ -207,6 +207,24 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Additional scale-balanced weight on l_s=1 SOC channels when spinful_soc=True.",
     )
     parser.add_argument(
+        "--spectral-loss-weight",
+        type=float,
+        default=0.0,
+        help="Weight on Löwdin-whitened Bloch k-space RMS spectral residual (suppresses ill-conditioned ghost states).",
+    )
+    parser.add_argument(
+        "--spectral-num-kpoints",
+        type=int,
+        default=3,
+        help="Number of k-points per step for Löwdin-whitened k-space loss (default: 3, always includes Gamma).",
+    )
+    parser.add_argument(
+        "--spectral-s-floor",
+        type=float,
+        default=1.0e-4,
+        help="Minimum overlap eigenvalue floor in S(k)^{-1/2} whitening (default: 1e-4).",
+    )
+    parser.add_argument(
         "--grad-accum-steps",
         type=int,
         default=1,
@@ -443,6 +461,9 @@ def main(argv: list[str] | None = None) -> dict:
         mae_loss_weight=args.mae_loss_weight,
         onsite_loss_weight=args.onsite_loss_weight,
         soc_loss_weight=args.soc_loss_weight,
+        spectral_loss_weight=args.spectral_loss_weight,
+        spectral_num_kpoints=args.spectral_num_kpoints,
+        spectral_s_floor=args.spectral_s_floor,
         gauge_align_overlap=args.gauge_align_overlap,
         scheduler=args.scheduler,
         lr_factor=args.lr_factor,
