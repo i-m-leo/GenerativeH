@@ -132,6 +132,8 @@ class CompiledOrbitalBasisTable(eqx.Module):
     orb_shell_idx: Array  # (N_sp, D_orb) int32
     orb_ylm_idx: Array  # (N_sp, D_orb) int32
     orb_valid_mask: Array  # (N_sp, D_orb) float64
+    dr_by_sp: Array | None = None  # (N_sp,) float64 uniform radial step when available
+    is_uniform_grid: bool = eqx.field(static=True, default=False)
 
 
 class PeriodicOTFContext(eqx.Module):
@@ -325,9 +327,17 @@ class RunSharedCache:
                 r_sr = r_u[:sr_cut]
                 w_sr = (r_sr**2) * v_sr[:sr_cut] * rab_u[:sr_cut]
                 gv_nz = uniq_g[nz_idx]
-                gr = gv_nz[:, None] * r_sr[None, :]
-                sinc = np.where(gr > 1e-30, np.sin(gr) / np.maximum(gr, 1e-30), 1.0)
-                sr_part = (4.0 * math.pi / omega) * (sinc @ w_sr)
+                # Chunked GPU-accelerated spherical Bessel j0 transform
+                gv_j = jnp.asarray(gv_nz, dtype=jnp.float64)
+                r_j = jnp.asarray(r_sr, dtype=jnp.float64)
+                w_j = jnp.asarray(w_sr, dtype=jnp.float64)
+                chunk_g = 4096
+                sr_chunks = []
+                for g0 in range(0, len(gv_nz), chunk_g):
+                    gr_c = gv_j[g0 : g0 + chunk_g, None] * r_j[None, :]
+                    sinc_c = jnp.where(gr_c > 1e-30, jnp.sin(gr_c) / jnp.maximum(gr_c, 1e-30), 1.0)
+                    sr_chunks.append(np.asarray((4.0 * math.pi / omega) * (sinc_c @ w_j)))
+                sr_part = np.concatenate(sr_chunks, axis=0)
                 lr_part = -(4.0 * math.pi * zv / (omega * gv_nz * gv_nz)) * np.exp(
                     -(gv_nz * gv_nz) / (4.0 * alpha_ew * alpha_ew)
                 )
@@ -405,11 +415,22 @@ def compile_orbital_basis_table(
     ylm_idx_arr = np.zeros((n_sp, d_orb), dtype=np.int32)
     valid_arr = np.zeros((n_sp, d_orb), dtype=np.float64)
 
+    dr_arr = np.zeros((n_sp,), dtype=np.float64)
+    all_uniform = True
     for sp_i, z in enumerate(sp_tuple):
         bas = basis_map[z]
         rcut_arr[sp_i] = bas.rcut_bohr
         n_k = len(bas.r_grid_bohr)
         knots_arr[sp_i, :n_k] = bas.r_grid_bohr
+        if n_k >= 2 and abs(float(bas.r_grid_bohr[0])) < 1e-12:
+            diffs = np.diff(bas.r_grid_bohr)
+            dr0 = float(diffs[0])
+            if dr0 > 0.0 and float(np.max(np.abs(diffs - dr0))) < 1e-9 * dr0:
+                dr_arr[sp_i] = dr0
+            else:
+                all_uniform = False
+        else:
+            all_uniform = False
         if n_k < max_knots:
             knots_arr[sp_i, n_k:] = bas.r_grid_bohr[-1]
         n_int_arr[sp_i] = n_k - 1
@@ -438,28 +459,78 @@ def compile_orbital_basis_table(
         orb_shell_idx=jnp.asarray(sh_idx_arr),
         orb_ylm_idx=jnp.asarray(ylm_idx_arr),
         orb_valid_mask=jnp.asarray(valid_arr),
+        dr_by_sp=jnp.asarray(dr_arr) if all_uniform else None,
+        is_uniform_grid=all_uniform,
     )
 
 
 def real_ylm_quantum_jax(lmax: int, r_vec: Array) -> Array:
-    """Pure-JAX orthonormal real spherical harmonics matching `real_ylm_quantum` to `< 1e-15`."""
-    if lmax not in _YLM_ALPHA_CACHE:
-        _ = real_ylm_quantum(lmax, np.array([[0.0, 0.0, 1.0]], dtype=np.float64))
+    """Pure-JAX orthonormal real spherical harmonics matching `real_ylm_quantum` to `< 1e-15`.
 
+    Uses register-resident closed-form polynomials for `l <= 3` (`s, p, d, f`) and falls back to
+    CG recursion for higher angular momenta `l >= 4`.
+    """
     r2 = jnp.sum(r_vec * r_vec, axis=-1, keepdims=True)
     z_hat = jnp.array([0.0, 0.0, 1.0], dtype=r_vec.dtype)
     safe_r = jnp.where(r2 > 1e-24, r_vec, z_hat)
     r_hat = safe_r / jnp.sqrt(jnp.sum(safe_r * safe_r, axis=-1, keepdims=True))
+    x, y, z = r_hat[..., 0], r_hat[..., 1], r_hat[..., 2]
 
-    y0 = jnp.full((*r_vec.shape[:-1], 1), 1.0 / math.sqrt(4.0 * math.pi), dtype=r_vec.dtype)
+    c0 = 0.5 / math.sqrt(math.pi)
+    y0 = jnp.full((*r_vec.shape[:-1], 1), c0, dtype=r_vec.dtype)
     if lmax == 0:
         return y0
 
-    c_mat = jnp.asarray(PHYS_TO_E3NN, dtype=r_vec.dtype)
-    y1 = (r_hat @ c_mat.T) * _YLM_ALPHA_CACHE[1]
-    blocks = [y0, y1]
-    y_prev = y1
-    for deg in range(2, lmax + 1):
+    c1 = 0.5 * math.sqrt(3.0 / math.pi)
+    y1 = jnp.stack([c1 * y, c1 * z, c1 * x], axis=-1)
+    if lmax == 1:
+        return jnp.concatenate([y0, y1], axis=-1)
+
+    x2 = x * x
+    y2_sq = y * y
+    z2 = z * z
+    c2_0 = 0.25 * math.sqrt(5.0 / math.pi)
+    c2_1 = 0.5 * math.sqrt(15.0 / math.pi)
+    c2_2 = 0.25 * math.sqrt(15.0 / math.pi)
+    y2 = jnp.stack(
+        [
+            c2_1 * x * y,
+            c2_1 * y * z,
+            c2_0 * (2.0 * z2 - x2 - y2_sq),
+            c2_1 * x * z,
+            c2_2 * (x2 - y2_sq),
+        ],
+        axis=-1,
+    )
+    if lmax == 2:
+        return jnp.concatenate([y0, y1, y2], axis=-1)
+
+    c3_m3 = 0.25 * math.sqrt(35.0 / (2.0 * math.pi))
+    c3_m2 = 0.5 * math.sqrt(105.0 / math.pi)
+    c3_m1 = 0.25 * math.sqrt(21.0 / (2.0 * math.pi))
+    c3_0 = 0.25 * math.sqrt(7.0 / math.pi)
+    c3_p2 = 0.25 * math.sqrt(105.0 / math.pi)
+    z4_xy = 4.0 * z2 - x2 - y2_sq
+    y3 = jnp.stack(
+        [
+            c3_m3 * y * (3.0 * x2 - y2_sq),
+            c3_m2 * x * y * z,
+            c3_m1 * y * z4_xy,
+            c3_0 * z * (2.0 * z2 - 3.0 * x2 - 3.0 * y2_sq),
+            c3_m1 * x * z4_xy,
+            c3_p2 * z * (x2 - y2_sq),
+            c3_m3 * x * (x2 - 3.0 * y2_sq),
+        ],
+        axis=-1,
+    )
+    if lmax == 3:
+        return jnp.concatenate([y0, y1, y2, y3], axis=-1)
+
+    if lmax not in _YLM_ALPHA_CACHE:
+        _ = real_ylm_quantum(lmax, np.array([[0.0, 0.0, 1.0]], dtype=np.float64))
+    blocks = [y0, y1, y2, y3]
+    y_prev = y3
+    for deg in range(4, lmax + 1):
         cg = jnp.asarray(_get_cg_step(deg), dtype=r_vec.dtype)
         y_curr = _YLM_ALPHA_CACHE[deg] * jnp.einsum("...i,...a,iam->...m", y_prev, y1, cg)
         blocks.append(y_curr)
@@ -482,6 +553,7 @@ def evaluate_nao_orbitals_otf_jax(
     rcut = basis_table.rcut_by_sp[sp_idx][:, None]
     inside = (r < rcut) & img_valid[:, None] & (point_mask[None, :] > 0.5)
     ylm_all = real_ylm_quantum_jax(basis_table.lmax, disp_bohr)  # (M_pad, K_pad, (L+1)^2)
+    use_uniform = bool(basis_table.is_uniform_grid and basis_table.dr_by_sp is not None)
 
     def _eval_single_image(
         r_k: Array,
@@ -489,10 +561,16 @@ def evaluate_nao_orbitals_otf_jax(
         ylm_k: Array,
         sp: Array,
     ) -> Array:
-        knots = basis_table.knots_by_sp[sp]
         n_int = basis_table.n_intervals_by_sp[sp]
-        idx = jnp.clip(jnp.searchsorted(knots, r_k, side="right") - 1, 0, n_int - 1)
-        dx = r_k - knots[idx]
+        if use_uniform:
+            assert basis_table.dr_by_sp is not None
+            dr = basis_table.dr_by_sp[sp]
+            idx = jnp.clip(jnp.floor(r_k / dr).astype(jnp.int32), 0, n_int - 1)
+            dx = r_k - idx.astype(r_k.dtype) * dr
+        else:
+            knots = basis_table.knots_by_sp[sp]
+            idx = jnp.clip(jnp.searchsorted(knots, r_k, side="right") - 1, 0, n_int - 1)
+            dx = r_k - knots[idx]
         c_sp = jnp.take(basis_table.spline_c_by_sp[sp], idx, axis=-1)  # (MaxShells, 4, K_pad)
         poly = (
             (c_sp[:, 0, :] * dx[None, :] + c_sp[:, 1, :]) * dx[None, :] + c_sp[:, 2, :]
@@ -873,22 +951,30 @@ def compute_vloc_and_nlcc_from_shared_fft(
     g_cart, sph_mask, g_cart_masked, coulomb_kernel, form_3d_by_z, form_core_3d_by_z = (
         cache._get_iso_lattice_fft_constants_with_nlcc(lat_bohr, grid_shape, upf_map, uniq_z)
     )
-    vloc_g_tot = np.zeros((n1, n2, n3), dtype=np.complex128)
+    g_cart_j = jnp.asarray(g_cart, dtype=jnp.float64)
+    sph_mask_j = jnp.asarray(sph_mask)
+    vloc_g_tot = jnp.zeros((n1, n2, n3), dtype=jnp.complex128)
     has_any_nlcc = len(form_core_3d_by_z) > 0
-    rho_core_g_tot = np.zeros((n1, n2, n3), dtype=np.complex128) if has_any_nlcc else None
+    rho_core_g_tot = jnp.zeros((n1, n2, n3), dtype=jnp.complex128) if has_any_nlcc else None
+    g_flat = g_cart_j.reshape(-1, 3)
+    n_g_tot = int(g_flat.shape[0])
     for z in uniq_z:
-        sf_z = np.zeros((n1, n2, n3), dtype=np.complex128)
-        for ia, za in enumerate(species_z):
-            if za == z:
-                sf_z += np.exp(-1.0j * (g_cart @ coords_bohr[ia]))
-        vloc_g_tot += form_3d_by_z[z] * sf_z
+        pos_z = jnp.asarray([coords_bohr[ia] for ia, za in enumerate(species_z) if za == z], dtype=jnp.float64)
+        # Chunked structure factor on device: sum_a exp(-i G . R_a) with bounded VRAM
+        n_at_z = int(pos_z.shape[0])
+        at_chunk = max(1, min(n_at_z, 32))
+        sf_flat = jnp.zeros((n_g_tot,), dtype=jnp.complex128)
+        for a0 in range(0, n_at_z, at_chunk):
+            sf_flat = sf_flat + jnp.sum(jnp.exp(-1.0j * (g_flat @ pos_z[a0 : a0 + at_chunk].T)), axis=-1)
+        sf_z = sf_flat.reshape(n1, n2, n3)
+        vloc_g_tot = vloc_g_tot + jnp.asarray(form_3d_by_z[z], dtype=jnp.float64) * sf_z
         if rho_core_g_tot is not None and z in form_core_3d_by_z:
-            rho_core_g_tot += form_core_3d_by_z[z] * sf_z
+            rho_core_g_tot = rho_core_g_tot + jnp.asarray(form_core_3d_by_z[z], dtype=jnp.float64) * sf_z
 
-    vloc_r = np.real(np.fft.ifftn(vloc_g_tot * sph_mask) * (n1 * n2 * n3))
+    vloc_r = np.asarray(jnp.real(jnp.fft.ifftn(vloc_g_tot * sph_mask_j) * float(n1 * n2 * n3)))
     if rho_core_g_tot is not None:
-        rho_core_r = np.maximum(
-            0.0, np.real(np.fft.ifftn(rho_core_g_tot * sph_mask) * (n1 * n2 * n3))
+        rho_core_r = np.asarray(
+            jnp.maximum(0.0, jnp.real(jnp.fft.ifftn(rho_core_g_tot * sph_mask_j) * float(n1 * n2 * n3)))
         )
     else:
         rho_core_r = None
@@ -908,6 +994,132 @@ def compute_vloc_full_from_shared_fft(
     return vloc_r, g_cart_masked, coulomb_kernel
 
 
+def _choose_otf_chunk_size(n_blocks: int, m_dim: int, max_chunk_bytes: int = 256 * 1024 * 1024) -> int:
+    """Choose static block-vmap chunk size saturating GPU SMs within a bounded temporary VRAM budget."""
+    bytes_per_blk = max(1, m_dim * m_dim * 8)
+    target = max(1, min(32, max_chunk_bytes // bytes_per_blk))
+    if n_blocks <= target:
+        return max(1, n_blocks)
+    # Prefer powers of 2 up to target for clean XLA vectorization
+    c = 1
+    while c * 2 <= target:
+        c *= 2
+    return c
+
+
+def _pad_blocks_to_chunks(
+    chunk_size: int,
+    blk_grid_idx: Array,
+    blk_point_mask: Array,
+    blk_img_centers_bohr: Array,
+    blk_img_sp_idx: Array,
+    blk_img_valid: Array,
+    blk_pair_is_onsite: Array,
+    blk_pair_is_offsite: Array,
+    blk_pair_idx: Array,
+    cached_phi_blocks: Array | None = None,
+) -> tuple[int, tuple[Array, ...], Array | None]:
+    """Pad leading block dimension to an exact multiple of `chunk_size` with zero-mask dummy blocks."""
+    n_b = int(blk_grid_idx.shape[0])
+    rem = (-n_b) % chunk_size
+    arrays = (
+        blk_grid_idx,
+        blk_point_mask,
+        blk_img_centers_bohr,
+        blk_img_sp_idx,
+        blk_img_valid,
+        blk_pair_is_onsite,
+        blk_pair_is_offsite,
+        blk_pair_idx,
+    )
+    if rem > 0:
+        padded = []
+        for arr in arrays:
+            pad_w = [(0, rem)] + [(0, 0)] * (arr.ndim - 1)
+            padded.append(jnp.pad(arr, pad_w, mode="constant", constant_values=0))
+        arrays = tuple(padded)
+        if cached_phi_blocks is not None:
+            pad_w = [(0, rem)] + [(0, 0)] * (cached_phi_blocks.ndim - 1)
+            cached_phi_blocks = jnp.pad(cached_phi_blocks, pad_w, mode="constant", constant_values=0.0)
+    n_chunks = (n_b + rem) // chunk_size
+    chunked = tuple(a.reshape((n_chunks, chunk_size, *a.shape[1:])) for a in arrays)
+    if cached_phi_blocks is not None:
+        cached_phi_blocks = cached_phi_blocks.reshape(
+            (n_chunks, chunk_size, *cached_phi_blocks.shape[1:])
+        )
+    return n_chunks, chunked, cached_phi_blocks
+
+
+def _eval_block_phi(
+    lattice_bohr: Array,
+    g_idx_b: Array,
+    pt_mask_b: Array,
+    centers_b: Array,
+    sp_b: Array,
+    valid_b: Array,
+    basis_table: CompiledOrbitalBasisTable,
+    grid_shape: tuple[int, int, int],
+) -> Array:
+    n1, n2, n3 = grid_shape
+    i1 = g_idx_b // (n2 * n3)
+    rem = g_idx_b % (n2 * n3)
+    i2 = rem // n3
+    i3 = rem % n3
+    frac_b = jnp.stack(
+        [
+            i1.astype(lattice_bohr.dtype) / float(n1),
+            i2.astype(lattice_bohr.dtype) / float(n2),
+            i3.astype(lattice_bohr.dtype) / float(n3),
+        ],
+        axis=-1,
+    )
+    pts_bohr = frac_b @ lattice_bohr
+    disp_b = pts_bohr[None, :, :] - centers_b[:, None, :]
+    return evaluate_nao_orbitals_otf_jax(disp_b, sp_b, valid_b, pt_mask_b, basis_table)
+
+
+@partial(jax.jit, static_argnames=("grid_shape",))
+def precompute_otf_phi_blocks_jax(
+    lattice_bohr: Array,
+    blk_grid_idx: Array,
+    blk_point_mask: Array,
+    blk_img_centers_bohr: Array,
+    blk_img_sp_idx: Array,
+    blk_img_valid: Array,
+    basis_table: CompiledOrbitalBasisTable,
+    grid_shape: tuple[int, int, int],
+) -> Array:
+    """Precompute all block orbital matrices `Phi` of shape `(B, M_pad * D_orb, K_pad)` once on device."""
+    n_b = int(blk_grid_idx.shape[0])
+    m_dim = int(blk_img_centers_bohr.shape[1]) * basis_table.d_orb
+    chunk_size = _choose_otf_chunk_size(n_b, m_dim)
+    rem = (-n_b) % chunk_size
+
+    def _pad_arr(a: Array) -> Array:
+        if rem == 0:
+            return a
+        return jnp.pad(a, [(0, rem)] + [(0, 0)] * (a.ndim - 1), mode="constant", constant_values=0)
+
+    n_chunks = (n_b + rem) // chunk_size
+    xs = tuple(
+        _pad_arr(a).reshape((n_chunks, chunk_size, *a.shape[1:]))
+        for a in (blk_grid_idx, blk_point_mask, blk_img_centers_bohr, blk_img_sp_idx, blk_img_valid)
+    )
+
+    def _chunk_phi(carry: None, x_c: tuple[Array, ...]) -> tuple[None, Array]:
+        g_c, pm_c, cen_c, sp_c, val_c = x_c
+        phi_c = jax.vmap(
+            lambda gi, pm, cn, sp, vl: _eval_block_phi(
+                lattice_bohr, gi, pm, cn, sp, vl, basis_table, grid_shape
+            )
+        )(g_c, pm_c, cen_c, sp_c, val_c)
+        return carry, phi_c
+
+    _, phi_chunks = jax.lax.scan(_chunk_phi, None, xs)
+    phi_all = phi_chunks.reshape((n_b + rem, *phi_chunks.shape[2:]))
+    return phi_all[:n_b]
+
+
 def evaluate_otf_grid_density_jax(
     rho_onsite: Array,
     rho_offsite: Array,
@@ -922,17 +1134,38 @@ def evaluate_otf_grid_density_jax(
     blk_pair_idx: Array,
     basis_table: CompiledOrbitalBasisTable,
     grid_shape: tuple[int, int, int],
+    *,
+    cached_phi_blocks: Array | None = None,
 ) -> Array:
-    """Compute 3D scalar electron density `n_full(r)` (`(N1, N2, N3)`) via checkpointed block `lax.scan`."""
+    """Compute 3D scalar electron density `n_full(r)` (`(N1, N2, N3)`) via batched block-vmap `lax.scan`."""
     n1, n2, n3 = grid_shape
     n_grid_tot = n1 * n2 * n3
     d_orb = basis_table.d_orb
+    n_nodes_pad = int(rho_onsite.shape[0])
+    n_edges_pad = int(rho_offsite.shape[0])
+    n_b = int(blk_grid_idx.shape[0])
+    m_pad = int(blk_img_centers_bohr.shape[1])
+    chunk_size = _choose_otf_chunk_size(n_b, m_pad * d_orb)
 
-    @partial(jax.checkpoint, policy=jax.checkpoint_policies.nothing_saveable)
-    def _block_density(
-        r_on: Array,
-        r_off: Array,
-        lat_b: Array,
+    # Zero-padded tables eliminate index-0 aliasing during forward gather
+    r_on_pad = jnp.concatenate([rho_onsite, jnp.zeros((1, d_orb, d_orb), dtype=rho_onsite.dtype)], axis=0)
+    r_off_pad = jnp.concatenate([rho_offsite, jnp.zeros((1, d_orb, d_orb), dtype=rho_offsite.dtype)], axis=0)
+    diag_idx = jnp.arange(m_pad, dtype=jnp.int32)
+
+    _, chunked, phi_chunked = _pad_blocks_to_chunks(
+        chunk_size,
+        blk_grid_idx,
+        blk_point_mask,
+        blk_img_centers_bohr,
+        blk_img_sp_idx,
+        blk_img_valid,
+        blk_pair_is_onsite,
+        blk_pair_is_offsite,
+        blk_pair_idx,
+        cached_phi_blocks=cached_phi_blocks,
+    )
+
+    def _single_block_density(
         g_idx_b: Array,
         pt_mask_b: Array,
         centers_b: Array,
@@ -941,52 +1174,40 @@ def evaluate_otf_grid_density_jax(
         is_on_b: Array,
         is_off_b: Array,
         p_idx_b: Array,
+        phi_override: Array | None,
     ) -> Array:
-        i1 = g_idx_b // (n2 * n3)
-        rem = g_idx_b % (n2 * n3)
-        i2 = rem // n3
-        i3 = rem % n3
-        frac_b = jnp.stack(
-            [
-                i1.astype(lat_b.dtype) / float(n1),
-                i2.astype(lat_b.dtype) / float(n2),
-                i3.astype(lat_b.dtype) / float(n3),
-            ],
-            axis=-1,
-        )
-        pts_bohr = frac_b @ lat_b
-        disp_b = pts_bohr[None, :, :] - centers_b[:, None, :]
+        if phi_override is None:
+            phi_b = _eval_block_phi(
+                lattice_bohr, g_idx_b, pt_mask_b, centers_b, sp_b, valid_b, basis_table, grid_shape
+            )
+        else:
+            phi_b = phi_override
 
-        phi_b = evaluate_nao_orbitals_otf_jax(disp_b, sp_b, valid_b, pt_mask_b, basis_table)
-
-        safe_on_idx = jnp.where(is_on_b, p_idx_b, 0)
-        safe_off_idx = jnp.where(is_off_b, p_idx_b, 0)
-        on_blk = jnp.where(is_on_b[:, :, None, None], r_on[safe_on_idx], 0.0)
-        off_blk = jnp.where(is_off_b[:, :, None, None], r_off[safe_off_idx], 0.0)
-        m_pad = centers_b.shape[0]
-        p_mat = (on_blk + off_blk).transpose(0, 2, 1, 3).reshape(m_pad * d_orb, m_pad * d_orb)
+        # Gather off-site pairs from zero-padded table and inject on-site blocks strictly on diagonal m1==m2
+        off_idx = jnp.where(is_off_b, p_idx_b, n_edges_pad)
+        p_4d = r_off_pad[off_idx]  # (M_pad, M_pad, D, D)
+        on_diag_mask = is_on_b[diag_idx, diag_idx]
+        on_diag_idx = jnp.where(on_diag_mask, p_idx_b[diag_idx, diag_idx], n_nodes_pad)
+        p_4d = p_4d.at[diag_idx, diag_idx].add(r_on_pad[on_diag_idx])
+        p_mat = p_4d.transpose(0, 2, 1, 3).reshape(m_pad * d_orb, m_pad * d_orb)
 
         return jnp.sum(phi_b * (p_mat @ phi_b), axis=0) * pt_mask_b
 
-    def _scan_body(carry: None, xs: tuple[Array, ...]) -> tuple[None, Array]:
-        n_b = _block_density(rho_onsite, rho_offsite, lattice_bohr, *xs)
-        return carry, n_b
+    if phi_chunked is None:
+        def _scan_body(carry: None, x_c: tuple[Array, ...]) -> tuple[None, Array]:
+            n_c = jax.vmap(lambda *args: _single_block_density(*args, None))(*x_c)
+            return carry, n_c
 
-    _, n_blocks = jax.lax.scan(
-        _scan_body,
-        None,
-        (
-            blk_grid_idx,
-            blk_point_mask,
-            blk_img_centers_bohr,
-            blk_img_sp_idx,
-            blk_img_valid,
-            blk_pair_is_onsite,
-            blk_pair_is_offsite,
-            blk_pair_idx,
-        ),
-    )
+        _, n_chunks = jax.lax.scan(_scan_body, None, chunked)
+    else:
+        def _scan_body_cached(carry: None, x_c: tuple[tuple[Array, ...], Array]) -> tuple[None, Array]:
+            blk_args, phi_c = x_c
+            n_c = jax.vmap(_single_block_density)(*blk_args, phi_c)
+            return carry, n_c
 
+        _, n_chunks = jax.lax.scan(_scan_body_cached, None, (chunked, phi_chunked))
+
+    n_blocks = n_chunks.reshape((-1, blk_grid_idx.shape[1]))[:n_b]
     n_full = (
         jnp.zeros((n_grid_tot,), dtype=rho_onsite.dtype)
         .at[blk_grid_idx.reshape(-1)]
@@ -994,6 +1215,121 @@ def evaluate_otf_grid_density_jax(
         .reshape(n1, n2, n3)
     )
     return n_full
+
+
+def _assemble_otf_fock_from_vks_jax(
+    v_ks_full_ev: Array,
+    lattice_bohr: Array,
+    blk_grid_idx: Array,
+    blk_point_mask: Array,
+    blk_img_centers_bohr: Array,
+    blk_img_sp_idx: Array,
+    blk_img_valid: Array,
+    blk_pair_is_onsite: Array,
+    blk_pair_is_offsite: Array,
+    blk_pair_idx: Array,
+    basis_table: CompiledOrbitalBasisTable,
+    n_nodes_pad: int,
+    n_edges_pad: int,
+    grid_shape: tuple[int, int, int],
+    *,
+    cached_phi_blocks: Array | None = None,
+) -> tuple[Array, Array]:
+    """Zero-contention analytical Fock projection `H_pot = sum_b Phi_b diag(V_KS) Phi_b^T`.
+
+    Eliminates GPU FP64 `atomicAdd` serialization on index 0 by:
+      1. Projecting on-site blocks strictly on the `m1 == m2` diagonal (`M_pad` entries vs `M_pad^2`),
+      2. Spreading masked-out dummy writes across 64/1024 private trash bins (zero cache-line contention),
+      3. Processing `chunk_size` blocks in parallel via `jax.vmap` inside `lax.scan`.
+    """
+    d_orb = basis_table.d_orb
+    n_b = int(blk_grid_idx.shape[0])
+    m_pad = int(blk_img_centers_bohr.shape[1])
+    chunk_size = _choose_otf_chunk_size(n_b, m_pad * d_orb)
+    v_flat = v_ks_full_ev.reshape(-1)
+    diag_idx = jnp.arange(m_pad, dtype=jnp.int32)
+
+    n_on_trash = 64
+    n_off_trash = 1024
+    on_trash_idx = n_nodes_pad + (jnp.arange(m_pad, dtype=jnp.int32) & (n_on_trash - 1))
+    m1_g = jnp.arange(m_pad, dtype=jnp.int32)[:, None]
+    m2_g = jnp.arange(m_pad, dtype=jnp.int32)[None, :]
+    off_trash_idx = n_edges_pad + (((m1_g * 31) + (m2_g * 17)) & (n_off_trash - 1))
+
+    _, chunked, phi_chunked = _pad_blocks_to_chunks(
+        chunk_size,
+        blk_grid_idx,
+        blk_point_mask,
+        blk_img_centers_bohr,
+        blk_img_sp_idx,
+        blk_img_valid,
+        blk_pair_is_onsite,
+        blk_pair_is_offsite,
+        blk_pair_idx,
+        cached_phi_blocks=cached_phi_blocks,
+    )
+
+    def _single_block_h(
+        g_idx_b: Array,
+        pt_mask_b: Array,
+        centers_b: Array,
+        sp_b: Array,
+        valid_b: Array,
+        is_on_b: Array,
+        is_off_b: Array,
+        p_idx_b: Array,
+        phi_override: Array | None,
+    ) -> tuple[Array, Array, Array, Array]:
+        if phi_override is None:
+            phi_b = _eval_block_phi(
+                lattice_bohr, g_idx_b, pt_mask_b, centers_b, sp_b, valid_b, basis_table, grid_shape
+            )
+        else:
+            phi_b = phi_override
+
+        v_b = v_flat[g_idx_b] * pt_mask_b  # (K_pad,)
+        wphi_b = phi_b * v_b[None, :]  # (M*D, K_pad)
+        # Single batched FP64 GEMM per block: (M*D, K) @ (K, M*D) -> (M, D, M, D)
+        h_mat = (wphi_b @ phi_b.T).reshape(m_pad, d_orb, m_pad, d_orb).transpose(0, 2, 1, 3)
+
+        # On-site diagonal only (M_pad, D, D)
+        on_mask_d = is_on_b[diag_idx, diag_idx]
+        h_on_b = jnp.where(on_mask_d[:, None, None], h_mat[diag_idx, diag_idx], 0.0)
+        idx_on_b = jnp.where(on_mask_d, p_idx_b[diag_idx, diag_idx], on_trash_idx)
+
+        # Off-site valid pairs (M_pad, M_pad, D, D) with conflict-free trash bins
+        h_off_b = jnp.where(is_off_b[:, :, None, None], h_mat, 0.0)
+        idx_off_b = jnp.where(is_off_b, p_idx_b, off_trash_idx)
+        return h_on_b, idx_on_b, h_off_b, idx_off_b
+
+    init_on = jnp.zeros((n_nodes_pad + n_on_trash, d_orb, d_orb), dtype=v_ks_full_ev.dtype)
+    init_off = jnp.zeros((n_edges_pad + n_off_trash, d_orb, d_orb), dtype=v_ks_full_ev.dtype)
+
+    if phi_chunked is None:
+        def _scan_fock(carry: tuple[Array, Array], x_c: tuple[Array, ...]) -> tuple[tuple[Array, Array], None]:
+            acc_on, acc_off = carry
+            h_on_c, idx_on_c, h_off_c, idx_off_c = jax.vmap(
+                lambda *args: _single_block_h(*args, None)
+            )(*x_c)
+            acc_on = acc_on.at[idx_on_c.reshape(-1)].add(h_on_c.reshape(-1, d_orb, d_orb))
+            acc_off = acc_off.at[idx_off_c.reshape(-1)].add(h_off_c.reshape(-1, d_orb, d_orb))
+            return (acc_on, acc_off), None
+
+        (tot_on, tot_off), _ = jax.lax.scan(_scan_fock, (init_on, init_off), chunked)
+    else:
+        def _scan_fock_cached(
+            carry: tuple[Array, Array], x_c: tuple[tuple[Array, ...], Array]
+        ) -> tuple[tuple[Array, Array], None]:
+            acc_on, acc_off = carry
+            blk_args, phi_c = x_c
+            h_on_c, idx_on_c, h_off_c, idx_off_c = jax.vmap(_single_block_h)(*blk_args, phi_c)
+            acc_on = acc_on.at[idx_on_c.reshape(-1)].add(h_on_c.reshape(-1, d_orb, d_orb))
+            acc_off = acc_off.at[idx_off_c.reshape(-1)].add(h_off_c.reshape(-1, d_orb, d_orb))
+            return (acc_on, acc_off), None
+
+        (tot_on, tot_off), _ = jax.lax.scan(_scan_fock_cached, (init_on, init_off), (chunked, phi_chunked))
+
+    return tot_on[:n_nodes_pad], tot_off[:n_edges_pad]
 
 
 def ks_hartree_and_xc_ev(
@@ -1117,6 +1453,32 @@ def ks_electronic_energy_otf_core(
 _OTF_VAL_AND_GRAD = jax.value_and_grad(ks_electronic_energy_otf_core, argnums=0)
 
 
+def _pot_energy_total_ev(
+    n_full: Array,
+    vloc_full_ha: Array,
+    g_cart_masked: Array,
+    coulomb_kernel: Array,
+    omega_bohr3: Array,
+    dv_bohr3: Array,
+    xc_functional: XCFunctionalName,
+    rho_core_full: Array | None,
+) -> Array:
+    e_loc, e_h, e_xc = ks_grid_potential_terms_ev(
+        n_full,
+        vloc_full_ha,
+        g_cart_masked,
+        coulomb_kernel,
+        omega_bohr3,
+        dv_bohr3,
+        xc_functional,
+        rho_core_full=rho_core_full,
+    )
+    return e_loc + e_h + e_xc
+
+
+_POT_VAL_AND_GRAD = jax.value_and_grad(_pot_energy_total_ev, argnums=0)
+
+
 def evaluate_otf_energy_and_fock_tensors(
     rho_onsite: Array,
     rho_offsite: Array,
@@ -1144,17 +1506,15 @@ def evaluate_otf_energy_and_fock_tensors(
     grid_shape: tuple[int, int, int],
     xc_functional: XCFunctionalName = "PBE",
     rho_core_full: Array | None = None,
+    cached_phi_blocks: Array | None = None,
 ) -> tuple[Array, Array, Array]:
-    """Evaluate `(e_total_ev, h_ks_onsite_ev, h_ks_offsite_ev)` via block-wise OTF autodiff."""
+    """Evaluate `(e_total_ev, h_ks_onsite_ev, h_ks_offsite_ev)` via zero-contention analytical Fock projection."""
     validate_dft_backend_options("otf", xc_functional=xc_functional, dtype=rho_onsite.dtype)
-    e_elec_ev, (h_on_raw, h_off_raw) = _OTF_VAL_AND_GRAD(
-        (rho_onsite, rho_offsite),
+    e_1e_ev = jnp.sum(rho_onsite * h1e_onsite_ev) + jnp.sum(rho_offsite * h1e_offsite_ev)
+    n_full = evaluate_otf_grid_density_jax(
+        rho_onsite,
+        rho_offsite,
         lattice_bohr,
-        h1e_onsite_ev,
-        h1e_offsite_ev,
-        vloc_full_ha,
-        g_cart_masked,
-        coulomb_kernel,
         blk_grid_idx,
         blk_point_mask,
         blk_img_centers_bohr,
@@ -1164,18 +1524,44 @@ def evaluate_otf_energy_and_fock_tensors(
         blk_pair_is_offsite,
         blk_pair_idx,
         basis_table,
+        grid_shape,
+        cached_phi_blocks=cached_phi_blocks,
+    )
+    e_pot_ev, v_ks_full_ev = _POT_VAL_AND_GRAD(
+        n_full,
+        vloc_full_ha,
+        g_cart_masked,
+        coulomb_kernel,
         omega_bohr3,
         dv_bohr3,
-        grid_shape,
         xc_functional,
         rho_core_full,
     )
+    h_pot_on, h_pot_off = _assemble_otf_fock_from_vks_jax(
+        v_ks_full_ev,
+        lattice_bohr,
+        blk_grid_idx,
+        blk_point_mask,
+        blk_img_centers_bohr,
+        blk_img_sp_idx,
+        blk_img_valid,
+        blk_pair_is_onsite,
+        blk_pair_is_offsite,
+        blk_pair_idx,
+        basis_table,
+        int(rho_onsite.shape[0]),
+        int(rho_offsite.shape[0]),
+        grid_shape,
+        cached_phi_blocks=cached_phi_blocks,
+    )
+    h_on_raw = h1e_onsite_ev + h_pot_on
+    h_off_raw = h1e_offsite_ev + h_pot_off
     node_m = node_mask[:, None, None].astype(h_on_raw.dtype)
     edge_m = edge_mask[:, None, None].astype(h_off_raw.dtype)
     h_on = 0.5 * (h_on_raw + jnp.swapaxes(h_on_raw, -1, -2)) * node_m
     h_off_conj = jnp.swapaxes(h_off_raw[conj_edge_index], -1, -2)
     h_off = 0.5 * (h_off_raw + h_off_conj) * edge_m
-    return e_elec_ev + e_ewald_ev, h_on, h_off
+    return e_1e_ev + e_pot_ev + e_ewald_ev, h_on, h_off
 
 
 _JIT_OTF_FOCK_TENSORS = jax.jit(

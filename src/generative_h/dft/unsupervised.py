@@ -73,6 +73,12 @@ class UnsupervisedDFTConfig:
     target_mixing_mode: Literal["ema", "prediction_anchored"] = "ema"
     bootstrap_from_atomic_fock: bool = False
     bootstrap_epochs: int = 1
+    refresh_every_epochs: int = 1
+    residual_refresh_threshold_mev: float = 0.0
+    residual_skip_max_epochs: int = 4
+    cached_target_supervised_epochs: int = 0
+    target_cache_load_path: str | Path | None = None
+    target_cache_save_path: str | Path | None = None
     select_best_by: Literal["ortho_kspace", "scf_residual"] = "ortho_kspace"
     energy_gate_ev_per_atom: float = 2.0
     divergence_factor: float | None = None
@@ -106,6 +112,8 @@ class UnsupervisedEpochMetrics:
     ortho_kspace_mae_mev: float = 0.0
     scf_after_epoch: int | None = None
     is_bootstrap_epoch: bool = False
+    fock_refreshes: int = 0
+    fock_skips: int = 0
 
 
 def compute_label_free_species_onsite_init(

@@ -739,7 +739,7 @@ def relax_structure_jax(
         float(model.config.cutoff)
         if (cutoff_angstrom is None and model is not None)
         else (
-            recommended_cutoff_angstrom(basis_map, species=uniq_z)
+            recommended_cutoff_angstrom(basis_map, upf_map, species=uniq_z)
             if cutoff_angstrom is None
             else float(cutoff_angstrom)
         )
