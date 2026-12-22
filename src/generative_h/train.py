@@ -1157,7 +1157,10 @@ def load_model_checkpoint(
             f"eqx.tree_deserialise_leaves for legacy checkpoints."
         )
     cfg, saved_dt = _config_from_json_dict(json.loads(cfg_path.read_text(encoding="utf-8")))
-    skeleton = GenerativeHModel(cfg, dtype=saved_dt, key=jax.random.PRNGKey(0))
+    skeleton = eqx.filter_eval_shape(
+        lambda k: GenerativeHModel(cfg, dtype=saved_dt, key=k),
+        jax.random.PRNGKey(0),
+    )
     loaded = eqx.tree_deserialise_leaves(ckpt, skeleton)
     if dtype is not None and jnp.dtype(dtype) != saved_dt:
         loaded = cast_model_dtype(loaded, jnp.dtype(dtype))

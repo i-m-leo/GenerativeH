@@ -341,6 +341,15 @@ def _detect_basis_format(basis_dir: Path) -> str:
     )
 
 
+@eqx.filter_jit
+def _jit_forward_model(
+    model: GenerativeHModel,
+    graph: PeriodicCrystalGraph,
+) -> tuple[jnp.ndarray, jnp.ndarray]:
+    """Fused JIT forward pass for `GenerativeHModel` to avoid eager per-op GPU kernel launches."""
+    return model(graph)
+
+
 class HamiltonianPredictor:
     """Geometry-only crystal Hamiltonian predictor backed by a trained `GenerativeHModel`.
 
@@ -585,7 +594,7 @@ class HamiltonianPredictor:
             is_leaf=lambda x: x is None,
         )
 
-        pred_on_full, pred_off_full = self.model(graph_for_model)
+        pred_on_full, pred_off_full = _jit_forward_model(self.model, graph_for_model)
         h_on = np.asarray(pred_on_full[:, :d_local, :d_local], dtype=np.float64 if not self.model.config.spinful_soc else np.complex128)
         h_off = np.asarray(pred_off_full[:, :d_local, :d_local], dtype=h_on.dtype)
 
