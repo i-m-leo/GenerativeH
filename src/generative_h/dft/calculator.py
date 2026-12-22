@@ -230,7 +230,11 @@ class KohnShamDFT:
         if self.basis_map is not None and self.upf_map is not None:
             bmap, umap = self.basis_map, self.upf_map
         elif self.basis_dir is not None:
-            bmap, umap = discover_pp_orb_maps(self.basis_dir, required_species=uniq_z)
+            bmap, umap = discover_pp_orb_maps(
+                self.basis_dir,
+                required_species=uniq_z,
+                pao_overrides=self.pao_overrides,
+            )
         else:
             raise ValueError(
                 "Provide `basis_dir` (containing `.orb` and `.upf` files) or both `basis_map` and `upf_map` "

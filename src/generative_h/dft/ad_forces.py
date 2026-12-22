@@ -626,6 +626,7 @@ def compile_one_electron_context(
     disp_margin_bohr: float = 0.45,
     dk_bohr_inv: float = 0.015,
     kmax_bohr_inv: float = 75.0,
+    d_max: int | None = None,
 ) -> CompiledOneElectronContext:
     """Compile static PyTree tables for coordinate-differentiable `S(R)`, `T(R)`, and `V_NL(R)`."""
     n_kpts_1d = int(round(kmax_bohr_inv / dk_bohr_inv))
@@ -637,7 +638,8 @@ def compile_one_electron_context(
     fk_beta_by_z = {z: _hankel_transforms_upf_beta(upf_map[z], k_grid) for z in uniq_z}
     orb_dims_by_z = {z: basis_map[z].num_orbitals for z in uniq_z}
 
-    d_max = max(orb_dims_by_z.values())
+    d_local_max = max(orb_dims_by_z.values())
+    d_max = d_local_max if d_max is None else max(int(d_max), d_local_max)
     n_nodes_pad = int(graph.node_mask.shape[0])
     n_edges_pad = int(graph.edge_mask.shape[0])
     n_real = int(np.sum(np.asarray(graph.node_mask)))
@@ -2017,7 +2019,7 @@ def build_differentiable_ks_context(
     )
 
     one_e_ctx = compile_one_electron_context(
-        structure, p_graph, basis_map, upf_map, disp_margin_bohr=disp_margin_bohr
+        structure, p_graph, basis_map, upf_map, disp_margin_bohr=disp_margin_bohr, d_max=d_max
     )
     ewald_ctx = compile_ewald_context(structure, upf_map, disp_margin_bohr=disp_margin_bohr)
     smooth_tbl = compile_smooth_orbital_basis_table(basis_map, sp_tuple)

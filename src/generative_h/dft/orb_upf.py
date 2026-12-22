@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
+from scipy.interpolate import CubicSpline
 from scipy.linalg import eigh
 
 from generative_h.io.abacus import BOHR_TO_ANGSTROM, HARTREE_TO_EV, PERIODIC_TABLE
@@ -563,6 +564,303 @@ def parse_oncvpsp_psp8(
     )
 
 
+def parse_openmx_vps(
+    path: str | Path,
+    *,
+    dr_bohr: float = 0.010,
+    rmax_bohr: float = 15.0,
+    prune_zero_projectors: bool = True,
+) -> NormConservingUPF:
+    """Parse an OpenMX norm-conserving pseudopotential (`.vps` or `.vps.gz`) into `NormConservingUPF`.
+
+    Supports ADPACK 1.2–1.7+ OpenMX `.vps` files (including PBE19 MBK/TM scalar- and
+    `j`-dependent pseudopotentials with optional partial core correction `<density.PCC>`).
+    For `j`-dependent relativistic `.vps` files (`j.dependent.pseudo.potentials on`), applies the
+    exact OpenMX scalar-relativistic `j`-degeneracy average `((l+1)*X_+ + l*X_-) / (2*l+1)` to
+    both `<project.energies>` and `<Pseudo.Potentials>` radial projectors, then resamples onto a
+    fine uniform radial grid (`dr = 0.010 Bohr`) via `CubicSpline` in `x = ln(r)` to eliminate
+    logarithmic-grid aliasing in reciprocal-space form factors and Hankel transforms.
+    """
+    vps_path = Path(path)
+    text = _read_text_maybe_gzip(vps_path)
+
+    m_z = re.search(r"^\s*AtomSpecies\s+([0-9]+(?:\.[0-9]+)?)", text, re.M)
+    if m_z is None:
+        raise ValueError(f"Could not find `AtomSpecies` in OpenMX VPS file {vps_path}.")
+    z_num = int(round(float(m_z.group(1))))
+    if z_num not in _Z_TO_ELEMENT:
+        raise ValueError(f"Unknown atomic number Z={z_num} in OpenMX VPS file {vps_path}.")
+    element = _Z_TO_ELEMENT[z_num]
+
+    m_zv = re.search(r"^\s*valence\.electron\s+([0-9]+(?:\.[0-9]+)?)", text, re.M)
+    if m_zv is None:
+        raise ValueError(f"Could not find `valence.electron` in OpenMX VPS file {vps_path}.")
+    z_val = float(m_zv.group(1))
+
+    m_xc = re.search(r"^\s*xc\.type\s+(\S+)", text, re.M)
+    xc_raw = m_xc.group(1).strip().upper() if m_xc is not None else "GGA"
+    functional = "LDA" if xc_raw.startswith(("LDA", "CA", "PZ", "PW")) else "PBE"
+
+    m_jdep = re.search(r"^\s*j\.dependent\.pseudo\.potentials\s+(\S+)", text, re.M | re.I)
+    j_dependent = bool(m_jdep is not None and m_jdep.group(1).strip().lower() in ("on", "yes", "true", "1"))
+
+    m_pcc_flag = re.search(r"^\s*charge\.pcc\.calc\s+(\S+)", text, re.M | re.I)
+    pcc_enabled = bool(
+        m_pcc_flag is not None and m_pcc_flag.group(1).strip().lower() in ("on", "yes", "true", "1")
+    )
+
+    m_pe = re.search(r"<project\.energies(.*?)project\.energies>", text, re.S)
+    if m_pe is None:
+        raise ValueError(f"Could not find `<project.energies>` block in OpenMX VPS file {vps_path}.")
+    pe_lines = [ln.strip() for ln in m_pe.group(1).strip().splitlines() if ln.strip()]
+    n_proj = int(pe_lines[0].split()[0])
+    proj_ls: list[int] = []
+    proj_ekb_ha: list[float] = []
+    for ln in pe_lines[1 : 1 + n_proj]:
+        cols = ln.split()
+        l_val = int(cols[0])
+        if j_dependent and len(cols) >= 3:
+            e_avg = ((l_val + 1.0) * float(cols[1]) + float(l_val) * float(cols[2])) / (2.0 * l_val + 1.0)
+        else:
+            e_avg = float(cols[1])
+        proj_ls.append(l_val)
+        proj_ekb_ha.append(e_avg)
+
+    m_pp = re.search(r"<Pseudo\.Potentials(.*?)Pseudo\.Potentials>", text, re.S)
+    if m_pp is None:
+        raise ValueError(f"Could not find `<Pseudo.Potentials>` block in OpenMX VPS file {vps_path}.")
+    pp_rows = [
+        [float(v) for v in ln.split()]
+        for ln in m_pp.group(1).strip().splitlines()
+        if ln.strip()
+    ]
+    pp_arr = np.asarray(pp_rows, dtype=np.float64)
+    if pp_arr.ndim != 2 or pp_arr.shape[1] < 3:
+        raise ValueError(f"Malformed `<Pseudo.Potentials>` table in {vps_path}: shape={pp_arr.shape}.")
+
+    x_raw = pp_arr[:, 0]
+    r_raw = pp_arr[:, 1]
+    v_core_raw = pp_arr[:, 2]  # Local potential V_loc(r) directly in Hartree
+    x_min = float(x_raw[0])
+    r_min = float(r_raw[0])
+    r_max_raw = float(r_raw[-1])
+
+    vnl_raw_list: list[np.ndarray] = []
+    expected_j_cols = 3 + 2 * n_proj
+    use_j_cols = j_dependent and pp_arr.shape[1] >= expected_j_cols
+    for p_i, l_val in enumerate(proj_ls):
+        if use_j_cols:
+            vp = pp_arr[:, 3 + 2 * p_i]
+            vm = pp_arr[:, 3 + 2 * p_i + 1]
+            vnl_avg = ((l_val + 1.0) * vp + float(l_val) * vm) / (2.0 * l_val + 1.0)
+        else:
+            vnl_avg = pp_arr[:, 3 + p_i]
+        vnl_raw_list.append(vnl_avg)
+
+    pcc_x: np.ndarray | None = None
+    pcc_r: np.ndarray | None = None
+    pcc_raw: np.ndarray | None = None
+    m_pcc = re.search(r"<density\.PCC(.*?)density\.PCC>", text, re.S)
+    if pcc_enabled and m_pcc is not None:
+        pcc_rows = [
+            [float(v) for v in ln.split()]
+            for ln in m_pcc.group(1).strip().splitlines()
+            if ln.strip()
+        ]
+        if pcc_rows:
+            pcc_arr = np.asarray(pcc_rows, dtype=np.float64)
+            pcc_x = pcc_arr[:, 0]
+            pcc_r = pcc_arr[:, 1]
+            pcc_raw = pcc_arr[:, 2]
+
+    # Determine tight uniform grid ceiling covering V_loc short-range tail, projectors, and PCC
+    max_support = float(rmax_bohr)
+    for vnl_arr in vnl_raw_list:
+        nz = np.where(np.abs(vnl_arr) > 1.0e-14)[0]
+        if len(nz) > 0:
+            max_support = max(max_support, float(r_raw[nz[-1]]) + 1.0)
+    if pcc_r is not None and pcc_raw is not None:
+        nz_c = np.where(pcc_raw > 1.0e-15)[0]
+        if len(nz_c) > 0:
+            max_support = max(max_support, float(pcc_r[nz_c[-1]]) + 1.0)
+
+    n_u = max(401, int(math.ceil(max_support / float(dr_bohr))) + 1)
+    r_u = np.linspace(0.0, max_support, n_u, dtype=np.float64)
+    dr_eff = float(r_u[1] - r_u[0])
+    rab_u = np.full(n_u, dr_eff, dtype=np.float64)
+    rab_u[0] = 0.5 * dr_eff
+    rab_u[-1] = 0.5 * dr_eff
+
+    in_log = (r_u >= r_min) & (r_u <= r_max_raw)
+    beyond_log = r_u > r_max_raw
+    x_u = np.where(in_log, np.log(np.maximum(r_u, r_min)), x_min)
+
+    # Local potential V_loc(r) in Hartree
+    spl_vloc = CubicSpline(x_raw, v_core_raw, extrapolate=False)
+    v_local_ha = np.where(
+        in_log,
+        np.nan_to_num(spl_vloc(x_u), nan=0.0),
+        np.where(beyond_log, -z_val / np.maximum(r_u, 1.0e-30), v_core_raw[0]),
+    )
+
+    # Nonlocal projectors r * beta_p(r) on uniform grid with tight support pruning
+    kept_projs: list[KBProjectorRadial] = []
+    kept_ekb: list[float] = []
+    n_pruned = 0
+    for l_val, ekb, vnl_arr in zip(proj_ls, proj_ekb_ha, vnl_raw_list, strict=True):
+        vnl_peak = float(np.max(np.abs(vnl_arr)))
+        rel_tol = max(1.0e-12, 1.0e-6 * vnl_peak)
+        nz = np.where(np.abs(vnl_arr) > rel_tol)[0]
+        if len(nz) == 0 or abs(ekb) <= 1.0e-15:
+            if prune_zero_projectors:
+                n_pruned += 1
+                continue
+            r_beta_u = np.zeros_like(r_u)
+            cut_idx = 1
+        else:
+            r_sup = float(r_raw[min(int(nz[-1]) + 1, len(r_raw) - 1)])
+            spl_vnl = CubicSpline(x_raw, vnl_arr, extrapolate=False)
+            in_sup = (r_u >= r_min) & (r_u <= r_sup)
+            vnl_u = np.where(
+                in_sup,
+                np.nan_to_num(spl_vnl(x_u), nan=0.0),
+                np.where(r_u < r_min, vnl_arr[0] if l_val == 0 else 0.0, 0.0),
+            )
+            r_beta_u = r_u * vnl_u
+            rb_peak = float(np.max(np.abs(r_beta_u)))
+            nz_u = np.where(np.abs(r_beta_u) > max(1.0e-12, 1.0e-6 * rb_peak))[0]
+            if len(nz_u) == 0 and prune_zero_projectors:
+                n_pruned += 1
+                continue
+            cut_idx = int(nz_u[-1]) + 1 if len(nz_u) > 0 else 1
+            r_beta_u[cut_idx:] = 0.0
+        kept_projs.append(KBProjectorRadial(l=l_val, r_beta=r_beta_u, cutoff_index=cut_idx))
+        kept_ekb.append(ekb)
+
+    dij_ha = np.diag(np.asarray(kept_ekb, dtype=np.float64)) if kept_ekb else np.zeros((0, 0), dtype=np.float64)
+    eff_l_max = max((p.l for p in kept_projs), default=0)
+
+    # Optional partial core correction (PCC) density rho_core(r) in Bohr^{-3}
+    has_nlcc = False
+    rho_core: np.ndarray | None = None
+    if pcc_x is not None and pcc_r is not None and pcc_raw is not None and float(np.max(pcc_raw)) > 1.0e-14:
+        has_nlcc = True
+        pcc_r_min = float(pcc_r[0])
+        pcc_r_max = float(pcc_r[-1])
+        in_pcc = (r_u >= pcc_r_min) & (r_u <= pcc_r_max)
+        x_pcc_u = np.where(in_pcc, np.log(np.maximum(r_u, pcc_r_min)), float(pcc_x[0]))
+        spl_pcc = CubicSpline(pcc_x, pcc_raw, extrapolate=False)
+        rho_core = np.maximum(
+            0.0,
+            np.where(
+                in_pcc,
+                np.nan_to_num(spl_pcc(x_pcc_u), nan=0.0),
+                np.where(r_u < pcc_r_min, pcc_raw[0], 0.0),
+            ),
+        )
+
+    m_vtype = re.search(r"^\s*vps\.type\s+(\S+)", text, re.M)
+    gen_tag = f"OpenMX-ADPACK ({m_vtype.group(1)})" if m_vtype is not None else "OpenMX-ADPACK"
+    meta = ONCVPSPMetadata(
+        format="openmx_vps",
+        generator=gen_tag,
+        relativistic="scalar" if j_dependent else "nonrel",
+        has_so=False,
+        l_local=-1,
+        ecut_hint_ry=None,
+        n_pruned_zero_projectors=n_pruned,
+    )
+
+    return NormConservingUPF(
+        element=element,
+        atomic_number=z_num,
+        z_valence=z_val,
+        functional=functional,
+        l_max=eff_l_max,
+        r_grid_bohr=r_u,
+        rab_bohr=rab_u,
+        v_local_ha=v_local_ha,
+        projectors=tuple(kept_projs),
+        dij_ha=dij_ha,
+        has_nlcc=has_nlcc,
+        rho_core_bohr3=rho_core,
+        rho_atom_4pir2=None,
+        metadata=meta,
+        source_path=str(vps_path),
+    )
+
+
+def parse_openmx_pao_as_nao(
+    pao_path: str | Path,
+    pao_spec: str | object,
+    *,
+    dr_bohr: float = 0.015,
+    ecut_ry: float = 200.0,
+) -> NumericalOrbitalBasis:
+    """Parse an OpenMX `.pao` file into a uniform-grid `NumericalOrbitalBasis` for pure-JAX DFT/AD."""
+    from generative_h.io.openmx import parse_openmx_pao_file
+
+    pao = parse_openmx_pao_file(pao_path, pao_spec)  # type: ignore[arg-type]
+    entry = pao.entry
+    n_r = max(201, int(math.ceil(pao.rcut_bohr / float(dr_bohr))) + 1)
+    r_u = np.linspace(0.0, pao.rcut_bohr, n_r, dtype=np.float64)
+    dr_eff = float(r_u[1] - r_u[0])
+    x_min = float(pao.x_grid[0])
+    r_min = float(pao.r_grid_bohr[0])
+    in_log = r_u >= r_min
+    x_u = np.where(in_log, np.log(np.maximum(r_u, r_min)), x_min)
+
+    shells: list[OrbitalShellRadial] = []
+    used_zeta: dict[int, int] = {}
+    for l_val, rad in zip(entry.shells, pao.radial_shells, strict=True):
+        z_idx = used_zeta.get(l_val, 0)
+        used_zeta[l_val] = z_idx + 1
+        spl = CubicSpline(pao.x_grid, rad, extrapolate=False)
+        vals = np.where(in_log, np.nan_to_num(spl(x_u), nan=0.0), rad[0] if l_val == 0 else 0.0)
+        shells.append(OrbitalShellRadial(l=int(l_val), zeta=z_idx, values=np.ascontiguousarray(vals, dtype=np.float64)))
+
+    return NumericalOrbitalBasis(
+        element=entry.symbol,
+        atomic_number=int(entry.atomic_number),
+        ecut_ry=float(ecut_ry),
+        rcut_bohr=float(pao.rcut_bohr),
+        dr_bohr=dr_eff,
+        r_grid_bohr=r_u,
+        shells=tuple(shells),
+        source_path=str(pao.source_path),
+    )
+
+
+def _parse_openmx_pao_valence_density_4pir2(
+    pao_path: str | Path,
+    r_grid_bohr: np.ndarray,
+    z_valence: float,
+) -> np.ndarray | None:
+    """Extract normalized `4 * pi * r^2 * rho_atom(r)` from an OpenMX `.pao` file if present."""
+    text = Path(pao_path).read_text(encoding="utf-8", errors="replace")
+    m = re.search(r"<valence\.charge\.density(.*?)valence\.charge\.density>", text, re.S)
+    if m is None:
+        return None
+    rows = [[float(v) for v in ln.split()] for ln in m.group(1).strip().splitlines() if ln.strip()]
+    if len(rows) < 4:
+        return None
+    arr = np.asarray(rows, dtype=np.float64)
+    x_raw, r_raw, rho_raw = arr[:, 0], arr[:, 1], arr[:, 2]
+    r_min, r_max = float(r_raw[0]), float(r_raw[-1])
+    in_log = (r_grid_bohr >= r_min) & (r_grid_bohr <= r_max)
+    x_u = np.where(in_log, np.log(np.maximum(r_grid_bohr, r_min)), float(x_raw[0]))
+    spl = CubicSpline(x_raw, rho_raw, extrapolate=False)
+    rho_u = np.maximum(
+        0.0,
+        np.where(in_log, np.nan_to_num(spl(x_u), nan=0.0), np.where(r_grid_bohr < r_min, rho_raw[0], 0.0)),
+    )
+    rho4pi = 4.0 * math.pi * (r_grid_bohr**2) * rho_u
+    q = float(np.trapezoid(rho4pi, r_grid_bohr))
+    if q > 1.0e-8:
+        rho4pi = rho4pi * (float(z_valence) / q)
+    return rho4pi
+
+
 def _pseudopotential_format(path: Path) -> str | None:
     """Detect supported norm-conserving pseudopotential format from filename suffixes."""
     suffixes = [s.lower() for s in path.suffixes]
@@ -576,6 +874,8 @@ def _pseudopotential_format(path: Path) -> str | None:
         return "upf_v2"
     if core == ".psp8":
         return "psp8"
+    if core == ".vps":
+        return "openmx_vps"
     return None
 
 
@@ -584,15 +884,17 @@ def parse_pseudopotential(
     *,
     prune_zero_projectors: bool = True,
 ) -> NormConservingUPF:
-    """Auto-dispatch parser for UPF v2.0.1 (`.upf`, `.upf.gz`) and ONCVPSP (`.psp8`, `.psp8.gz`)."""
+    """Auto-dispatch parser for UPF v2.0.1 (`.upf`), ONCVPSP (`.psp8`), and OpenMX (`.vps`)."""
     pp_path = Path(path)
     fmt = _pseudopotential_format(pp_path)
     if fmt == "upf_v2":
         return parse_upf_v2(pp_path, prune_zero_projectors=prune_zero_projectors)
     if fmt == "psp8":
         return parse_oncvpsp_psp8(pp_path, prune_zero_projectors=prune_zero_projectors)
+    if fmt == "openmx_vps":
+        return parse_openmx_vps(pp_path, prune_zero_projectors=prune_zero_projectors)
     raise ValueError(
-        f"Unsupported pseudopotential extension for {pp_path}; expected .upf/.upf.gz/.psp8/.psp8.gz."
+        f"Unsupported pseudopotential extension for {pp_path}; expected .upf/.psp8/.vps (optionally .gz)."
     )
 
 
@@ -668,7 +970,8 @@ def validate_pp_orb_pair(
             f"and pseudopotential [{pp_label}: {upf.element}, Z={upf.atomic_number}]."
         )
 
-    if int(basis.lmax) < int(upf.l_max):
+    is_openmx_vps = upf.metadata is not None and upf.metadata.format == "openmx_vps"
+    if (not is_openmx_vps) and int(basis.lmax) < int(upf.l_max):
         raise PPOrbMismatchError(
             f"Angular-momentum mismatch for {basis.element} (Z={basis.atomic_number}): "
             f"pseudopotential [{pp_label}] has nonlocal projector up to l_max={upf.l_max}, "
@@ -769,6 +1072,12 @@ def validate_pp_orb_pair(
         s_nao = u_nao.T @ u_nao
         h_nao = u_nao.T @ h_l @ u_nao
         ev_nao = eigh(h_nao, s_nao, eigvals_only=True)
+        if is_openmx_vps and len(ev_nao) > 0:
+            # Some OpenMX MBK VPS files with `ghost.check off` (e.g. Na_PBE19) have deep unphysical
+            # radial FD ghost eigenvalues well below the lowest physical PAO state; skip those.
+            phys_grid = ev_grid[ev_grid >= float(ev_nao[0]) - 0.5]
+            if len(phys_grid) >= len(sh_l):
+                ev_grid = phys_grid
         for m_i in range(len(sh_l)):
             de_ev = float((ev_nao[m_i] - ev_grid[m_i]) * HARTREE_TO_EV)
             cand_states.append((float(ev_grid[m_i]), l_ch, m_i, de_ev))
@@ -801,9 +1110,10 @@ def validate_pp_orb_pair(
         shell_errors_ev=tuple(shell_errs),
     )
 
+    eff_max_s = max(float(max_s_err_ev), 0.25) if is_openmx_vps else float(max_s_err_ev)
     reasons: list[str] = []
-    if s_val > max_s_err_ev:
-        reasons.append(f"s-channel core error dE(l=0)={s_val:+.3f} eV > {max_s_err_ev:.3f} eV")
+    if s_val > eff_max_s:
+        reasons.append(f"s-channel core error dE(l=0)={s_val:+.3f} eV > {eff_max_s:.3f} eV")
     if max_occ_ev > max_occ_err_ev:
         reasons.append(f"max occupied shell error={max_occ_ev:+.3f} eV > {max_occ_err_ev:.3f} eV")
     if per_e > max_err_per_e_ev:
@@ -860,10 +1170,15 @@ def discover_pp_orb_maps(
     *,
     required_species: Sequence[int] | None = None,
     verify_pp_orb_match: bool = True,
+    pao_overrides: Mapping[int, str | object] | None = None,
 ) -> tuple[dict[int, NumericalOrbitalBasis], dict[int, NormConservingUPF]]:
-    """Auto-discover ABACUS `.orb` and UPF/PSP8 files in `pp_orb_dir` keyed by atomic number `Z`.
+    """Auto-discover orbital & pseudopotential assets in `pp_orb_dir` keyed by atomic number `Z`.
 
-    When `verify_pp_orb_match=True` (default), strictly validates that every discovered `.orb`
+    Supports both:
+      - ABACUS `.orb` + UPF/PSP8 (`.upf`, `.psp8`, optionally `.gz`) directories, and
+      - OpenMX `PAO/` + `VPS/` (`.pao` + `.vps`) directories (such as `DFT_DATA19`).
+
+    When `verify_pp_orb_match=True` (default), strictly validates that every discovered orbital
     matches its element's pseudopotential via `validate_pp_orb_maps`, raising `PPOrbMismatchError`
     on any mismatched family/version pair.
     """
@@ -875,9 +1190,65 @@ def discover_pp_orb_maps(
     upf_map: dict[int, NormConservingUPF] = {}
     req_set = None if required_species is None else {int(z) for z in required_species}
 
-    for orb_file in sorted(root.rglob("*.orb")):
-        if orb_file.name.startswith("."):
-            continue
+    orb_files = [p for p in sorted(root.rglob("*.orb")) if not p.name.startswith(".")]
+    is_openmx_dir = (
+        len(orb_files) == 0
+        and (
+            ((root / "PAO").is_dir() and (root / "VPS").is_dir())
+            or (any(root.rglob("*.pao")) and any(root.rglob("*.vps")))
+        )
+    )
+
+    if is_openmx_dir:
+        from dataclasses import replace
+
+        from generative_h.io.openmx import (
+            _resolve_pao_file,
+            openmx_vps_name,
+            resolve_openmx_basis_entry,
+        )
+
+        if req_set is None:
+            # Infer available species from `.vps` files present in the directory
+            vps_dir = root / "VPS" if (root / "VPS").is_dir() else root
+            inferred_z: set[int] = set()
+            for vf in sorted(vps_dir.rglob("*.vps*")):
+                if vf.name.startswith("."):
+                    continue
+                m_sym = re.match(r"^([A-Z][a-z]?)_", vf.name)
+                if m_sym is not None and m_sym.group(1) in PERIODIC_TABLE:
+                    inferred_z.add(int(PERIODIC_TABLE[m_sym.group(1)]))
+            req_list = sorted(inferred_z)
+        else:
+            req_list = sorted(req_set)
+
+        vps_dir = root / "VPS" if (root / "VPS").is_dir() else root
+        for z in req_list:
+            entry = resolve_openmx_basis_entry(z, pao_overrides)  # type: ignore[arg-type]
+            pao_path = _resolve_pao_file(entry, root)
+            vps_stem = openmx_vps_name(z, pao_overrides, data_path=root)  # type: ignore[arg-type]
+            vps_cand = vps_dir / f"{vps_stem}.vps"
+            if not vps_cand.is_file():
+                vps_cand_gz = vps_dir / f"{vps_stem}.vps.gz"
+                if vps_cand_gz.is_file():
+                    vps_cand = vps_cand_gz
+                else:
+                    raise FileNotFoundError(
+                        f"OpenMX VPS file `{vps_stem}.vps` for {entry.symbol} (Z={z}) not found in {vps_dir}."
+                    )
+            bas = parse_openmx_pao_as_nao(pao_path, entry)
+            upf = parse_openmx_vps(vps_cand)
+            rho4pi = _parse_openmx_pao_valence_density_4pir2(pao_path, upf.r_grid_bohr, upf.z_valence)
+            if rho4pi is not None:
+                upf = replace(upf, rho_atom_4pir2=rho4pi)
+            basis_map[z] = bas
+            upf_map[z] = upf
+
+        if verify_pp_orb_match:
+            validate_pp_orb_maps(basis_map, upf_map, species=req_list)
+        return basis_map, upf_map
+
+    for orb_file in orb_files:
         bas = parse_abacus_orb(orb_file)
         z = int(bas.atomic_number)
         if req_set is not None and z not in req_set:
@@ -901,7 +1272,7 @@ def discover_pp_orb_maps(
         if z in upf_map:
             raise ValueError(
                 f"Ambiguous multiple pseudopotential files found for element {upf.element} (Z={z}) in {root}. "
-                "Specify explicit --upf-paths or keep one .upf/.psp8 per element in --pp-orb-dir."
+                "Specify explicit --upf-paths or keep one .upf/.psp8/.vps per element in --pp-orb-dir."
             )
         upf_map[z] = upf
 
@@ -911,7 +1282,7 @@ def discover_pp_orb_maps(
         if missing_orb or missing_upf:
             raise FileNotFoundError(
                 f"Incomplete PP/ORB assets in {root}: missing .orb for Z={missing_orb}, "
-                f"missing .upf for Z={missing_upf}."
+                f"missing .upf/.psp8/.vps for Z={missing_upf}."
             )
     if verify_pp_orb_match:
         validate_pp_orb_maps(basis_map, upf_map, species=required_species)

@@ -733,3 +733,139 @@ def test_lowdin_whitened_kspace_spectral_loss_and_streaming(tmp_path: Path) -> N
         assert len(hist) == 2
         assert np.isfinite(hist[-1]["val_whitened_rms_mev"])
         assert hist[-1]["val_whitened_rms_mev"] > 0.0
+
+
+def test_openmx_vps_and_pao_jax_dft_pipeline(tmp_path: Path) -> None:
+    """Verify OpenMX `.vps` parser, `PAO/`+`VPS/` discovery, and pure-JAX `KohnShamDFT` SCF."""
+    from generative_h.dft.calculator import KohnShamDFT
+    from generative_h.dft.orb_upf import (
+        discover_pp_orb_maps,
+        parse_openmx_pao_as_nao,
+        parse_openmx_vps,
+        parse_pseudopotential,
+    )
+
+    data_root = tmp_path / "openmx_data"
+    pao_dir = data_root / "PAO"
+    vps_dir = data_root / "VPS"
+    pao_dir.mkdir(parents=True)
+    vps_dir.mkdir(parents=True)
+
+    # Synthetic j-dependent H_PBE19.vps with 1 s-projector, 1 p-projector, and PCC
+    x_vps = np.linspace(-8.0, 2.8, 300)
+    r_vps = np.exp(x_vps)
+    from scipy.linalg import eigh as _eigh
+    from scipy.special import erf
+
+    v_core = -erf(1.2 * r_vps) / np.maximum(r_vps, 1.0e-12)
+    vnl_s_p = 0.05 * np.exp(-2.5 * r_vps**2) * (r_vps < 2.5)
+    vnl_s_m = vnl_s_p.copy()
+    vnl_p_p = 0.4 * r_vps * np.exp(-2.2 * r_vps**2) * (r_vps < 2.5)
+    vnl_p_m = 0.25 * r_vps * np.exp(-2.2 * r_vps**2) * (r_vps < 2.5)
+    pcc_rho = 0.02 * np.exp(-3.0 * r_vps**2) * (r_vps < 2.0)
+
+    # Synthetic H6.0.pao with exact ground-state 1s orbital of the synthetic VPS + 2s + 2p
+    rcut_pao = 6.0
+    x_pao = np.linspace(-8.0, np.log(rcut_pao), 260)
+    r_pao = np.exp(x_pao)
+    r_fd = np.linspace(0.02, rcut_pao - 0.02, 240)
+    dr_fd = float(r_fd[1] - r_fd[0])
+    t_fd = (
+        np.diag(np.full(len(r_fd), 1.0 / (dr_fd**2)))
+        - np.diag(np.full(len(r_fd) - 1, 0.5 / (dr_fd**2)), 1)
+        - np.diag(np.full(len(r_fd) - 1, 0.5 / (dr_fd**2)), -1)
+    )
+    v_fd = -erf(1.2 * r_fd) / r_fd
+    _, vecs_fd = _eigh(t_fd + np.diag(v_fd))
+    u0_fd = vecs_fd[:, 0]
+    if u0_fd[len(u0_fd) // 4] < 0:
+        u0_fd = -u0_fd
+    s0 = np.interp(r_pao, r_fd, u0_fd / r_fd, left=float(u0_fd[0] / r_fd[0]), right=0.0)
+    t_env = np.clip(1.0 - (r_pao / rcut_pao) ** 2, 0.0, 1.0) ** 2
+    s1 = (1.0 - 0.5 * r_pao) * np.exp(-0.7 * r_pao) * t_env
+    p0 = r_pao * np.exp(-1.1 * r_pao) * t_env
+    for arr in (s0, s1, p0):
+        norm = float(np.sqrt(np.trapezoid((arr**2) * (r_pao**3), x_pao)))
+        arr /= norm
+    rho_val = (s0**2) / (4.0 * np.pi)
+
+    pao_lines = [
+        "AtomSpecies 1",
+        f"radial.cutoff.pao {rcut_pao:.2f}",
+        "<valence.charge.density",
+        *[f" {xi:.12e} {ri:.12e} {di:.12e}" for xi, ri, di in zip(x_pao, r_pao, rho_val, strict=True)],
+        "valence.charge.density>",
+        "<pseudo.atomic.orbitals.L=0",
+        *[f" {xi:.12e} {ri:.12e} {a0:.12e} {a1:.12e}" for xi, ri, a0, a1 in zip(x_pao, r_pao, s0, s1, strict=True)],
+        "pseudo.atomic.orbitals.L=0>",
+        "<pseudo.atomic.orbitals.L=1",
+        *[f" {xi:.12e} {ri:.12e} {b0:.12e}" for xi, ri, b0 in zip(x_pao, r_pao, p0, strict=True)],
+        "pseudo.atomic.orbitals.L=1>",
+    ]
+    pao_file = pao_dir / "H6.0.pao"
+    pao_file.write_text("\n".join(pao_lines) + "\n", encoding="utf-8")
+
+    vps_lines = [
+        "AtomSpecies 1",
+        "xc.type GGA",
+        "valence.electron 1.0",
+        "vps.type MBK",
+        "j.dependent.pseudo.potentials on",
+        "charge.pcc.calc on",
+        "<project.energies",
+        " 2",
+        " 0  1.0  1.0",
+        " 1  1.5  0.6",
+        "project.energies>",
+        "<Pseudo.Potentials",
+        *[
+            f" {xi:.12e} {ri:.12e} {vc:.12e} {sp:.12e} {sm:.12e} {pp:.12e} {pm:.12e}"
+            for xi, ri, vc, sp, sm, pp, pm in zip(
+                x_vps, r_vps, v_core, vnl_s_p, vnl_s_m, vnl_p_p, vnl_p_m, strict=True
+            )
+        ],
+        "Pseudo.Potentials>",
+        "<density.PCC",
+        *[f" {xi:.12e} {ri:.12e} {pc:.12e}" for xi, ri, pc in zip(x_vps, r_vps, pcc_rho, strict=True)],
+        "density.PCC>",
+    ]
+    vps_file = vps_dir / "H_PBE19.vps"
+    vps_file.write_text("\n".join(vps_lines) + "\n", encoding="utf-8")
+
+    # 1. Parse VPS directly & via auto-dispatch
+    upf = parse_openmx_vps(vps_file)
+    upf_auto = parse_pseudopotential(vps_file)
+    assert upf.element == "H" and upf.atomic_number == 1 and upf.z_valence == 1.0
+    assert upf.functional == "PBE" and upf.has_nlcc and upf.rho_core_bohr3 is not None
+    assert len(upf.projectors) == 2
+    # Check exact scalar-relativistic j-average for l=1: (2*1.5 + 1*0.6)/3 = 1.2
+    np.testing.assert_allclose(upf.dij_ha[1, 1], 1.2, atol=1e-12)
+    np.testing.assert_allclose(upf.r_grid_bohr[-1] * upf.v_local_ha[-1], -1.0, atol=1e-4)
+    assert upf.max_projector_rcut_bohr < 3.0
+    np.testing.assert_allclose(upf.v_local_ha, upf_auto.v_local_ha)
+
+    # 2. Parse PAO as NAO & auto-discover OpenMX directory with strict PP/ORB validation
+    bas = parse_openmx_pao_as_nao(pao_file, "H6.0-s2p1")
+    assert bas.element == "H" and bas.shell_ls == (0, 0, 1) and bas.num_orbitals == 5
+    bmap, umap = discover_pp_orb_maps(data_root, required_species=[1], verify_pp_orb_match=True)
+    assert 1 in bmap and 1 in umap and umap[1].rho_atom_4pir2 is not None
+
+    # 3. End-to-end pure-JAX KohnShamDFT using OpenMX PAO + VPS directory (H2 crystal)
+    st_h2 = CrystalStructure(
+        lattice=np.diag([6.0, 6.0, 6.0]),
+        atomic_numbers=np.array([1, 1], dtype=np.int32),
+        cart_coords=np.array([[0.0, 0.0, 0.0], [0.75, 0.0, 0.0]], dtype=np.float64),
+    )
+    res = KohnShamDFT(
+        st_h2,
+        backend="jax",
+        xc="PBE",
+        ecut=45.0,
+        kmesh=(1, 1, 1),
+        conv_tol=1e-4,
+        basis_dir=data_root,
+    ).run()
+    assert res.converged and np.isfinite(res.total_energy_ev)
+    assert res.h_onsite.shape == (2, 5, 5)
+    np.testing.assert_allclose(res.h_onsite, np.swapaxes(res.h_onsite, -1, -2), atol=1e-10)
+
