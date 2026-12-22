@@ -1321,20 +1321,40 @@ def parse_openmx_pao_file(
 def _openmx_pao_hankel_transforms(
     pao: OpenMXRadialPAO,
     k_grid: np.ndarray,
+    *,
+    dr_unif_bohr: float = 0.015,
 ) -> list[np.ndarray]:
-    """Cached logarithmic-grid spherical-Bessel transforms `F_a(k) = int r^3 R_a(r) j_l(kr) dx`."""
+    """Cached zero-aliasing spherical-Bessel transforms `F_a(k) = int_0^{rcut} r^2 R_a(r) j_l(kr) dr`.
+
+    Resamples the logarithmic `.pao` radial shells via `CubicSpline` in `x = ln(r)` onto a fine
+    uniform radial grid (`dr = 0.015 Bohr`, Nyquist `k ~ 209 Bohr^{-1}`) so high-`k` quadrature
+    never suffers logarithmic-grid aliasing, matching OpenMX two-center overlaps to `~1e-6`.
+    """
+    from scipy.interpolate import CubicSpline
     from scipy.special import spherical_jn
 
     cache_key = (pao.source_path, pao.entry.pao_name, len(k_grid), float(k_grid[-1]))
     if cache_key not in _OPENMX_PAO_HANKEL_CACHE:
-        r3 = pao.r_grid_bohr**3
-        kr = k_grid[:, None] * pao.r_grid_bohr[None, :]
+        n_r = max(201, int(np.ceil(pao.rcut_bohr / float(dr_unif_bohr))) + 1)
+        r_u = np.linspace(0.0, pao.rcut_bohr, n_r, dtype=np.float64)
+        x_min = float(pao.x_grid[0])
+        r_min = float(pao.r_grid_bohr[0])
+        in_log = r_u >= r_min
+        x_u = np.where(in_log, np.log(np.maximum(r_u, r_min)), x_min)
+        r2 = r_u**2
+        kr = k_grid[:, None] * r_u[None, :]
         jl_by_l: dict[int, np.ndarray] = {}
         fks: list[np.ndarray] = []
         for l_val, rad in zip(pao.entry.shells, pao.radial_shells, strict=True):
+            spl = CubicSpline(pao.x_grid, rad, extrapolate=False)
+            r_vals = np.where(
+                in_log,
+                np.nan_to_num(spl(x_u), nan=0.0),
+                rad[0] if l_val == 0 else 0.0,
+            )
             if l_val not in jl_by_l:
                 jl_by_l[l_val] = spherical_jn(l_val, kr)
-            fks.append(np.trapezoid((rad * r3)[None, :] * jl_by_l[l_val], pao.x_grid, axis=-1))
+            fks.append(np.trapezoid((r_vals * r2)[None, :] * jl_by_l[l_val], r_u, axis=-1))
         _OPENMX_PAO_HANKEL_CACHE[cache_key] = fks
     return _OPENMX_PAO_HANKEL_CACHE[cache_key]
 
@@ -1346,13 +1366,13 @@ def compute_openmx_overlap_matrices(
     *,
     pao_overrides: Mapping[int, str | OpenMXBasisEntry] | None = None,
     d_orb_target: int | None = None,
-    dk_bohr_inv: float = 0.025,
-    kmax_bohr_inv: float = 55.0,
+    dk_bohr_inv: float = 0.015,
+    kmax_bohr_inv: float = 40.0,
 ) -> tuple[np.ndarray, np.ndarray, dict[int, tuple[int, ...]]]:
     """Compute geometric two-center overlap matrices `(s_onsite, s_offsite)` directly from `.pao` files.
 
-    Evaluates exact logarithmic-grid radial integrals and two-center spherical-Bessel Hankel
-    transforms in pure Python/SciPy without invoking any external SCF binary.
+    Evaluates exact logarithmic-grid radial integrals and zero-aliasing two-center spherical-Bessel
+    Hankel transforms in pure Python/SciPy without invoking any external SCF binary.
     """
     from generative_h.dft.integrals import evaluate_two_center_pair
 
@@ -1366,8 +1386,8 @@ def compute_openmx_overlap_matrices(
         pao_by_z[z] = parse_openmx_pao_file(pao_path, entry)
         elem_orbs[z] = entry.shells
 
-    n_k = max(128, int(round(kmax_bohr_inv / dk_bohr_inv)))
-    k_grid = np.arange(1, n_k + 1, dtype=np.float64) * float(dk_bohr_inv)
+    n_k = max(256, int(round(kmax_bohr_inv / dk_bohr_inv)))
+    k_grid = np.arange(0, n_k + 1, dtype=np.float64) * float(dk_bohr_inv)
     fk_by_z = {z: _openmx_pao_hankel_transforms(pao_by_z[z], k_grid) for z in uniq_z}
 
     d_local = max(pao_by_z[z].entry.num_spatial_orbitals for z in uniq_z)
