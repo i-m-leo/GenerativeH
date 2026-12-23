@@ -433,6 +433,7 @@ def build_periodic_ks_contexts(
     shared_cache: RunSharedCache | None = None,
     verify_pp_orb_match: bool = True,
     lr_k_cutoff: float | None = None,
+    net_charge: float | None = None,
 ) -> list[AnyKSContext]:
     """Precompute bucket-aligned periodic Kohn-Sham contexts (`backend='dense'` or `'otf'`)."""
     resolved_backend = validate_dft_backend_options(backend, xc_functional="PBE", dtype=jnp.float64)
@@ -510,6 +511,7 @@ def build_periodic_ks_contexts(
                     verify_pp_orb_match=verify_pp_orb_match,
                     lr_k_cutoff=lr_k_cutoff,
                     max_k_pad=max_k_pad,
+                    net_charge=net_charge,
                 )
                 for i in group_indices
             ]
@@ -543,6 +545,7 @@ def build_periodic_ks_contexts(
                         verify_pp_orb_match=verify_pp_orb_match,
                         lr_k_cutoff=lr_k_cutoff,
                         max_k_pad=max_k_pad,
+                        net_charge=net_charge,
                     )
                     for i in group_indices
                 ]
@@ -774,7 +777,15 @@ def build_periodic_ks_contexts(
             phases_fwd_j = jnp.asarray(phases_fwd_np, dtype=jnp.complex128)
             chol_inv_j = jnp.asarray(chol_inv_np, dtype=jnp.complex128)
 
-            n_elec = sum(float(upf_map[int(z)].z_valence) for z in st.atomic_numbers)
+            z_ion_tot = sum(float(upf_map[int(z)].z_valence) for z in st.atomic_numbers)
+            q_net = float(st.net_charge if net_charge is None else net_charge)
+            n_elec = z_ion_tot - q_net
+            max_elec_cap = 2.0 * float(valid_orb_idx_np.shape[0])
+            if not (0.0 < n_elec <= max_elec_cap):
+                raise ValueError(
+                    f"Invalid net_charge={q_net} for {name}: yields n_electrons={n_elec} "
+                    f"(neutral Z_ion={z_ion_tot}, basis capacity={max_elec_cap})."
+                )
 
             results[idx] = PeriodicKSContext(
                 name=name,
@@ -1474,6 +1485,10 @@ def build_label_free_atomic_density(
             occ_per_orb = float(shell_occ[ish]) / float(deg)
             for m_idx in range(offs[ish], offs[ish + 1]):
                 rho_on[ia, m_idx, m_idx] = occ_per_orb
+
+    z_ion_tot = sum(float(upf_map[int(z_tuple[ia])].z_valence) for ia in range(ctx.n_real_atoms))
+    if z_ion_tot > 0.0 and abs(float(ctx.n_electrons) - z_ion_tot) > 1e-9:
+        rho_on = rho_on * (float(ctx.n_electrons) / z_ion_tot)
 
     return jnp.asarray(rho_on), jnp.asarray(rho_off)
 

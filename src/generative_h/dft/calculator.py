@@ -167,6 +167,7 @@ class KohnShamDFT:
         mix_beta: float = 0.30,
         diis_space: int = 8,
         spin_polarized: bool = False,
+        net_charge: float | None = None,
         max_ionic_steps: int = 0,
         force_tol: float = 1.0e-2,
         stress_tol: float = 0.05,
@@ -200,6 +201,7 @@ class KohnShamDFT:
         self.mix_beta = float(mix_beta)
         self.diis_space = int(diis_space)
         self.spin_polarized = bool(spin_polarized)
+        self.net_charge = float(structure.net_charge if net_charge is None else net_charge)
         self.max_ionic_steps = int(max_ionic_steps)
         self.force_tol = float(force_tol)
         self.stress_tol = float(stress_tol)
@@ -275,6 +277,7 @@ class KohnShamDFT:
                 max_steps=self.max_ionic_steps,
                 scf_tol_fock_ev=self.conv_tol,
                 verbose=self.verbose,
+                net_charge=self.net_charge,
             )
             active_struct = rel.final_structure
             relaxed = bool(rel.converged)
@@ -298,6 +301,7 @@ class KohnShamDFT:
             base_kmesh=kmesh,
             species_table=sp_table,
             backend=self.jax_grid_backend,
+            net_charge=self.net_charge,
         )
         ctx = ctxs[0]
         scf = run_nao_scf(
@@ -326,6 +330,7 @@ class KohnShamDFT:
             cart_coords=np.asarray(active_struct.cart_coords, dtype=np.float64),
             fermi_energy_ev=float(scf.fermi_energy_ev),
             magnetic_moments=active_struct.magnetic_moments,
+            net_charge=self.net_charge,
         )
         clean_graph = build_periodic_graph(
             structure=final_struct,
@@ -386,6 +391,7 @@ class KohnShamDFT:
             energy_cutoff_ry=self.ecut,
             xc_type=_normalize_openmx_xc(self.xc),
             spin_polarized=self.spin_polarized,
+            net_charge=self.net_charge,
             electronic_temp_k=temp_k,
             scf_criterion=self.conv_tol,
             max_iter=self.max_cycle,
@@ -408,7 +414,7 @@ class KohnShamDFT:
                 openmx_valence_electrons(z, data_path=self.basis_dir, pao_overrides=self.pao_overrides)
                 for z in zs
             )
-        )
+        ) - float(self.net_charge)
         return DFTResult(
             structure=sample.structure,
             graph=sample.graph,

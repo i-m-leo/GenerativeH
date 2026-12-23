@@ -1491,6 +1491,7 @@ def run_openmx_dft(
     energy_cutoff_ry: float = 300.0,
     xc_type: str = "GGA-PBE",
     spin_polarized: bool = False,
+    net_charge: float | None = None,
     electronic_temp_k: float = 300.0,
     scf_criterion: float = 1.0e-8,
     max_iter: int = 120,
@@ -1567,6 +1568,11 @@ def run_openmx_dft(
             "Atoms.UnitVectors>",
             f"scf.XcType {xc_type}",
             f"scf.SpinPolarization {'on' if spin_polarized else 'off'}",
+            *(
+                [f"scf.system.charge {float(structure.net_charge if net_charge is None else net_charge):.8f}"]
+                if abs(float(structure.net_charge if net_charge is None else net_charge)) > 1e-12
+                else []
+            ),
             f"scf.ElectronicTemperature {float(electronic_temp_k):.1f}",
             f"scf.energycutoff {float(energy_cutoff_ry):.1f}",
             f"scf.maxIter {int(max_iter)}",

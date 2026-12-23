@@ -712,6 +712,7 @@ def relax_structure_jax(
     max_strain_step: float = 0.025,
     verbose: bool = True,
     verify_pp_orb_match: bool = True,
+    net_charge: float | None = None,
 ) -> RelaxationResult:
     """VASP-style `ISIF=2/3/4` structure & cell optimizer using analytical pure-JAX forces & stress.
 
@@ -768,6 +769,7 @@ def relax_structure_jax(
             kmesh=kmesh,
             disp_margin_bohr=0.65,
             verify_pp_orb_match=verify_pp_orb_match,
+            net_charge=net_charge,
         )
         rf_tbl = compile_reciprocal_form_factor_table(dctx, upf_map)
         return dctx, rf_tbl

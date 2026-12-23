@@ -1590,6 +1590,7 @@ def build_single_otf_ks_context(
     verify_pp_orb_match: bool = True,
     lr_k_cutoff: float | None = None,
     max_k_pad: int | None = None,
+    net_charge: float | None = None,
 ) -> PeriodicOTFContext:
     """Prepare a single `PeriodicOTFContext` directly from geometry without ever building dense `psi_grid`."""
     from generative_h.dft.ks_engine import _choose_fft_grid_shape, _pad_periodic_graph_fast_np
@@ -1687,7 +1688,15 @@ def build_single_otf_ks_context(
     chol_inv_np = assemble_bloch_overlap_chol_inv_np(
         s_on, s_off, phases_fwd_np, src_e, dst_e, emask_e, valid_orb_idx_np, n_real, d_max
     )
-    n_elec = sum(float(upf_map[int(z)].z_valence) for z in structure.atomic_numbers)
+    z_ion_tot = sum(float(upf_map[int(z)].z_valence) for z in structure.atomic_numbers)
+    q_net = float(structure.net_charge if net_charge is None else net_charge)
+    n_elec = z_ion_tot - q_net
+    max_elec_cap = 2.0 * float(valid_orb_idx_np.shape[0])
+    if not (0.0 < n_elec <= max_elec_cap):
+        raise ValueError(
+            f"Invalid net_charge={q_net} for {name}: yields n_electrons={n_elec} "
+            f"(neutral Z_ion={z_ion_tot}, basis capacity={max_elec_cap})."
+        )
 
     return PeriodicOTFContext(
         _meta=_NonTriggeringContextMeta(name=name, bucket_stats=bucket_stats),

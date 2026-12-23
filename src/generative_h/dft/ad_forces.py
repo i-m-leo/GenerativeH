@@ -1898,6 +1898,7 @@ def build_differentiable_ks_context(
     cutoff_angstrom: float = 8.7,
     ecut_rho_ry: float = 135.0,
     kmesh: tuple[int, int, int] = (6, 6, 1),
+    net_charge: float | None = None,
     disp_margin_bohr: float = 0.45,
     otf_block_config: OTFBlockConfig | None = None,
     verify_pp_orb_match: bool = True,
@@ -2044,7 +2045,14 @@ def build_differentiable_ks_context(
         disp_margin_bohr=disp_margin_bohr,
         target_block_points=target_pts,
     )
-    n_elec = sum(float(upf_map[int(z)].z_valence) for z in structure.atomic_numbers)
+    z_ion_tot = sum(float(upf_map[int(z)].z_valence) for z in structure.atomic_numbers)
+    q_net = float(structure.net_charge if net_charge is None else net_charge)
+    n_elec = z_ion_tot - q_net
+    if n_elec <= 0.0:
+        raise ValueError(
+            f"Invalid net_charge={q_net} for {name}: yields non-positive n_electrons={n_elec} "
+            f"(neutral Z_ion={z_ion_tot})."
+        )
 
     return DifferentiableKSContext(
         name=name,

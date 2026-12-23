@@ -53,6 +53,7 @@ class CrystalStructure:
     cart_coords: np.ndarray  # (N, 3) Cartesian positions in Angstrom
     fermi_energy_ev: float = 0.0
     magnetic_moments: np.ndarray | None = None  # Optional (N, 3) axial magnetic moments in mu_B
+    net_charge: float = 0.0  # Net cell charge Q in elementary charge units (N_e = Z_ion - Q)
 
     @property
     def num_atoms(self) -> int:
