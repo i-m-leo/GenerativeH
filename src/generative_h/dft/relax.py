@@ -464,6 +464,160 @@ def compute_ks_forces_and_stress_jax(
 
 
 @eqx.filter_jit
+def _jit_ml_predict_h_cell(
+    dctx: DifferentiableKSContext,
+    model: GenerativeHModel,
+    coords_angstrom: Array,
+    lattice_angstrom: Array,
+) -> tuple[Array, Array]:
+    """Fused JIT prediction of `(h_on, h_off)` sliced to `dctx.d_orb` at `(coords, lattice)`."""
+    dctx_lat = eqx.tree_at(lambda c: c.lattice_angstrom, dctx, lattice_angstrom)
+    return _ml_predict_h_sliced(dctx_lat, model, coords_angstrom)
+
+
+@eqx.filter_jit
+def _jit_cell_ml_variational_forces_and_stress(
+    dctx: DifferentiableKSContext,
+    rf_tbl: ReciprocalFormFactorTable,
+    model: GenerativeHModel,
+    coords_angstrom: Array,
+    lattice_angstrom: Array,
+    xc_functional: XCFunctionalName = "PBE",
+    smearing_ev: float = 0.05,
+    smearing_type: SmearingType = "fd",
+    include_fock_residual_correction: bool = True,
+) -> tuple[Array, Array, Array, Array, Array]:
+    """Exact zero-SCF variational `(E_tot, F_free, forces, stress, max_fock_res)` for `model`.
+
+    When `include_fock_residual_correction=True`, adds the exact chain-rule non-self-consistency
+    correction `Tr[(H_KS[rho] - H_ML) * d(rho(H_ML, S))/d(u, eps)]` to both atomic forces and
+    the Cauchy stress tensor so `(forces, stress)` equals `-dF_var / d(R, eps)` to machine
+    precision even for zero-shot universal models with non-zero Fock residuals.
+    """
+    dctx_lat = eqx.tree_at(lambda c: c.lattice_angstrom, dctx, lattice_angstrom)
+    hon_0, hoff_0 = _ml_predict_h_sliced(dctx_lat, model, coords_angstrom)
+
+    e_tot, f_free, forces_hf, stress_hf = _jit_cell_forces_and_stress(
+        dctx,
+        rf_tbl,
+        hon_0,
+        hoff_0,
+        coords_angstrom,
+        lattice_angstrom,
+        xc_functional,
+        smearing_ev,
+        smearing_type,
+    )
+    if not include_fock_residual_correction:
+        return e_tot, f_free, forces_hf, stress_hf, jnp.asarray(0.0, dtype=jnp.float64)
+
+    s_on0, s_off0, h1_on0, h1_off0 = compute_one_electron_matrices_jax(
+        dctx.one_e_ctx, coords_angstrom, lattice_angstrom
+    )
+    r_on0, r_off0, _, _, _ = solve_realspace_rho_and_ew_jax(
+        hon_0,
+        hoff_0,
+        s_on0,
+        s_off0,
+        dctx.phases_fwd,
+        dctx.k_weights,
+        dctx.graph.edge_src,
+        dctx.graph.edge_dst,
+        dctx.graph.edge_mask,
+        dctx.n_real_atoms,
+        dctx.n_nodes_pad,
+        dctx.d_orb,
+        dctx.valid_orb_indices,
+        n_electrons=dctx.n_electrons,
+        smearing_ev=smearing_ev,
+        smearing_type=smearing_type,
+    )
+    _, hks_on, hks_off = _jit_cell_fock_from_rho(
+        dctx,
+        rf_tbl,
+        r_on0,
+        r_off0,
+        coords_angstrom,
+        lattice_angstrom,
+        h1_on0,
+        h1_off0,
+        xc_functional,
+    )
+    nm = dctx.graph.node_mask[:, None, None].astype(hon_0.dtype)
+    em = dctx.graph.edge_mask[:, None, None].astype(hoff_0.dtype)
+    res_on = jax.lax.stop_gradient((hks_on - hon_0) * nm)
+    res_off = jax.lax.stop_gradient((hks_off - hoff_0) * em)
+    max_fock_res = jnp.maximum(jnp.max(jnp.abs(res_on)), jnp.max(jnp.abs(res_off)))
+
+    def _res_proxy(u_disp: Array, strain: Array) -> Array:
+        eps_sym = 0.5 * (strain + strain.T)
+        def_mat = jnp.eye(3, dtype=lattice_angstrom.dtype) + eps_sym
+        lat_s = lattice_angstrom @ def_mat
+        coords_s = (coords_angstrom + u_disp) @ def_mat
+        dctx_s = eqx.tree_at(lambda c: c.lattice_angstrom, dctx, lat_s)
+        hon_s, hoff_s = _ml_predict_h_sliced(dctx_s, model, coords_s)
+        s_on_s, s_off_s, _, _ = compute_one_electron_matrices_jax(dctx.one_e_ctx, coords_s, lat_s)
+        r_on_s, r_off_s, _, _, _ = solve_realspace_rho_and_ew_jax(
+            hon_s,
+            hoff_s,
+            s_on_s,
+            s_off_s,
+            dctx.phases_fwd,
+            dctx.k_weights,
+            dctx.graph.edge_src,
+            dctx.graph.edge_dst,
+            dctx.graph.edge_mask,
+            dctx.n_real_atoms,
+            dctx.n_nodes_pad,
+            dctx.d_orb,
+            dctx.valid_orb_indices,
+            n_electrons=dctx.n_electrons,
+            smearing_ev=smearing_ev,
+            smearing_type=smearing_type,
+        )
+        return jnp.sum(res_on * r_on_s) + jnp.sum(res_off * r_off_s)
+
+    u0 = jnp.zeros_like(coords_angstrom)
+    eps0 = jnp.zeros((3, 3), dtype=lattice_angstrom.dtype)
+    g_res_u, g_res_eps = jax.grad(_res_proxy, argnums=(0, 1))(u0, eps0)
+    omega_ang3 = jnp.abs(jnp.linalg.det(lattice_angstrom))
+    stress_res = 0.5 * (g_res_eps + g_res_eps.T) / omega_ang3
+    return e_tot, f_free, forces_hf - g_res_u, stress_hf + stress_res, max_fock_res
+
+
+def compute_ml_variational_forces_and_stress_jax(
+    dctx: DifferentiableKSContext,
+    upf_map: Mapping[int, NormConservingUPF],
+    model: GenerativeHModel,
+    *,
+    coords_angstrom: Array | None = None,
+    lattice_angstrom: Array | None = None,
+    rf_table: ReciprocalFormFactorTable | None = None,
+    xc_functional: XCFunctionalName = "PBE",
+    smearing_ev: float = 0.05,
+    smearing_type: SmearingType = "fd",
+    include_fock_residual_correction: bool = True,
+) -> tuple[float, float, np.ndarray, np.ndarray, float]:
+    """Compute zero-SCF variational `(E_tot, F_free, forces, stress, max_fock_res)` for `model`."""
+    sm_type = normalize_smearing_type(smearing_type)
+    tbl = compile_reciprocal_form_factor_table(dctx, upf_map) if rf_table is None else rf_table
+    coords = dctx.cart_coords_angstrom if coords_angstrom is None else coords_angstrom
+    lat = dctx.lattice_angstrom if lattice_angstrom is None else lattice_angstrom
+    e_tot, f_free, forces, stress, max_res = _jit_cell_ml_variational_forces_and_stress(
+        dctx,
+        tbl,
+        model,
+        jnp.asarray(coords, dtype=jnp.float64),
+        jnp.asarray(lat, dtype=jnp.float64),
+        xc_functional,
+        float(smearing_ev),
+        sm_type,
+        bool(include_fock_residual_correction),
+    )
+    return float(e_tot), float(f_free), np.asarray(forces), np.asarray(stress), float(max_res)
+
+
+@eqx.filter_jit
 def _run_cell_scf_while_loop(
     dctx: DifferentiableKSContext,
     rf_tbl: ReciprocalFormFactorTable,
@@ -832,6 +986,8 @@ class RelaxationStep:
     pressure_gpa: float
     volume_ang3: float
     lattice_angstrom: np.ndarray
+    scf_iterations: int = 0
+    fock_residual_ev: float = 0.0
 
 
 @dataclass
@@ -850,6 +1006,7 @@ class RelaxationResult:
     stress_gpa: np.ndarray
     pressure_gpa: float
     history: list[RelaxationStep]
+    total_scf_iterations: int = 0
 
 
 def _build_voigt_mask(
@@ -907,12 +1064,13 @@ def relax_structure_jax(
     basis_map: Mapping[int, NumericalOrbitalBasis],
     upf_map: Mapping[int, NormConservingUPF],
     *,
-    mode: Literal["dft", "ml"] = "dft",
+    mode: Literal["dft", "ml", "ml_warmstart"] = "dft",
     model: GenerativeHModel | None = None,
     isif: Literal[2, 3, 4] = 3,
     relax_axes: tuple[bool, bool, bool] = (True, True, True),
     relax_shear: bool = True,
     cutoff_angstrom: float | None = None,
+    species_cutoffs: Mapping[int, float] | None = None,
     ecut_rho_ry: float = 80.0,
     kmesh: tuple[int, int, int] = (6, 6, 1),
     xc_functional: XCFunctionalName = "PBE",
@@ -924,6 +1082,7 @@ def relax_structure_jax(
     scf_tol_fock_ev: float = 1.0e-7,
     max_disp_ang: float = 0.08,
     max_strain_step: float = 0.025,
+    include_fock_residual_correction: bool = True,
     verbose: bool = True,
     verify_pp_orb_match: bool = True,
     net_charge: float | None = None,
@@ -940,25 +1099,41 @@ def relax_structure_jax(
         Boolean 3-tuple `(rx, ry, rz)` selecting active Cartesian axes for cell relaxation.
         For 2D monolayers/slabs with vacuum along `z`, use `(True, True, False)`.
     mode:
-        `"dft"` solves self-consistent Kohn-Sham DFT at every geometry; `"ml"` predicts
-        `(H_on, H_off)` with `model` without SCF and evaluates analytical HF+Pulay forces & stress.
+        - `"dft"`: solves self-consistent Kohn-Sham DFT at every geometry (cold-start + previous-step reuse).
+        - `"ml"`: zero-SCF `GenerativeHModel` relaxation using exact variational forces & stress
+          (when `include_fock_residual_correction=True`, includes the full Fock-residual chain-rule
+          term so zero-shot universal models remain strictly variational).
+        - `"ml_warmstart"`: predicts `(H_on, H_off)` with `model` at each geometry and polishes to
+          exact DFT convergence via on-device Pulay-DIIS SCF.
     """
-    if mode == "ml" and model is None:
-        raise ValueError("`model` is required when `mode='ml'`.")
+    if mode in ("ml", "ml_warmstart") and model is None:
+        raise ValueError(f"`model` is required when `mode={mode!r}`.")
+    if mode not in ("dft", "ml", "ml_warmstart"):
+        raise ValueError(f"Unsupported mode={mode!r}; expected 'dft', 'ml', or 'ml_warmstart'.")
     if isif not in (2, 3, 4):
         raise ValueError(f"Unsupported isif={isif}; expected 2, 3, or 4.")
     sm_type = normalize_smearing_type(smearing_type)
 
     uniq_z = tuple(sorted({int(z) for z in structure.atomic_numbers}))
-    rcut = (
-        float(model.config.cutoff)
-        if (cutoff_angstrom is None and model is not None)
-        else (
-            recommended_cutoff_angstrom(basis_map, upf_map, species=uniq_z)
-            if cutoff_angstrom is None
-            else float(cutoff_angstrom)
-        )
-    )
+    resolved_sp_cutoffs: dict[int, float] | None = None
+    if species_cutoffs is not None:
+        resolved_sp_cutoffs = {int(z): float(c) for z, c in species_cutoffs.items()}
+    elif model is not None and bool(getattr(model.config, "universal_basis", False)):
+        # Match HamiltonianPredictor per-species orbital cutoffs for universal multi-element models
+        resolved_sp_cutoffs = {
+            int(z): float(basis_map[int(z)].rcut_bohr * BOHR_TO_ANGSTROM + 0.05)
+            for z in uniq_z
+        }
+
+    if cutoff_angstrom is not None:
+        rcut = float(cutoff_angstrom)
+    elif model is not None:
+        rcut = float(model.config.cutoff)
+        if resolved_sp_cutoffs is not None:
+            rcut = max(rcut, 2.0 * max(resolved_sp_cutoffs.values()) + 0.1)
+    else:
+        rcut = float(recommended_cutoff_angstrom(basis_map, upf_map, species=uniq_z))
+
     voigt_mask = _build_voigt_mask(isif, relax_axes, relax_shear)
     active_voigt_idx = np.where(voigt_mask > 0.5)[0]
     n_atoms = structure.num_atoms
@@ -969,8 +1144,17 @@ def relax_structure_jax(
     omega0 = abs(float(np.linalg.det(structure.lattice)))
     cell_scale = max(float(np.cbrt(omega0)) * math.sqrt(max(n_atoms, 1)), 2.5)
 
-    def _build_ctx(cur_struct: CrystalStructure):
-        raw_g = build_periodic_graph(cur_struct, cutoff=rcut, species_table=uniq_z)
+    def _build_ctx(
+        cur_struct: CrystalStructure,
+        *,
+        fixed_grid_shape: tuple[int, int, int] | None = None,
+    ):
+        raw_g = build_periodic_graph(
+            cur_struct,
+            cutoff=rcut,
+            species_table=uniq_z,
+            species_cutoffs=resolved_sp_cutoffs,
+        )
         dctx = build_differentiable_ks_context(
             "relax_ctx",
             cur_struct,
@@ -982,6 +1166,7 @@ def relax_structure_jax(
             ecut_rho_ry=ecut_rho_ry,
             kmesh=kmesh,
             disp_margin_bohr=0.65,
+            grid_shape=fixed_grid_shape,
             verify_pp_orb_match=verify_pp_orb_match,
             net_charge=net_charge,
         )
@@ -993,16 +1178,20 @@ def relax_structure_jax(
     ref_lat = cur_lat.copy()
     ref_coords = cur_frac @ cur_lat
     dctx, rf_tbl = _build_ctx(structure)
+    fixed_grid_shape = dctx.grid_shape
 
     last_h: tuple[Array, Array] | None = None
     history: list[RelaxationStep] = []
+    total_scf_iters = 0
 
-    def _eval_at(lat_np: np.ndarray, frac_np: np.ndarray):
-        nonlocal dctx, rf_tbl, ref_lat, ref_coords, last_h
+    def _eval_at(lat_np: np.ndarray, frac_np: np.ndarray, *, use_ml_guess: bool = True):
+        nonlocal dctx, rf_tbl, ref_lat, ref_coords, last_h, total_scf_iters
         coords_np = frac_np @ lat_np
-        # Rebuild context if geometry drifted far from the compiled pair/block margin
+        # Rebuild context if geometry drifted far from the compiled pair/block margin;
+        # lock FFT grid_shape so variable-cell steps never suffer discrete grid jumps.
         lat_drift = float(np.max(np.abs(lat_np - ref_lat)) / max(np.max(np.abs(ref_lat)), 1.0))
         pos_drift = float(np.max(np.abs(coords_np - ref_coords)))
+        rebuilt = False
         if lat_drift > 0.035 or pos_drift > 0.18:
             tmp_st = CrystalStructure(
                 lattice=lat_np.copy(),
@@ -1011,10 +1200,11 @@ def relax_structure_jax(
                 fermi_energy_ev=structure.fermi_energy_ev,
                 magnetic_moments=structure.magnetic_moments,
             )
-            dctx, rf_tbl = _build_ctx(tmp_st)
+            dctx, rf_tbl = _build_ctx(tmp_st, fixed_grid_shape=fixed_grid_shape)
             ref_lat = lat_np.copy()
             ref_coords = coords_np.copy()
             last_h = None
+            rebuilt = True
 
         lat_j = jnp.asarray(lat_np, dtype=jnp.float64)
         coords_j = jnp.asarray(coords_np, dtype=jnp.float64)
@@ -1034,25 +1224,99 @@ def relax_structure_jax(
             )
             hon_j, hoff_j = jnp.asarray(scf.h_onsite_ev), jnp.asarray(scf.h_offsite_ev)
             last_h = (hon_j, hoff_j)
-        else:
-            assert model is not None
-            # Update graph edge vectors for the strained lattice & coords
-            dctx_lat = eqx.tree_at(lambda c: c.lattice_angstrom, dctx, lat_j)
-            hon_j, hoff_j = _ml_predict_h_sliced(dctx_lat, model, coords_j)
+            total_scf_iters += int(scf.iterations)
+            e_tot, f_free, forces, stress = compute_ks_forces_and_stress_jax(
+                dctx,
+                upf_map,
+                hon_j,
+                hoff_j,
+                coords_angstrom=coords_j,
+                lattice_angstrom=lat_j,
+                rf_table=rf_tbl,
+                xc_functional=xc_functional,
+                smearing_ev=smearing_ev,
+                smearing_type=sm_type,
+            )
+            return e_tot, f_free, forces, stress, int(scf.iterations), float(scf.max_fock_residual_ev), rebuilt
 
-        e_tot, f_free, forces, stress = compute_ks_forces_and_stress_jax(
+        if mode == "ml_warmstart":
+            assert model is not None
+            if last_h is None or use_ml_guess:
+                h_ml_on, h_ml_off = _jit_ml_predict_h_cell(dctx, model, coords_j, lat_j)
+                # Gauge-invariant density-matrix warm-start: H_ML -> rho_ML -> H_KS[rho_ML].
+                # Eliminates any constant potential-zero gauge offset (c * S) between the neural
+                # model and the KS engine on iteration 0 so Pulay-DIIS starts at ~meV residual.
+                s_on_w, s_off_w, h1_on_w, h1_off_w = compute_one_electron_matrices_jax(
+                    dctx.one_e_ctx, coords_j, lat_j
+                )
+                r_on_w, r_off_w, _, _, _ = solve_realspace_rho_and_ew_jax(
+                    h_ml_on,
+                    h_ml_off,
+                    s_on_w,
+                    s_off_w,
+                    dctx.phases_fwd,
+                    dctx.k_weights,
+                    dctx.graph.edge_src,
+                    dctx.graph.edge_dst,
+                    dctx.graph.edge_mask,
+                    dctx.n_real_atoms,
+                    dctx.n_nodes_pad,
+                    dctx.d_orb,
+                    dctx.valid_orb_indices,
+                    n_electrons=dctx.n_electrons,
+                    smearing_ev=smearing_ev,
+                    smearing_type=sm_type,
+                )
+                _, h_init_on, h_init_off = _jit_cell_fock_from_rho(
+                    dctx, rf_tbl, r_on_w, r_off_w, coords_j, lat_j, h1_on_w, h1_off_w, xc_functional
+                )
+                init_guess: tuple[Array, Array] = (h_init_on, h_init_off)
+            else:
+                init_guess = last_h
+            scf = _run_cell_scf(
+                dctx,
+                rf_tbl,
+                basis_map,
+                upf_map,
+                coords_j,
+                lat_j,
+                xc_functional=xc_functional,
+                smearing_ev=smearing_ev,
+                smearing_type=sm_type,
+                tol_fock_ev=scf_tol_fock_ev,
+                init_h=init_guess,
+            )
+            hon_j, hoff_j = jnp.asarray(scf.h_onsite_ev), jnp.asarray(scf.h_offsite_ev)
+            last_h = (hon_j, hoff_j)
+            total_scf_iters += int(scf.iterations)
+            e_tot, f_free, forces, stress = compute_ks_forces_and_stress_jax(
+                dctx,
+                upf_map,
+                hon_j,
+                hoff_j,
+                coords_angstrom=coords_j,
+                lattice_angstrom=lat_j,
+                rf_table=rf_tbl,
+                xc_functional=xc_functional,
+                smearing_ev=smearing_ev,
+                smearing_type=sm_type,
+            )
+            return e_tot, f_free, forces, stress, int(scf.iterations), float(scf.max_fock_residual_ev), rebuilt
+
+        assert model is not None
+        e_tot, f_free, forces, stress, fock_res = compute_ml_variational_forces_and_stress_jax(
             dctx,
             upf_map,
-            hon_j,
-            hoff_j,
+            model,
             coords_angstrom=coords_j,
             lattice_angstrom=lat_j,
             rf_table=rf_tbl,
             xc_functional=xc_functional,
             smearing_ev=smearing_ev,
             smearing_type=sm_type,
+            include_fock_residual_correction=include_fock_residual_correction,
         )
-        return e_tot, f_free, forces, stress
+        return e_tot, f_free, forces, stress, 0, fock_res, rebuilt
 
     def _active_stress_grad_and_max(stress_ev_ang3: np.ndarray, vol_ang3: float):
         # Project deviatoric part for ISIF=4 (fixed volume)
@@ -1082,8 +1346,37 @@ def relax_structure_jax(
     prev_g: np.ndarray | None = None
     cum_strain_voigt = np.zeros((6,), dtype=np.float64)
 
-    e_tot, f_free, forces, stress = _eval_at(cur_lat, cur_frac)
+    e_tot, f_free, forces, stress, scf_it, fock_res, _ = _eval_at(cur_lat, cur_frac, use_ml_guess=True)
     converged = False
+    use_backtracking = (mode in ("dft", "ml_warmstart")) or (
+        mode == "ml" and bool(include_fock_residual_correction)
+    )
+
+    def _apply_step(
+        base_lat: np.ndarray,
+        base_frac: np.ndarray,
+        base_cum_strain: np.ndarray,
+        step_dx_atoms: np.ndarray,
+        step_d_strain_v: np.ndarray,
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        cand_frac = base_frac + step_dx_atoms @ inv_lat0
+        cand_lat = base_lat.copy()
+        cand_cum = base_cum_strain.copy()
+        if n_cell_dof > 0:
+            d_eps = _voigt_to_tensor(step_d_strain_v)
+            cand_lat = base_lat @ (np.eye(3, dtype=np.float64) + d_eps)
+            if isif == 4:
+                # Exact volume preservation for ISIF=4
+                vol_ratio = abs(float(np.linalg.det(base_lat))) / max(
+                    abs(float(np.linalg.det(cand_lat))), 1.0e-12
+                )
+                active_diag = np.where(voigt_mask[:3] > 0.5)[0]
+                if len(active_diag) > 0:
+                    s_fac = vol_ratio ** (1.0 / float(len(active_diag)))
+                    for i in active_diag:
+                        cand_lat[:, i] *= s_fac
+            cand_cum = base_cum_strain + step_d_strain_v
+        return cand_lat, cand_frac, cand_cum
 
     for step in range(max_steps + 1):
         vol = abs(float(np.linalg.det(cur_lat)))
@@ -1104,6 +1397,8 @@ def relax_structure_jax(
                 pressure_gpa=pressure_gpa,
                 volume_ang3=vol,
                 lattice_angstrom=cur_lat.copy(),
+                scf_iterations=scf_it,
+                fock_residual_ev=fock_res,
             )
         )
         if verbose:
@@ -1113,7 +1408,7 @@ def relax_structure_jax(
             print(
                 f"[relax ISIF={isif} {mode}] step={step:2d} | F_free={f_free:.6f} eV | "
                 f"max|F|={max_f:.2e} eV/A | max|sigma|={max_s_gpa:.4f} GPa | "
-                f"a,b,c=({a_len:.5f}, {b_len:.5f}, {c_len:.5f}) A"
+                f"scf_it={scf_it:2d} | a,b,c=({a_len:.5f}, {b_len:.5f}, {c_len:.5f}) A"
             )
 
         if max_f <= fmax_ev_ang and max_s_gpa <= smax_gpa:
@@ -1175,26 +1470,41 @@ def relax_structure_jax(
         # Save state for next BFGS update
         prev_x = x_vec.copy()
         prev_g = g_vec.copy()
+        f_free_prev = f_free
 
-        # Apply fractional coordinate update and incremental cell strain cleanly
-        cur_frac = cur_frac + dx_atoms @ inv_lat0
-        if n_cell_dof > 0:
-            d_eps = _voigt_to_tensor(d_strain_v)
-            new_lat = cur_lat @ (np.eye(3, dtype=np.float64) + d_eps)
-            if isif == 4:
-                # Exact volume preservation for ISIF=4
-                vol_ratio = abs(float(np.linalg.det(cur_lat))) / max(
-                    abs(float(np.linalg.det(new_lat))), 1.0e-12
-                )
-                active_diag = np.where(voigt_mask[:3] > 0.5)[0]
-                if len(active_diag) > 0:
-                    s_fac = vol_ratio ** (1.0 / float(len(active_diag)))
-                    for i in active_diag:
-                        new_lat[:, i] *= s_fac
-            cur_lat = new_lat
-            cum_strain_voigt += d_strain_v
+        # Evaluate proposed step with backtracking safeguard on variational PES
+        alpha = 1.0
+        max_bt = 3 if use_backtracking else 0
+        best_trial = None
+        any_rebuilt = False
+        for bt in range(max_bt + 1):
+            trial_da = alpha * dx_atoms
+            trial_ds = alpha * d_strain_v
+            cand_lat, cand_frac, cand_cum = _apply_step(
+                cur_lat, cur_frac, cum_strain_voigt, trial_da, trial_ds
+            )
+            step_da = float(np.max(np.linalg.norm(trial_da, axis=-1))) if n_atoms > 0 else 0.0
+            step_ds = float(np.max(np.abs(trial_ds))) if n_cell_dof > 0 else 0.0
+            use_ml = (step_da > 0.015) or (step_ds > 0.005)
+            et_c, ff_c, f_c, s_c, scf_c, res_c, reb_c = _eval_at(
+                cand_lat, cand_frac, use_ml_guess=use_ml
+            )
+            any_rebuilt = any_rebuilt or reb_c
+            if best_trial is None or ff_c < best_trial[1]:
+                best_trial = (et_c, ff_c, f_c, s_c, scf_c, res_c, cand_lat, cand_frac, cand_cum)
+            if (not use_backtracking) or (ff_c <= f_free_prev + 1.0e-4):
+                break
+            alpha *= 0.5
 
-        e_tot, f_free, forces, stress = _eval_at(cur_lat, cur_frac)
+        assert best_trial is not None
+        e_tot, f_free, forces, stress, scf_it, fock_res, cur_lat, cur_frac, cum_strain_voigt = (
+            best_trial
+        )
+        if any_rebuilt or (use_backtracking and f_free > f_free_prev + 1.0e-4):
+            # Reset BFGS curvature across compiled-context rebuilds or rejected steps
+            prev_x = None
+            prev_g = None
+            h_inv = np.eye(n_tot_dof, dtype=np.float64) / 40.0
 
     final_coords = cur_frac @ cur_lat
     final_struct = CrystalStructure(
@@ -1218,4 +1528,5 @@ def relax_structure_jax(
         stress_gpa=stress_gpa_final,
         pressure_gpa=-float(np.trace(stress_gpa_final)) / 3.0,
         history=history,
+        total_scf_iterations=total_scf_iters,
     )

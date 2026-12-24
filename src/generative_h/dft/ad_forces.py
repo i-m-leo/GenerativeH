@@ -1868,6 +1868,7 @@ def build_differentiable_ks_context(
     kmesh: tuple[int, int, int] = (6, 6, 1),
     net_charge: float | None = None,
     disp_margin_bohr: float = 0.45,
+    grid_shape: tuple[int, int, int] | None = None,
     otf_block_config: OTFBlockConfig | None = None,
     verify_pp_orb_match: bool = True,
 ) -> DifferentiableKSContext:
@@ -1890,7 +1891,10 @@ def build_differentiable_ks_context(
     p_graph = _pad_periodic_graph_fast_np(raw_graph, max_nodes_pad, max_edges_pad, cutoff_angstrom)
 
     lat_bohr = structure.lattice / BOHR_TO_ANGSTROM
-    grid_shape = _choose_fft_grid_shape(lat_bohr, ecut_rho_ry)
+    if grid_shape is None:
+        grid_shape = _choose_fft_grid_shape(lat_bohr, ecut_rho_ry)
+    else:
+        grid_shape = (int(grid_shape[0]), int(grid_shape[1]), int(grid_shape[2]))
     n1, n2, n3 = grid_shape
     omega = abs(float(np.linalg.det(lat_bohr)))
 
@@ -3741,6 +3745,11 @@ def _ml_predict_h_sliced(
     dctx: DifferentiableKSContext, model: GenerativeHModel, coords: Array
 ) -> tuple[Array, Array]:
     g_r = update_graph_coords_jax(dctx.graph, coords, dctx.lattice_angstrom, dctx.cutoff_angstrom)
+    model_sp = tuple(int(z) for z in model.config.species_table)
+    if tuple(int(z) for z in dctx.species_table) != model_sp:
+        z_to_m = {z: i for i, z in enumerate(model_sp)}
+        remap = jnp.asarray([z_to_m[int(z)] for z in dctx.species_table], dtype=jnp.int32)
+        g_r = eqx.tree_at(lambda g: g.species_idx, g_r, remap[g_r.species_idx])
     hon, hoff = model(g_r)
     d_ctx = dctx.d_orb
     return hon[:, :d_ctx, :d_ctx], hoff[:, :d_ctx, :d_ctx]
