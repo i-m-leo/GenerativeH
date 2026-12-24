@@ -38,6 +38,7 @@ from generative_h.dft.density_matrix import (
     build_valid_orbital_indices,
     make_monkhorst_pack_kmesh,
     solve_bloch_density_matrix_jax,
+    solve_bloch_density_matrix_spin_jax,
 )
 from generative_h.dft.geometry_io import (
     DFTBackend,
@@ -55,6 +56,7 @@ from generative_h.dft.gpu_eigensolver import (
     compute_band_structure_gpu_jax,
     enable_xla_persistent_cache,
     run_nao_scf_fast_jax,
+    run_nao_scf_spin_jax,
 )
 from generative_h.dft.integrals import (
     compute_ewald_ion_energy_ev,
@@ -68,6 +70,7 @@ from generative_h.dft.ks_engine import (
     PeriodicKSContext,
     SCFResult,
     build_label_free_atomic_density,
+    build_label_free_atomic_density_spin,
     build_periodic_ks_contexts,
     evaluate_ks_energy_and_fock_jax,
     evaluate_ks_energy_and_fock_jit,
@@ -154,7 +157,13 @@ from generative_h.dft.unsupervised import (
     evaluate_against_oracle_samples,
     train_unsupervised_dft,
 )
-from generative_h.dft.xc import XCFunctionalName, lda_pw92_exc_density, pbe_exc_density
+from generative_h.dft.xc import (
+    XCFunctionalName,
+    lda_pw92_exc_density,
+    lda_pw92_spin_exc_density,
+    pbe_exc_density,
+    pbe_spin_exc_density,
+)
 
 __all__ = [
     "ADForceConstantResult",
@@ -211,6 +220,7 @@ __all__ = [
     "bloch_to_real_space_density_jax",
     "build_differentiable_ks_context",
     "build_label_free_atomic_density",
+    "build_label_free_atomic_density_spin",
     "build_periodic_ks_contexts",
     "build_single_otf_ks_context",
     "build_sparse_bloch_topology",
@@ -254,6 +264,7 @@ __all__ = [
     "hash_basis_and_upf_maps",
     "inspect_streaming_dataset_dry_run",
     "lda_pw92_exc_density",
+    "lda_pw92_spin_exc_density",
     "load_fock_target_cache",
     "load_geometry_dataset",
     "load_geometry_info_json",
@@ -267,6 +278,7 @@ __all__ = [
     "parse_upf_v2",
     "partition_active_grid_blocks",
     "pbe_exc_density",
+    "pbe_spin_exc_density",
     "real_ylm_quantum",
     "real_ylm_quantum_jax",
     "recommended_cutoff_angstrom",
@@ -277,10 +289,12 @@ __all__ = [
     "run_differentiable_scf",
     "run_nao_scf",
     "run_nao_scf_fast_jax",
+    "run_nao_scf_spin_jax",
     "run_streaming_unsupervised_schedule",
     "save_fock_target_cache",
     "save_streaming_resume_state",
     "solve_bloch_density_matrix_jax",
+    "solve_bloch_density_matrix_spin_jax",
     "solve_realspace_rho_and_ew_jax",
     "train_unsupervised_dft",
     "train_unsupervised_dft_streaming",

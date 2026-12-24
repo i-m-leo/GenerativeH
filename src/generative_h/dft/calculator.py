@@ -24,7 +24,11 @@ import jax.numpy as jnp
 import numpy as np
 
 from generative_h.dft.density_matrix import SmearingType
-from generative_h.dft.gpu_eigensolver import EigensolverMode, enable_xla_persistent_cache
+from generative_h.dft.gpu_eigensolver import (
+    EigensolverMode,
+    enable_xla_persistent_cache,
+    run_nao_scf_spin_jax,
+)
 from generative_h.dft.ks_engine import build_periodic_ks_contexts, run_nao_scf
 from generative_h.dft.orb_upf import (
     NormConservingUPF,
@@ -63,6 +67,7 @@ class DFTResult(HamiltonianResult):
     max_residual_ev: float = 0.0
     forces_ev_ang: np.ndarray | None = None
     stress_gpa: np.ndarray | None = None
+    total_magnetization: float | None = None
     relaxed: bool = False
     relax_steps: int = 0
     backend: str = "jax"
@@ -189,6 +194,7 @@ class KohnShamDFT:
         eigensolver: EigensolverMode = "auto",
         cache_phi_max_gb: float = 8.0,
         compilation_cache_dir: str | Path | None = None,
+        verify_pp_orb_match: bool = True,
         reuse_existing: bool = True,
         verbose: bool = False,
     ) -> None:
@@ -230,13 +236,14 @@ class KohnShamDFT:
             if compilation_cache_dir is not None
             else None
         )
+        self.verify_pp_orb_match = bool(verify_pp_orb_match)
         self.reuse_existing = bool(reuse_existing)
         self.verbose = bool(verbose)
 
     def _run_jax_backend(self) -> DFTResult:
-        if self.spin_polarized:
+        if self.spin_polarized and self.max_ionic_steps > 0:
             raise NotImplementedError(
-                "Collinear spin polarization is not yet supported in the pure-JAX NAO-DFT backend."
+                "Ionic relaxation with collinear spin polarization is not yet supported in the pure-JAX backend."
             )
         if self.compilation_cache_dir is not None:
             enable_xla_persistent_cache(self.compilation_cache_dir)
@@ -250,6 +257,7 @@ class KohnShamDFT:
                 self.basis_dir,
                 required_species=uniq_z,
                 pao_overrides=self.pao_overrides,
+                verify_pp_orb_match=self.verify_pp_orb_match,
             )
         else:
             raise ValueError(
@@ -315,23 +323,40 @@ class KohnShamDFT:
             base_kmesh=kmesh,
             species_table=sp_table,
             backend=self.jax_grid_backend,
+            verify_pp_orb_match=self.verify_pp_orb_match,
             net_charge=self.net_charge,
         )
         ctx = ctxs[0]
-        scf = run_nao_scf(
-            ctx,
-            bmap,
-            umap,
-            xc_functional=xc_name,
-            smearing_ev=self.smearing,
-            smearing_type=self.smearing_type,
-            max_iter=self.max_cycle,
-            mix_beta=self.mix_beta,
-            diis_history=self.diis_space,
-            tol_fock_ev=self.conv_tol,
-            eigensolver=self.eigensolver,
-            cache_phi_max_gb=self.cache_phi_max_gb,
-        )
+        if self.spin_polarized:
+            scf = run_nao_scf_spin_jax(
+                ctx,
+                bmap,
+                umap,
+                xc_functional=xc_name,
+                smearing_ev=self.smearing,
+                smearing_type=self.smearing_type,
+                max_iter=self.max_cycle,
+                mix_beta=self.mix_beta,
+                diis_history=self.diis_space,
+                tol_fock_ev=self.conv_tol,
+                initial_magnetic_moments=active_struct.magnetic_moments,
+                cache_phi_max_gb=self.cache_phi_max_gb,
+            )
+        else:
+            scf = run_nao_scf(
+                ctx,
+                bmap,
+                umap,
+                xc_functional=xc_name,
+                smearing_ev=self.smearing,
+                smearing_type=self.smearing_type,
+                max_iter=self.max_cycle,
+                mix_beta=self.mix_beta,
+                diis_history=self.diis_space,
+                tol_fock_ev=self.conv_tol,
+                eigensolver=self.eigensolver,
+                cache_phi_max_gb=self.cache_phi_max_gb,
+            )
 
         # Slice padded context arrays back to exact real atom/edge counts
         n_real = ctx.n_real_atoms
@@ -342,18 +367,59 @@ class KohnShamDFT:
         s_on_np = np.asarray(ctx.s_onsite[:n_real, :d_loc, :d_loc], dtype=np.float64)
         s_off_np = np.asarray(ctx.s_offsite[:e_real, :d_loc, :d_loc], dtype=np.float64)
 
+        if self.spin_polarized:
+            # Pack collinear (2, ..., d_loc, d_loc) into OpenMX-compatible spinful (..., 2*d_loc, 2*d_loc)
+            site_d = [bmap[int(active_struct.atomic_numbers[ia])].num_orbitals for ia in range(n_real)]
+            h_on_out = np.zeros((n_real, 2 * d_loc, 2 * d_loc), dtype=np.complex128)
+            s_on_out = np.zeros((n_real, 2 * d_loc, 2 * d_loc), dtype=np.float64)
+            for ia in range(n_real):
+                di = site_d[ia]
+                h_on_out[ia, :di, :di] = scf.h_onsite_ev[0, ia, :di, :di]
+                h_on_out[ia, di : 2 * di, di : 2 * di] = scf.h_onsite_ev[1, ia, :di, :di]
+                s_on_out[ia, :di, :di] = s_on_np[ia, :di, :di]
+                s_on_out[ia, di : 2 * di, di : 2 * di] = s_on_np[ia, :di, :di]
+            src_real = np.asarray(raw_graph.edge_src, dtype=np.int32)
+            dst_real = np.asarray(raw_graph.edge_dst, dtype=np.int32)
+            h_off_out = np.zeros((e_real, 2 * d_loc, 2 * d_loc), dtype=np.complex128)
+            s_off_out = np.zeros((e_real, 2 * d_loc, 2 * d_loc), dtype=np.float64)
+            for ee in range(e_real):
+                di = site_d[int(src_real[ee])]
+                dj = site_d[int(dst_real[ee])]
+                h_off_out[ee, :di, :dj] = scf.h_offsite_ev[0, ee, :di, :dj]
+                h_off_out[ee, di : 2 * di, dj : 2 * dj] = scf.h_offsite_ev[1, ee, :di, :dj]
+                s_off_out[ee, :di, :dj] = s_off_np[ee, :di, :dj]
+                s_off_out[ee, di : 2 * di, dj : 2 * dj] = s_off_np[ee, :di, :dj]
+            mag_out = (
+                np.stack(
+                    [
+                        np.zeros((n_real,), dtype=np.float64),
+                        np.zeros((n_real,), dtype=np.float64),
+                        np.asarray(scf.atomic_magnetic_moments, dtype=np.float64),
+                    ],
+                    axis=-1,
+                )
+                if scf.atomic_magnetic_moments is not None
+                else active_struct.magnetic_moments
+            )
+        else:
+            h_on_out = np.asarray(scf.h_onsite_ev[:n_real, :d_loc, :d_loc], dtype=np.float64)
+            h_off_out = np.asarray(scf.h_offsite_ev[:e_real, :d_loc, :d_loc], dtype=np.float64)
+            s_on_out = s_on_np
+            s_off_out = s_off_np
+            mag_out = active_struct.magnetic_moments
+
         final_struct = CrystalStructure(
             lattice=np.asarray(active_struct.lattice, dtype=np.float64),
             atomic_numbers=np.asarray(active_struct.atomic_numbers, dtype=np.int32),
             cart_coords=np.asarray(active_struct.cart_coords, dtype=np.float64),
             fermi_energy_ev=float(scf.fermi_energy_ev),
-            magnetic_moments=active_struct.magnetic_moments,
+            magnetic_moments=mag_out,
             net_charge=self.net_charge,
         )
         clean_graph = eqx.tree_at(
             lambda g: (g.s_onsite, g.s_offsite),
             raw_graph,
-            (jnp.asarray(s_on_np, dtype=jnp.float64), jnp.asarray(s_off_np, dtype=jnp.float64)),
+            (jnp.asarray(s_on_out, dtype=jnp.float64), jnp.asarray(s_off_out, dtype=jnp.float64)),
             is_leaf=lambda x: x is None,
         )
 
@@ -361,11 +427,11 @@ class KohnShamDFT:
             structure=final_struct,
             graph=clean_graph,
             element_orbitals=elem_orbs,
-            h_onsite=np.asarray(scf.h_onsite_ev[:n_real, :d_loc, :d_loc], dtype=np.float64),
-            h_offsite=np.asarray(scf.h_offsite_ev[:e_real, :d_loc, :d_loc], dtype=np.float64),
-            s_onsite=s_on_np,
-            s_offsite=s_off_np,
-            spinful=False,
+            h_onsite=h_on_out,
+            h_offsite=h_off_out,
+            s_onsite=s_on_out,
+            s_offsite=s_off_out,
+            spinful=bool(self.spin_polarized),
             fermi_energy_ev=float(scf.fermi_energy_ev),
             n_electrons=float(ctx.n_electrons),
             converged=bool(scf.converged),
@@ -376,6 +442,7 @@ class KohnShamDFT:
             max_residual_ev=float(scf.max_fock_residual_ev),
             forces_ev_ang=forces_out,
             stress_gpa=stress_out,
+            total_magnetization=scf.total_magnetization,
             relaxed=relaxed,
             relax_steps=relax_steps,
             backend="jax",

@@ -1032,7 +1032,28 @@ def load_openmx_deeph_directory(
     spinful = bool(info.get("isspinful", info.get("spinful", False)))
     fermi_ev = float(info.get("fermi_level", info.get("fermi_energy_eV", 0.0)))
     mag_raw = info.get("magnetic_moments_bohr_mag")
-    mag_arr = np.asarray(mag_raw, dtype=np.float64) if mag_raw is not None else None
+    mag_arr: np.ndarray | None = None
+    if mag_raw is not None:
+        mag_arr = np.asarray(mag_raw, dtype=np.float64)
+    elif (dpath / "magmom.txt").exists():
+        # xDeepH format: 4 columns [is_magnetic, |m|_muB, theta_deg, phi_deg] or 3 columns [mx, my, mz]
+        m_tbl = np.atleast_2d(np.loadtxt(dpath / "magmom.txt", dtype=np.float64))
+        if m_tbl.shape[1] == 4:
+            r_eff = m_tbl[:, 0] * m_tbl[:, 1]
+            theta = np.deg2rad(m_tbl[:, 2])
+            phi = np.deg2rad(m_tbl[:, 3])
+            mag_arr = np.stack(
+                [
+                    r_eff * np.sin(theta) * np.cos(phi),
+                    r_eff * np.sin(theta) * np.sin(phi),
+                    r_eff * np.cos(theta),
+                ],
+                axis=-1,
+            )
+        elif m_tbl.shape[1] == 3:
+            mag_arr = m_tbl
+        else:
+            raise ValueError(f"Unsupported magmom.txt shape {m_tbl.shape} in {dpath / 'magmom.txt'}.")
 
     structure = CrystalStructure(
         lattice=lat,
@@ -1548,14 +1569,30 @@ def run_openmx_dft(
             "Atoms.SpeciesAndCoordinates.Unit Ang",
             "<Atoms.SpeciesAndCoordinates",
         ]
+        mags_collinear: np.ndarray | None = None
+        if spin_polarized and structure.magnetic_moments is not None:
+            m_arr = np.asarray(structure.magnetic_moments, dtype=np.float64)
+            if m_arr.ndim == 2 and m_arr.shape[1] == 3:
+                norm_m = np.linalg.norm(m_arr, axis=-1)
+                mz = m_arr[:, 2]
+                mags_collinear = np.where(np.abs(mz) > 1e-12, np.sign(mz) * norm_m, norm_m)
+            else:
+                mags_collinear = m_arr.reshape(-1)
         for idx, (z, xyz) in enumerate(
             zip(zs, np.asarray(structure.cart_coords, dtype=np.float64), strict=True), start=1
         ):
             sym = ELEMENT_SYMBOLS[z]
-            half_e = 0.5 * val_e_by_z[z]
+            zv = val_e_by_z[z]
+            if mags_collinear is not None:
+                mi = float(np.clip(mags_collinear[idx - 1], -zv, zv))
+                n_up = 0.5 * (zv + mi)
+                n_dn = 0.5 * (zv - mi)
+            else:
+                n_up = 0.5 * zv
+                n_dn = 0.5 * zv
             lines.append(
                 f"  {idx:3d}  {sym:2s}  {xyz[0]:16.10f}  {xyz[1]:16.10f}  {xyz[2]:16.10f}  "
-                f"{half_e:.2f}  {half_e:.2f}"
+                f"{n_up:.4f}  {n_dn:.4f}"
             )
         lat = np.asarray(structure.lattice, dtype=np.float64)
         lines += [

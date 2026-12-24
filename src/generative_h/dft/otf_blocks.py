@@ -39,7 +39,13 @@ from generative_h.dft.orb_upf import (
     NumericalOrbitalBasis,
     validate_pp_orb_maps,
 )
-from generative_h.dft.xc import XCFunctionalName, lda_pw92_exc_density, pbe_exc_density
+from generative_h.dft.xc import (
+    XCFunctionalName,
+    lda_pw92_exc_density,
+    lda_pw92_spin_exc_density,
+    pbe_exc_density,
+    pbe_spin_exc_density,
+)
 from generative_h.graph import (
     CrystalStructure,
     PeriodicCrystalGraph,
@@ -1508,6 +1514,58 @@ def ks_hartree_and_xc_ev(
     return e_hartree_ha * HARTREE_TO_EV, e_xc_ha * HARTREE_TO_EV
 
 
+def ks_hartree_and_xc_spin_ev(
+    n_up_full: Array,
+    n_dn_full: Array,
+    g_cart_masked: Array,
+    coulomb_kernel: Array,
+    omega_bohr3: Array,
+    dv_bohr3: Array,
+    xc_functional: XCFunctionalName = "PBE",
+    rho_core_full: Array | None = None,
+) -> tuple[Array, Array]:
+    """Collinear spin-polarized 3D-FFT Hartree and XC energies `(e_hartree_ev, e_xc_ev)`.
+
+    Hartree uses total valence density `n_tot = n_up_full + n_dn_full`, while XC splits any
+    unpolarized NLCC core density equally (`0.5 * rho_core_full`) between spin channels.
+    """
+    n1, n2, n3 = n_up_full.shape
+    n_grid_tot = n1 * n2 * n3
+
+    n_tot_val = n_up_full + n_dn_full
+    fft_ntot = jnp.fft.fftn(n_tot_val)
+    n_g = fft_ntot / float(n_grid_tot)
+    e_hartree_ha = 0.5 * omega_bohr3 * jnp.sum(coulomb_kernel * (jnp.abs(n_g) ** 2))
+
+    if rho_core_full is None:
+        n_xc_up = n_up_full
+        n_xc_dn = n_dn_full
+    else:
+        half_core = 0.5 * rho_core_full
+        n_xc_up = n_up_full + half_core
+        n_xc_dn = n_dn_full + half_core
+
+    if xc_functional == "PBE":
+        fft_up = jnp.fft.fftn(n_xc_up)
+        fft_dn = jnp.fft.fftn(n_xc_dn)
+        gu_x = jnp.real(jnp.fft.ifftn(1.0j * g_cart_masked[..., 0] * fft_up))
+        gu_y = jnp.real(jnp.fft.ifftn(1.0j * g_cart_masked[..., 1] * fft_up))
+        gu_z = jnp.real(jnp.fft.ifftn(1.0j * g_cart_masked[..., 2] * fft_up))
+        gd_x = jnp.real(jnp.fft.ifftn(1.0j * g_cart_masked[..., 0] * fft_dn))
+        gd_y = jnp.real(jnp.fft.ifftn(1.0j * g_cart_masked[..., 1] * fft_dn))
+        gd_z = jnp.real(jnp.fft.ifftn(1.0j * g_cart_masked[..., 2] * fft_dn))
+        sigma_uu = (gu_x**2) + (gu_y**2) + (gu_z**2)
+        sigma_dd = (gd_x**2) + (gd_y**2) + (gd_z**2)
+        sigma_tot = ((gu_x + gd_x) ** 2) + ((gu_y + gd_y) ** 2) + ((gu_z + gd_z) ** 2)
+        e_xc_ha = dv_bohr3 * jnp.sum(
+            pbe_spin_exc_density(n_xc_up, n_xc_dn, sigma_uu, sigma_dd, sigma_tot)
+        )
+    else:
+        e_xc_ha = dv_bohr3 * jnp.sum(lda_pw92_spin_exc_density(n_xc_up, n_xc_dn))
+
+    return e_hartree_ha * HARTREE_TO_EV, e_xc_ha * HARTREE_TO_EV
+
+
 def ks_grid_potential_terms_ev(
     n_full: Array,
     vloc_full_ha: Array,
@@ -1704,6 +1762,140 @@ _JIT_OTF_FOCK_TENSORS = jax.jit(
     evaluate_otf_energy_and_fock_tensors,
     static_argnames=("grid_shape", "xc_functional"),
 )
+
+
+def _pot_energy_spin_total_ev(
+    n_spin_pair: tuple[Array, Array],
+    vloc_full_ha: Array,
+    g_cart_masked: Array,
+    coulomb_kernel: Array,
+    omega_bohr3: Array,
+    dv_bohr3: Array,
+    xc_functional: XCFunctionalName,
+    rho_core_full: Array | None,
+) -> Array:
+    n_up_full, n_dn_full = n_spin_pair
+    e_loc = dv_bohr3 * jnp.sum((n_up_full + n_dn_full) * vloc_full_ha) * HARTREE_TO_EV
+    e_h, e_xc = ks_hartree_and_xc_spin_ev(
+        n_up_full,
+        n_dn_full,
+        g_cart_masked,
+        coulomb_kernel,
+        omega_bohr3,
+        dv_bohr3,
+        xc_functional,
+        rho_core_full=rho_core_full,
+    )
+    return e_loc + e_h + e_xc
+
+
+_POT_SPIN_VAL_AND_GRAD = jax.value_and_grad(_pot_energy_spin_total_ev, argnums=0)
+
+
+def evaluate_otf_energy_and_fock_spin_tensors(
+    rho_onsite_spin: Array,  # (2, N_nodes_pad, D, D)
+    rho_offsite_spin: Array,  # (2, N_edges_pad, D, D)
+    lattice_bohr: Array,
+    h1e_onsite_ev: Array,
+    h1e_offsite_ev: Array,
+    vloc_full_ha: Array,
+    g_cart_masked: Array,
+    coulomb_kernel: Array,
+    blk_grid_idx: Array,
+    blk_point_mask: Array,
+    blk_img_centers_bohr: Array,
+    blk_img_sp_idx: Array,
+    blk_img_valid: Array,
+    blk_pair_is_onsite: Array,
+    blk_pair_is_offsite: Array,
+    blk_pair_idx: Array,
+    basis_table: CompiledOrbitalBasisTable,
+    node_mask: Array,
+    edge_mask: Array,
+    conj_edge_index: Array,
+    omega_bohr3: Array,
+    dv_bohr3: Array,
+    e_ewald_ev: Array,
+    grid_shape: tuple[int, int, int],
+    xc_functional: XCFunctionalName = "PBE",
+    rho_core_full: Array | None = None,
+    cached_phi_blocks: Array | None = None,
+) -> tuple[Array, Array, Array]:
+    """Collinear spin-polarized OTF `(e_total_ev, h_ks_onsite_spin_ev, h_ks_offsite_spin_ev)`."""
+    validate_dft_backend_options("otf", xc_functional=xc_functional, dtype=rho_onsite_spin.dtype)
+    rho_on_tot = rho_onsite_spin[0] + rho_onsite_spin[1]
+    rho_off_tot = rho_offsite_spin[0] + rho_offsite_spin[1]
+    e_1e_ev = jnp.sum(rho_on_tot * h1e_onsite_ev) + jnp.sum(rho_off_tot * h1e_offsite_ev)
+
+    def _grid_n(r_on: Array, r_off: Array) -> Array:
+        return evaluate_otf_grid_density_jax(
+            r_on,
+            r_off,
+            lattice_bohr,
+            blk_grid_idx,
+            blk_point_mask,
+            blk_img_centers_bohr,
+            blk_img_sp_idx,
+            blk_img_valid,
+            blk_pair_is_onsite,
+            blk_pair_is_offsite,
+            blk_pair_idx,
+            basis_table,
+            grid_shape,
+            cached_phi_blocks=cached_phi_blocks,
+        )
+
+    n_up_full = _grid_n(rho_onsite_spin[0], rho_offsite_spin[0])
+    n_dn_full = _grid_n(rho_onsite_spin[1], rho_offsite_spin[1])
+
+    e_pot_ev, (v_up_ev, v_dn_ev) = _POT_SPIN_VAL_AND_GRAD(
+        (n_up_full, n_dn_full),
+        vloc_full_ha,
+        g_cart_masked,
+        coulomb_kernel,
+        omega_bohr3,
+        dv_bohr3,
+        xc_functional,
+        rho_core_full,
+    )
+
+    n_nodes_pad = int(rho_onsite_spin.shape[1])
+    n_edges_pad = int(rho_offsite_spin.shape[1])
+    node_m = node_mask[:, None, None].astype(h1e_onsite_ev.dtype)
+    edge_m = edge_mask[:, None, None].astype(h1e_offsite_ev.dtype)
+
+    def _proj_spin(v_s: Array) -> tuple[Array, Array]:
+        h_pot_on, h_pot_off = _assemble_otf_fock_from_vks_jax(
+            v_s,
+            lattice_bohr,
+            blk_grid_idx,
+            blk_point_mask,
+            blk_img_centers_bohr,
+            blk_img_sp_idx,
+            blk_img_valid,
+            blk_pair_is_onsite,
+            blk_pair_is_offsite,
+            blk_pair_idx,
+            basis_table,
+            n_nodes_pad,
+            n_edges_pad,
+            grid_shape,
+            cached_phi_blocks=cached_phi_blocks,
+        )
+        h_on_raw = h1e_onsite_ev + h_pot_on
+        h_off_raw = h1e_offsite_ev + h_pot_off
+        h_on = 0.5 * (h_on_raw + jnp.swapaxes(h_on_raw, -1, -2)) * node_m
+        h_off_conj = jnp.swapaxes(h_off_raw[conj_edge_index], -1, -2)
+        h_off = 0.5 * (h_off_raw + h_off_conj) * edge_m
+        return h_on, h_off
+
+    h_on_up, h_off_up = _proj_spin(v_up_ev)
+    h_on_dn, h_off_dn = _proj_spin(v_dn_ev)
+    return (
+        e_1e_ev + e_pot_ev + e_ewald_ev,
+        jnp.stack([h_on_up, h_on_dn], axis=0),
+        jnp.stack([h_off_up, h_off_dn], axis=0),
+    )
 
 
 def build_single_otf_ks_context(

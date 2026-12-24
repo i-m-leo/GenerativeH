@@ -406,6 +406,52 @@ def solve_bloch_density_matrix_jax(
     return rho_ao, minus_ts, mu
 
 
+def solve_bloch_density_matrix_spin_jax(
+    hk_spin: Array,
+    chol_inv_sk: Array,
+    k_weights: Array,
+    *,
+    n_electrons: float,
+    smearing_ev: float = 0.05,
+    smearing_type: SmearingType = "fd",
+) -> tuple[Array, Array, Array]:
+    """Collinear spin-polarized solver `H_s(k) C_s = S(k) C_s E_s` with common chemical potential `mu`.
+
+    Parameters
+    ----------
+    hk_spin:
+        `(2, N_k, M, M)` complex128 Hermitian Bloch Hamiltonians in eV (`0 = up`, `1 = down`).
+    chol_inv_sk:
+        `(N_k, M, M)` precomputed inverse Cholesky factors `W_k = L_k^{-1}`.
+    k_weights:
+        `(N_k,)` normalized Brillouin-zone weights (`sum(k_weights) = 1`).
+    """
+    sm_type = normalize_smearing_type(smearing_type)
+    n_k = int(chol_inv_sk.shape[0])
+    w_dag = jnp.conj(jnp.swapaxes(chol_inv_sk, -1, -2))
+    h_ortho_spin = chol_inv_sk[None, :, :, :] @ hk_spin @ w_dag[None, :, :, :]
+    h_ortho_spin = 0.5 * (h_ortho_spin + jnp.conj(jnp.swapaxes(h_ortho_spin, -1, -2)))
+
+    m_dim = int(h_ortho_spin.shape[-1])
+    h_flat = h_ortho_spin.reshape(2 * n_k, m_dim, m_dim)
+    wk_flat = jnp.concatenate([k_weights, k_weights], axis=0)
+
+    # spin_degeneracy = 1.0 since both spin-up and spin-down channels are solved explicitly
+    rho_re, rho_im, minus_ts, mu = _orthonormal_fermi_dirac_real_boundary(
+        jnp.real(h_flat),
+        jnp.imag(h_flat),
+        wk_flat,
+        float(n_electrons),
+        float(smearing_ev),
+        1.0,
+        sm_type,
+    )
+    rho_ortho_spin = (rho_re + 1.0j * rho_im).reshape(2, n_k, m_dim, m_dim)
+    rho_ao_spin = w_dag[None, :, :, :] @ rho_ortho_spin @ chol_inv_sk[None, :, :, :]
+    rho_ao_spin = 0.5 * (rho_ao_spin + jnp.conj(jnp.swapaxes(rho_ao_spin, -1, -2)))
+    return rho_ao_spin, minus_ts, mu
+
+
 def bloch_to_real_space_density_jax(
     rho_k: Array,
     k_weights: Array,

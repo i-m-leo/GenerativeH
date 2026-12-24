@@ -24,16 +24,19 @@ from generative_h.dft.density_matrix import (
     normalize_smearing_type,
     smearing_occ_deriv_entropy_jax,
     smearing_occ_per_spin_jax,
+    solve_bloch_density_matrix_spin_jax,
 )
 from generative_h.dft.ks_engine import (
     AnyKSContext,
     PeriodicKSContext,
     SCFResult,
     build_label_free_atomic_density,
+    build_label_free_atomic_density_spin,
 )
 from generative_h.dft.orb_upf import NormConservingUPF, NumericalOrbitalBasis
 from generative_h.dft.otf_blocks import (
     PeriodicOTFContext,
+    evaluate_otf_energy_and_fock_spin_tensors,
     evaluate_otf_energy_and_fock_tensors,
     precompute_otf_phi_blocks_jax,
 )
@@ -1381,6 +1384,563 @@ def run_nao_scf_fast_jax(
         h_offsite_ev=np.asarray(h_off_f),
         rho_onsite=np.asarray(r_on_f),
         rho_offsite=np.asarray(r_off_f),
+    )
+
+
+def _run_scf_spin_loop_core(
+    r_on_spin_init: Array,
+    r_off_spin_init: Array,
+    fock_spin_fn,
+    chol_inv_sk: Array,
+    phases_fwd: Array,
+    k_weights: Array,
+    edge_src: Array,
+    edge_dst: Array,
+    edge_mask: Array,
+    valid_orb_indices: Array,
+    *,
+    n_real_atoms: int,
+    n_nodes_pad: int,
+    d_orb: int,
+    n_electrons: float,
+    smearing_ev: float,
+    smearing_type: SmearingType,
+    max_iter: Array,
+    mix_beta: Array,
+    diis_history: int,
+    tol_fock_ev: Array,
+):
+    """On-device collinear spin-polarized Pulay-DIIS SCF loop (`jax.lax.while_loop`)."""
+    on_shape = r_on_spin_init.shape
+    off_shape = r_off_spin_init.shape
+    n_on_flat = int(np.prod(on_shape))
+    n_tot_vec = n_on_flat + int(np.prod(off_shape))
+    h_cap = max(2, int(diis_history))
+    use_diis = int(diis_history) >= 2
+
+    def _pack(a_on: Array, a_off: Array) -> Array:
+        return jnp.concatenate([a_on.reshape(-1), a_off.reshape(-1)], axis=0)
+
+    def _unpack(vec: Array) -> tuple[Array, Array]:
+        return vec[:n_on_flat].reshape(on_shape), vec[n_on_flat:].reshape(off_shape)
+
+    e0, h_on0, h_off0 = fock_spin_fn(r_on_spin_init, r_off_spin_init)
+    h_hist0 = jnp.zeros((h_cap, n_tot_vec), dtype=jnp.float64)
+    r_hist0 = jnp.zeros((h_cap, n_tot_vec), dtype=jnp.float64)
+
+    def _cond(state):
+        it, converged, *_ = state
+        return (it < max_iter) & (~converged)
+
+    def _body(state):
+        it, _conv, h_on, h_off, _r_on, _r_off, _e_tot, _mu, _max_r, h_hist, r_hist, cnt = state
+
+        hk_up = assemble_bloch_jax(
+            h_on[0],
+            h_off[0],
+            phases_fwd,
+            edge_src,
+            edge_dst,
+            n_real_atoms,
+            edge_mask=edge_mask,
+            valid_orb_indices=valid_orb_indices,
+        )
+        hk_dn = assemble_bloch_jax(
+            h_on[1],
+            h_off[1],
+            phases_fwd,
+            edge_src,
+            edge_dst,
+            n_real_atoms,
+            edge_mask=edge_mask,
+            valid_orb_indices=valid_orb_indices,
+        )
+        hk_spin = jnp.stack([hk_up, hk_dn], axis=0)
+        rk_spin, _, mu_j = solve_bloch_density_matrix_spin_jax(
+            hk_spin,
+            chol_inv_sk,
+            k_weights,
+            n_electrons=n_electrons,
+            smearing_ev=smearing_ev,
+            smearing_type=smearing_type,
+        )
+        r_on_u, r_off_u = bloch_to_real_space_density_jax(
+            rk_spin[0],
+            k_weights,
+            phases_fwd,
+            edge_src,
+            edge_dst,
+            n_real_atoms,
+            n_nodes_pad,
+            edge_mask=edge_mask,
+            d_orb=d_orb,
+            valid_orb_indices=valid_orb_indices,
+        )
+        r_on_d, r_off_d = bloch_to_real_space_density_jax(
+            rk_spin[1],
+            k_weights,
+            phases_fwd,
+            edge_src,
+            edge_dst,
+            n_real_atoms,
+            n_nodes_pad,
+            edge_mask=edge_mask,
+            d_orb=d_orb,
+            valid_orb_indices=valid_orb_indices,
+        )
+        r_on_out = jnp.stack([r_on_u, r_on_d], axis=0)
+        r_off_out = jnp.stack([r_off_u, r_off_d], axis=0)
+
+        e_new, h_on_new, h_off_new = fock_spin_fn(r_on_out, r_off_out)
+        v_in = _pack(h_on, h_off)
+        v_out = _pack(h_on_new, h_off_new)
+        max_r_new = jnp.max(jnp.abs(v_out - v_in))
+        is_conv = max_r_new < tol_fock_ev
+
+        v_next, h_hist_n, r_hist_n, cnt_n = _gpu_diis_update(
+            v_in, v_out, h_hist, r_hist, cnt, mix_beta, use_diis=use_diis
+        )
+        h_on_mix, h_off_mix = _unpack(v_next)
+        h_on_next = jnp.where(is_conv, h_on_new, h_on_mix)
+        h_off_next = jnp.where(is_conv, h_off_new, h_off_mix)
+        return (
+            it + 1,
+            is_conv,
+            h_on_next,
+            h_off_next,
+            r_on_out,
+            r_off_out,
+            e_new,
+            mu_j,
+            max_r_new,
+            h_hist_n,
+            r_hist_n,
+            cnt_n,
+        )
+
+    init_state = (
+        jnp.int32(0),
+        jnp.bool_(False),
+        h_on0,
+        h_off0,
+        r_on_spin_init,
+        r_off_spin_init,
+        e0,
+        jnp.float64(0.0),
+        jnp.float64(jnp.inf),
+        h_hist0,
+        r_hist0,
+        jnp.int32(0),
+    )
+    final_state = jax.lax.while_loop(_cond, _body, init_state)
+    it_f, conv_f, h_on_f, h_off_f, r_on_f, r_off_f, e_f, mu_f, max_r_f, *_ = final_state
+    return it_f, conv_f, h_on_f, h_off_f, r_on_f, r_off_f, e_f, mu_f, max_r_f
+
+
+@partial(
+    jax.jit,
+    static_argnames=(
+        "grid_shape",
+        "xc_functional",
+        "n_real_atoms",
+        "n_nodes_pad",
+        "d_orb",
+        "n_electrons",
+        "smearing_ev",
+        "smearing_type",
+        "diis_history",
+    ),
+)
+def _whole_scf_spin_otf_jit(
+    r_on_init,
+    r_off_init,
+    lattice_bohr,
+    h1e_onsite_ev,
+    h1e_offsite_ev,
+    vloc_full_ha,
+    g_cart_masked,
+    coulomb_kernel,
+    blk_grid_idx,
+    blk_point_mask,
+    blk_img_centers_bohr,
+    blk_img_sp_idx,
+    blk_img_valid,
+    blk_pair_is_onsite,
+    blk_pair_is_offsite,
+    blk_pair_idx,
+    basis_table,
+    node_mask,
+    edge_mask,
+    conj_edge_index,
+    omega_bohr3,
+    dv_bohr3,
+    e_ewald_ev,
+    rho_core_full_bohr3,
+    cached_phi,
+    chol_inv_sk,
+    phases_fwd,
+    k_weights,
+    edge_src,
+    edge_dst,
+    valid_orb_indices,
+    max_iter,
+    mix_beta,
+    tol_fock_ev,
+    *,
+    grid_shape,
+    xc_functional,
+    n_real_atoms,
+    n_nodes_pad,
+    d_orb,
+    n_electrons,
+    smearing_ev,
+    smearing_type,
+    diis_history,
+):
+    def _fock_spin(r_on_s, r_off_s):
+        return evaluate_otf_energy_and_fock_spin_tensors(
+            r_on_s,
+            r_off_s,
+            lattice_bohr,
+            h1e_onsite_ev,
+            h1e_offsite_ev,
+            vloc_full_ha,
+            g_cart_masked,
+            coulomb_kernel,
+            blk_grid_idx,
+            blk_point_mask,
+            blk_img_centers_bohr,
+            blk_img_sp_idx,
+            blk_img_valid,
+            blk_pair_is_onsite,
+            blk_pair_is_offsite,
+            blk_pair_idx,
+            basis_table,
+            node_mask,
+            edge_mask,
+            conj_edge_index,
+            omega_bohr3,
+            dv_bohr3,
+            e_ewald_ev,
+            grid_shape,
+            xc_functional,
+            rho_core_full_bohr3,
+            cached_phi_blocks=cached_phi,
+        )
+
+    return _run_scf_spin_loop_core(
+        r_on_init,
+        r_off_init,
+        _fock_spin,
+        chol_inv_sk,
+        phases_fwd,
+        k_weights,
+        edge_src,
+        edge_dst,
+        edge_mask,
+        valid_orb_indices,
+        n_real_atoms=n_real_atoms,
+        n_nodes_pad=n_nodes_pad,
+        d_orb=d_orb,
+        n_electrons=n_electrons,
+        smearing_ev=smearing_ev,
+        smearing_type=smearing_type,
+        max_iter=max_iter,
+        mix_beta=mix_beta,
+        diis_history=diis_history,
+        tol_fock_ev=tol_fock_ev,
+    )
+
+
+@partial(
+    jax.jit,
+    static_argnames=(
+        "n_img_pad",
+        "grid_shape",
+        "xc_functional",
+        "n_real_atoms",
+        "n_nodes_pad",
+        "d_orb",
+        "n_electrons",
+        "smearing_ev",
+        "smearing_type",
+        "diis_history",
+    ),
+)
+def _whole_scf_spin_dense_jit(
+    r_on_init,
+    r_off_init,
+    psi_grid,
+    h1e_onsite_ev,
+    h1e_offsite_ev,
+    vloc_active_ha,
+    active_grid_idx,
+    active_point_mask,
+    g_cart_masked,
+    coulomb_kernel,
+    on_pair_img,
+    on_pair_atom,
+    off_pair_img1,
+    off_pair_img2,
+    off_pair_edge,
+    node_mask,
+    edge_mask,
+    conj_edge_index,
+    omega_bohr3,
+    dv_bohr3,
+    e_ewald_ev,
+    rho_core_full_bohr3,
+    chol_inv_sk,
+    phases_fwd,
+    k_weights,
+    edge_src,
+    edge_dst,
+    valid_orb_indices,
+    max_iter,
+    mix_beta,
+    tol_fock_ev,
+    *,
+    n_img_pad,
+    grid_shape,
+    xc_functional,
+    n_real_atoms,
+    n_nodes_pad,
+    d_orb,
+    n_electrons,
+    smearing_ev,
+    smearing_type,
+    diis_history,
+):
+    from generative_h.dft.ks_engine import evaluate_ks_energy_and_fock_spin_tensors
+
+    def _fock_spin(r_on_s, r_off_s):
+        return evaluate_ks_energy_and_fock_spin_tensors(
+            r_on_s,
+            r_off_s,
+            psi_grid,
+            h1e_onsite_ev,
+            h1e_offsite_ev,
+            vloc_active_ha,
+            active_grid_idx,
+            active_point_mask,
+            g_cart_masked,
+            coulomb_kernel,
+            on_pair_img,
+            on_pair_atom,
+            off_pair_img1,
+            off_pair_img2,
+            off_pair_edge,
+            node_mask,
+            edge_mask,
+            conj_edge_index,
+            omega_bohr3,
+            dv_bohr3,
+            e_ewald_ev,
+            n_img_pad,
+            d_orb,
+            grid_shape,
+            xc_functional,
+            rho_core_full_bohr3,
+        )
+
+    return _run_scf_spin_loop_core(
+        r_on_init,
+        r_off_init,
+        _fock_spin,
+        chol_inv_sk,
+        phases_fwd,
+        k_weights,
+        edge_src,
+        edge_dst,
+        edge_mask,
+        valid_orb_indices,
+        n_real_atoms=n_real_atoms,
+        n_nodes_pad=n_nodes_pad,
+        d_orb=d_orb,
+        n_electrons=n_electrons,
+        smearing_ev=smearing_ev,
+        smearing_type=smearing_type,
+        max_iter=max_iter,
+        mix_beta=mix_beta,
+        diis_history=diis_history,
+        tol_fock_ev=tol_fock_ev,
+    )
+
+
+def run_nao_scf_spin_jax(
+    ctx: AnyKSContext,
+    basis_map: Mapping[int, NumericalOrbitalBasis],
+    upf_map: Mapping[int, NormConservingUPF],
+    *,
+    xc_functional: XCFunctionalName = "PBE",
+    smearing_ev: float = 0.02,
+    smearing_type: SmearingType = "fd",
+    max_iter: int = 80,
+    mix_beta: float = 0.25,
+    diis_history: int = 8,
+    tol_fock_ev: float = 1e-5,
+    initial_magnetic_moments: np.ndarray | Sequence[float] | None = None,
+    cache_phi_max_gb: float = 8.0,
+    cached_phi_override: Array | None = None,
+) -> SCFResult:
+    """Collinear spin-polarized on-device NAO Kohn-Sham SCF solver (LSDA / spin-PBE)."""
+    sm_type = normalize_smearing_type(smearing_type)
+    is_otf = isinstance(ctx, PeriodicOTFContext)
+
+    cached_phi: Array | None = cached_phi_override
+    if cached_phi is None and is_otf and cache_phi_max_gb > 0.0:
+        phi_bytes = int(ctx.n_blocks_pad) * int(ctx.img_cap) * int(ctx.d_orb) * int(ctx.pts_cap) * 8
+        if phi_bytes <= int(cache_phi_max_gb * (1024**3)):
+            cached_phi = precompute_otf_phi_blocks_jax(
+                ctx.lattice_bohr,
+                ctx.blk_grid_idx,
+                ctx.blk_point_mask,
+                ctx.blk_img_centers_bohr,
+                ctx.blk_img_sp_idx,
+                ctx.blk_img_valid,
+                ctx.basis_table,
+                ctx.grid_shape,
+            )
+
+    rho_on_0, rho_off_0 = build_label_free_atomic_density_spin(
+        ctx, basis_map, upf_map, initial_magnetic_moments=initial_magnetic_moments
+    )
+    n_nodes_pad = int(ctx.s_onsite.shape[0])
+    max_iter_j = jnp.int32(max_iter)
+    mix_beta_j = jnp.float64(mix_beta)
+    tol_fock_j = jnp.float64(tol_fock_ev)
+
+    if is_otf:
+        assert isinstance(ctx, PeriodicOTFContext)
+        it_f, conv_f, h_on_f, h_off_f, r_on_f, r_off_f, e_f, mu_f, max_r_f = (
+            _whole_scf_spin_otf_jit(
+                rho_on_0,
+                rho_off_0,
+                ctx.lattice_bohr,
+                ctx.h1e_onsite_ev,
+                ctx.h1e_offsite_ev,
+                ctx.vloc_full_ha,
+                ctx.g_cart_masked,
+                ctx.coulomb_kernel,
+                ctx.blk_grid_idx,
+                ctx.blk_point_mask,
+                ctx.blk_img_centers_bohr,
+                ctx.blk_img_sp_idx,
+                ctx.blk_img_valid,
+                ctx.blk_pair_is_onsite,
+                ctx.blk_pair_is_offsite,
+                ctx.blk_pair_idx,
+                ctx.basis_table,
+                ctx.graph.node_mask,
+                ctx.graph.edge_mask,
+                ctx.graph.conj_edge_index,
+                jnp.asarray(ctx.omega_bohr3, dtype=jnp.float64),
+                jnp.asarray(ctx.dv_bohr3, dtype=jnp.float64),
+                jnp.asarray(ctx.e_ewald_ev, dtype=jnp.float64),
+                ctx.rho_core_full_bohr3,
+                cached_phi,
+                ctx.chol_inv_sk,
+                ctx.phases_fwd,
+                ctx.k_weights,
+                ctx.graph.edge_src,
+                ctx.graph.edge_dst,
+                ctx.valid_orb_indices,
+                max_iter_j,
+                mix_beta_j,
+                tol_fock_j,
+                grid_shape=ctx.grid_shape,
+                xc_functional=xc_functional,
+                n_real_atoms=ctx.n_real_atoms,
+                n_nodes_pad=n_nodes_pad,
+                d_orb=ctx.d_orb,
+                n_electrons=ctx.n_electrons,
+                smearing_ev=smearing_ev,
+                smearing_type=sm_type,
+                diis_history=int(diis_history),
+            )
+        )
+    else:
+        assert isinstance(ctx, PeriodicKSContext)
+        it_f, conv_f, h_on_f, h_off_f, r_on_f, r_off_f, e_f, mu_f, max_r_f = (
+            _whole_scf_spin_dense_jit(
+                rho_on_0,
+                rho_off_0,
+                ctx.psi_grid,
+                ctx.h1e_onsite_ev,
+                ctx.h1e_offsite_ev,
+                ctx.vloc_active_ha,
+                ctx.active_grid_idx,
+                ctx.active_point_mask,
+                ctx.g_cart_masked,
+                ctx.coulomb_kernel,
+                ctx.on_pair_img,
+                ctx.on_pair_atom,
+                ctx.off_pair_img1,
+                ctx.off_pair_img2,
+                ctx.off_pair_edge,
+                ctx.graph.node_mask,
+                ctx.graph.edge_mask,
+                ctx.graph.conj_edge_index,
+                jnp.asarray(ctx.omega_bohr3, dtype=jnp.float64),
+                jnp.asarray(ctx.dv_bohr3, dtype=jnp.float64),
+                jnp.asarray(ctx.e_ewald_ev, dtype=jnp.float64),
+                ctx.rho_core_full_bohr3,
+                ctx.chol_inv_sk,
+                ctx.phases_fwd,
+                ctx.k_weights,
+                ctx.graph.edge_src,
+                ctx.graph.edge_dst,
+                ctx.valid_orb_indices,
+                max_iter_j,
+                mix_beta_j,
+                tol_fock_j,
+                n_img_pad=ctx.n_img_pad,
+                grid_shape=ctx.grid_shape,
+                xc_functional=xc_functional,
+                n_real_atoms=ctx.n_real_atoms,
+                n_nodes_pad=n_nodes_pad,
+                d_orb=ctx.d_orb,
+                n_electrons=ctx.n_electrons,
+                smearing_ev=smearing_ev,
+                smearing_type=sm_type,
+                diis_history=int(diis_history),
+            )
+        )
+
+    jax.block_until_ready(h_on_f)
+    r_on_np = np.asarray(r_on_f, dtype=np.float64)
+    r_off_np = np.asarray(r_off_f, dtype=np.float64)
+    s_on_np = np.asarray(ctx.s_onsite, dtype=np.float64)
+    s_off_np = np.asarray(ctx.s_offsite, dtype=np.float64)
+    e_src = np.asarray(ctx.graph.edge_src, dtype=np.int32)
+    e_mask = np.asarray(ctx.graph.edge_mask, dtype=bool)
+    n_real = ctx.n_real_atoms
+
+    # Mulliken spin population per atom: m_i = Tr((rho_up - rho_dn) S)_i
+    drho_on = r_on_np[0, :n_real] - r_on_np[1, :n_real]
+    drho_off = r_off_np[0] - r_off_np[1]
+    m_atom = np.sum(drho_on * s_on_np[:n_real], axis=(-1, -2))
+    edge_m_contrib = np.sum(drho_off * s_off_np, axis=(-1, -2))
+    valid_e = np.nonzero(e_mask & (e_src < n_real))[0]
+    if len(valid_e) > 0:
+        np.add.at(m_atom, e_src[valid_e], edge_m_contrib[valid_e])
+    tot_mag = float(np.sum(m_atom))
+
+    return SCFResult(
+        converged=bool(conv_f),
+        iterations=int(it_f),
+        total_energy_ev=float(e_f),
+        electronic_energy_ev=float(e_f) - float(ctx.e_ewald_ev),
+        ewald_energy_ev=float(ctx.e_ewald_ev),
+        fermi_energy_ev=float(mu_f),
+        max_fock_residual_ev=float(max_r_f),
+        h_onsite_ev=np.asarray(h_on_f),
+        h_offsite_ev=np.asarray(h_off_f),
+        rho_onsite=r_on_np,
+        rho_offsite=r_off_np,
+        spin_polarized=True,
+        total_magnetization=tot_mag,
+        atomic_magnetic_moments=m_atom,
     )
 
 

@@ -54,6 +54,7 @@ from generative_h.dft.otf_blocks import (
     evaluate_otf_grid_density_jax,
     ks_grid_potential_terms_ev,
     ks_hartree_and_xc_ev,
+    ks_hartree_and_xc_spin_ev,
 )
 from generative_h.dft.xc import XCFunctionalName
 from generative_h.graph import (
@@ -131,6 +132,9 @@ class SCFResult:
     h_offsite_ev: np.ndarray
     rho_onsite: np.ndarray
     rho_offsite: np.ndarray
+    spin_polarized: bool = False
+    total_magnetization: float | None = None
+    atomic_magnetic_moments: np.ndarray | None = None
 
 
 def _select_k_bucket(n_k: int, multiple: int = 64) -> int:
@@ -1189,6 +1193,151 @@ _JIT_FOCK_TENSORS = jax.jit(
 )
 
 
+def _dense_pot_energy_spin_ev(
+    n_act_pair: tuple[Array, Array],
+    vloc_active_ha: Array,
+    active_grid_idx: Array,
+    g_cart_masked: Array,
+    coulomb_kernel: Array,
+    omega_bohr3: Array,
+    dv_bohr3: Array,
+    grid_shape: tuple[int, int, int],
+    xc_functional: XCFunctionalName,
+    rho_core_full: Array | None,
+) -> Array:
+    n_up_act, n_dn_act = n_act_pair
+    n1, n2, n3 = grid_shape
+    n_tot_g = n1 * n2 * n3
+    n_up_full = (
+        jnp.zeros((n_tot_g,), dtype=n_up_act.dtype)
+        .at[active_grid_idx]
+        .add(n_up_act)
+        .reshape(n1, n2, n3)
+    )
+    n_dn_full = (
+        jnp.zeros((n_tot_g,), dtype=n_dn_act.dtype)
+        .at[active_grid_idx]
+        .add(n_dn_act)
+        .reshape(n1, n2, n3)
+    )
+    e_loc_ev = dv_bohr3 * jnp.sum((n_up_act + n_dn_act) * vloc_active_ha) * HARTREE_TO_EV
+    e_h_ev, e_xc_ev = ks_hartree_and_xc_spin_ev(
+        n_up_full,
+        n_dn_full,
+        g_cart_masked,
+        coulomb_kernel,
+        omega_bohr3,
+        dv_bohr3,
+        xc_functional,
+        rho_core_full=rho_core_full,
+    )
+    return e_loc_ev + e_h_ev + e_xc_ev
+
+
+_DENSE_POT_SPIN_VAL_AND_GRAD = jax.value_and_grad(_dense_pot_energy_spin_ev, argnums=0)
+
+
+def evaluate_ks_energy_and_fock_spin_tensors(
+    rho_onsite_spin: Array,  # (2, N_nodes_pad, D, D)
+    rho_offsite_spin: Array,  # (2, N_edges_pad, D, D)
+    psi_grid: Array,
+    h1e_onsite_ev: Array,
+    h1e_offsite_ev: Array,
+    vloc_active_ha: Array,
+    active_grid_idx: Array,
+    active_point_mask: Array,
+    g_cart_masked: Array,
+    coulomb_kernel: Array,
+    on_pair_img: Array,
+    on_pair_atom: Array,
+    off_pair_img1: Array,
+    off_pair_img2: Array,
+    off_pair_edge: Array,
+    node_mask: Array,
+    edge_mask: Array,
+    conj_edge_index: Array,
+    omega_bohr3: Array,
+    dv_bohr3: Array,
+    e_ewald_ev: Array,
+    n_img_pad: int,
+    d_orb: int,
+    grid_shape: tuple[int, int, int],
+    xc_functional: XCFunctionalName = "PBE",
+    rho_core_full: Array | None = None,
+) -> tuple[Array, Array, Array]:
+    """Collinear spin-polarized dense-grid Kohn-Sham energy & Fock evaluator."""
+    rho_on_tot = rho_onsite_spin[0] + rho_onsite_spin[1]
+    rho_off_tot = rho_offsite_spin[0] + rho_offsite_spin[1]
+    e_1e_ev = jnp.sum(rho_on_tot * h1e_onsite_ev) + jnp.sum(rho_off_tot * h1e_offsite_ev)
+
+    n_up_act, _ = evaluate_dense_grid_density_jax(
+        rho_onsite_spin[0],
+        rho_offsite_spin[0],
+        psi_grid,
+        active_grid_idx,
+        active_point_mask,
+        on_pair_img,
+        on_pair_atom,
+        off_pair_img1,
+        off_pair_img2,
+        off_pair_edge,
+        n_img_pad,
+        d_orb,
+        grid_shape,
+    )
+    n_dn_act, _ = evaluate_dense_grid_density_jax(
+        rho_onsite_spin[1],
+        rho_offsite_spin[1],
+        psi_grid,
+        active_grid_idx,
+        active_point_mask,
+        on_pair_img,
+        on_pair_atom,
+        off_pair_img1,
+        off_pair_img2,
+        off_pair_edge,
+        n_img_pad,
+        d_orb,
+        grid_shape,
+    )
+    e_pot_ev, (v_up_act, v_dn_act) = _DENSE_POT_SPIN_VAL_AND_GRAD(
+        (n_up_act, n_dn_act),
+        vloc_active_ha,
+        active_grid_idx,
+        g_cart_masked,
+        coulomb_kernel,
+        omega_bohr3,
+        dv_bohr3,
+        grid_shape,
+        xc_functional,
+        rho_core_full,
+    )
+    node_m = node_mask[:, None, None].astype(h1e_onsite_ev.dtype)
+    edge_m = edge_mask[:, None, None].astype(h1e_offsite_ev.dtype)
+
+    def _proj_spin_dense(v_act: Array) -> tuple[Array, Array]:
+        v_masked = v_act * active_point_mask
+        h_mat = (
+            ((psi_grid * v_masked[None, :]) @ psi_grid.T)
+            .reshape(n_img_pad, d_orb, n_img_pad, d_orb)
+            .transpose(0, 2, 1, 3)
+        )
+        h_on_raw = h1e_onsite_ev.at[on_pair_atom].add(h_mat[on_pair_img, on_pair_img])
+        h_off_raw = h1e_offsite_ev.at[off_pair_edge].add(h_mat[off_pair_img1, off_pair_img2])
+        h_on = 0.5 * (h_on_raw + jnp.swapaxes(h_on_raw, -1, -2)) * node_m
+        h_off_conj = jnp.swapaxes(h_off_raw[conj_edge_index], -1, -2)
+        h_off = 0.5 * (h_off_raw + h_off_conj) * edge_m
+        return h_on, h_off
+
+    h_on_up, h_off_up = _proj_spin_dense(v_up_act)
+    h_on_dn, h_off_dn = _proj_spin_dense(v_dn_act)
+    return (
+        e_1e_ev + e_pot_ev + e_ewald_ev,
+        jnp.stack([h_on_up, h_on_dn], axis=0),
+        jnp.stack([h_off_up, h_off_dn], axis=0),
+    )
+
+
 def evaluate_ks_energy_and_fock_jax(
     ctx: AnyKSContext,
     rho_onsite: Array,
@@ -1527,6 +1676,129 @@ def build_label_free_atomic_density(
             occ_per_orb = float(shell_occ[ish]) / float(deg)
             for m_idx in range(offs[ish], offs[ish + 1]):
                 rho_on[ia, m_idx, m_idx] = occ_per_orb
+
+    z_ion_tot = sum(float(upf_map[int(z_tuple[ia])].z_valence) for ia in range(ctx.n_real_atoms))
+    n_elec_target = getattr(ctx, "n_electrons", None)
+    if (
+        n_elec_target is not None
+        and z_ion_tot > 0.0
+        and abs(float(n_elec_target) - z_ion_tot) > 1e-9
+    ):
+        rho_on = rho_on * (float(n_elec_target) / z_ion_tot)
+
+    return jnp.asarray(rho_on), jnp.asarray(rho_off)
+
+
+def build_label_free_atomic_density_spin(
+    ctx: AnyKSContext,
+    basis_map: Mapping[int, NumericalOrbitalBasis],
+    upf_map: Mapping[int, NormConservingUPF],
+    *,
+    initial_magnetic_moments: np.ndarray | Sequence[float] | None = None,
+) -> tuple[Array, Array]:
+    """Construct collinear spin-polarized initial atomic density `(rho_on_spin, rho_off_spin)`.
+
+    Shapes are `(2, N_nodes_pad, D, D)` and `(2, N_edges_pad, D, D)` (`0 = up`, `1 = down`).
+    When `initial_magnetic_moments` is given (either `(N_real,)` scalars or `(N_real, 3)` vectors),
+    splits open-shell atomic occupations to match the requested collinear moments while strictly
+    conserving `ctx.n_electrons`. When `None`, applies Hund-like open-shell symmetry breaking.
+    """
+    n_pad = int(ctx.s_onsite.shape[0])
+    e_pad = int(ctx.s_offsite.shape[0])
+    rho_on = np.zeros((2, n_pad, ctx.d_orb, ctx.d_orb), dtype=np.float64)
+    rho_off = np.zeros((2, e_pad, ctx.d_orb, ctx.d_orb), dtype=np.float64)
+    z_tuple = ctx.atomic_numbers_tuple
+
+    target_m = np.zeros((ctx.n_real_atoms,), dtype=np.float64)
+    use_auto_hund = initial_magnetic_moments is None
+    if initial_magnetic_moments is not None:
+        m_arr = np.asarray(initial_magnetic_moments, dtype=np.float64)
+        if m_arr.ndim == 2 and m_arr.shape[1] == 3:
+            # Collinear projection: use m_z if nonzero, otherwise signed norm
+            norm_m = np.linalg.norm(m_arr, axis=-1)
+            mz = m_arr[:, 2]
+            target_m = np.where(np.abs(mz) > 1e-12, np.sign(mz) * norm_m, norm_m)
+        else:
+            target_m = m_arr.reshape(-1)[: ctx.n_real_atoms]
+
+    for ia in range(ctx.n_real_atoms):
+        z = int(z_tuple[ia])
+        bas = basis_map[z]
+        zv = float(upf_map[z].z_valence)
+        offs = bas.shell_offsets
+        shell_occ = np.zeros((len(bas.shells),), dtype=np.float64)
+
+        by_l = _neutral_valence_occupations_by_l(z, zv)
+        shells_by_l: dict[int, list[int]] = {}
+        for ish, sh in enumerate(bas.shells):
+            shells_by_l.setdefault(sh.l, []).append(ish)
+
+        assigned = 0.0
+        for l_val, occ_list in sorted(by_l.items()):
+            avail = shells_by_l.get(l_val, [])
+            cap_l = float(2 * (2 * l_val + 1))
+            for z_idx, e_val in enumerate(occ_list):
+                if z_idx < len(avail):
+                    ish = avail[z_idx]
+                    take = min(e_val, cap_l - shell_occ[ish])
+                    shell_occ[ish] += take
+                    assigned += take
+
+        rem = zv - assigned
+        if rem > 1e-12:
+            for ish, sh in enumerate(bas.shells):
+                if rem <= 1e-12:
+                    break
+                cap_sh = float(2 * (2 * sh.l + 1))
+                free_cap = cap_sh - shell_occ[ish]
+                if free_cap > 1e-12:
+                    take = min(rem, free_cap)
+                    shell_occ[ish] += take
+                    rem -= take
+
+        # Prioritize highest-l partially filled shells for spin polarization (e.g. 3d/4f before s)
+        shell_order = sorted(
+            range(len(bas.shells)),
+            key=lambda i: (bas.shells[i].l, min(shell_occ[i], 2 * (2 * bas.shells[i].l + 1) - shell_occ[i])),
+            reverse=True,
+        )
+        if use_auto_hund:
+            # Hund's rule estimate on partially filled shells (capped at 2.5 mu_B for smooth SCF)
+            m_rem = 0.0
+            for ish in shell_order:
+                cap_sh = float(2 * (2 * bas.shells[ish].l + 1))
+                occ_i = shell_occ[ish]
+                if 1e-6 < occ_i < cap_sh - 1e-6:
+                    m_rem += min(occ_i, cap_sh - occ_i)
+            m_rem = min(m_rem, 2.5)
+        else:
+            m_rem = float(target_m[ia])
+
+        shell_up = 0.5 * shell_occ.copy()
+        shell_dn = 0.5 * shell_occ.copy()
+        for ish in shell_order:
+            if abs(m_rem) <= 1e-12:
+                break
+            deg = float(2 * bas.shells[ish].l + 1)
+            occ_i = shell_occ[ish]
+            max_pol = min(occ_i, 2.0 * deg - occ_i)
+            if max_pol <= 1e-12:
+                continue
+            take_m = math.copysign(min(abs(m_rem), max_pol), m_rem)
+            shell_up[ish] = 0.5 * (occ_i + take_m)
+            shell_dn[ish] = 0.5 * (occ_i - take_m)
+            m_rem -= take_m
+
+        for ish, sh in enumerate(bas.shells):
+            deg = float(2 * sh.l + 1)
+            if shell_up[ish] > 0.0:
+                occ_u = float(shell_up[ish]) / deg
+                for m_idx in range(offs[ish], offs[ish + 1]):
+                    rho_on[0, ia, m_idx, m_idx] = occ_u
+            if shell_dn[ish] > 0.0:
+                occ_d = float(shell_dn[ish]) / deg
+                for m_idx in range(offs[ish], offs[ish + 1]):
+                    rho_on[1, ia, m_idx, m_idx] = occ_d
 
     z_ion_tot = sum(float(upf_map[int(z_tuple[ia])].z_valence) for ia in range(ctx.n_real_atoms))
     n_elec_target = getattr(ctx, "n_electrons", None)
