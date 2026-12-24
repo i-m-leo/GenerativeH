@@ -30,7 +30,7 @@ from generative_h.dft import (
 from generative_h.io.abacus import load_deeph_hdf5
 from generative_h.model import GenerativeHConfig, GenerativeHModel
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
+REPO_ROOT = Path(__file__).resolve().parents[2]
 ORB_PATH = REPO_ROOT / "data/pp_orb/C_gga_8au_100Ry_2s2p1d.orb"
 UPF_PATH = REPO_ROOT / "data/pp_orb/C_ONCV_PBE-1.0.upf"
 EQ_SAMPLE_DIR = REPO_ROOT / "data/graphene_abacus_16/test_00_equilibrium"

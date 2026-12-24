@@ -24,7 +24,7 @@ from generative_h.train import _make_zero_masked_item, batched_hamiltonian_loss,
 jax.config.update("jax_enable_x64", True)
 
 DATASET_EQ_DIR = (
-    Path(__file__).resolve().parents[1] / "data" / "graphene_abacus_16" / "test_00_equilibrium"
+    Path(__file__).resolve().parents[2] / "data" / "graphene_abacus_16" / "test_00_equilibrium"
 )
 
 

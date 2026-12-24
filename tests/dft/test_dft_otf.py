@@ -50,7 +50,7 @@ from generative_h.model import GenerativeHConfig, GenerativeHModel
 
 jax.config.update("jax_enable_x64", True)
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
+REPO_ROOT = Path(__file__).resolve().parents[2]
 ORB_PATH = REPO_ROOT / "data/pp_orb/C_gga_8au_100Ry_2s2p1d.orb"
 UPF_PATH = REPO_ROOT / "data/pp_orb/C_ONCV_PBE-1.0.upf"
 TINY_FIXTURES_DIR = REPO_ROOT / "tests/fixtures/tiny"

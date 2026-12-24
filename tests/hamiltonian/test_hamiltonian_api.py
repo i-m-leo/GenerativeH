@@ -11,19 +11,15 @@ import pytest
 
 from generative_h import (
     CrystalStructure,
-    DFTResult,
     GenerativeHConfig,
     GenerativeHModel,
     HamiltonianPredictor,
     HamiltonianResult,
-    KohnShamDFT,
     compare_hamiltonians,
     parse_openmx_pao_file,
     predict_hamiltonian,
-    run_dft,
     save_model_checkpoint,
 )
-from generative_h.io.openmx import write_openmx_scfout
 
 jax.config.update("jax_enable_x64", True)
 
@@ -188,114 +184,3 @@ def test_compare_hamiltonians_recovers_exact_potential_shift(tmp_path: Path) -> 
     assert metrics["h_mae_overall_mev"] < 1e-9
 
 
-def test_kohn_sham_dft_jax_backend_and_decoupled_comparison() -> None:
-    """`KohnShamDFT(backend='jax')` runs end-to-end on tracked graphene `.orb`/`.upf` assets."""
-    repo_root = Path(__file__).resolve().parents[1]
-    pp_orb_dir = repo_root / "data" / "pp_orb"
-    if not pp_orb_dir.is_dir():
-        pytest.skip("Tracked data/pp_orb assets not present.")
-
-    struct = _graphene_structure()
-    dft = KohnShamDFT(
-        struct,
-        backend="jax",
-        basis_dir=pp_orb_dir,
-        xc="PBE",
-        ecut=36.0,
-        kmesh=(3, 3, 1),
-        conv_tol=1e-2,
-        max_cycle=8,
-        smearing=0.05,
-        max_ionic_steps=0,
-        jax_grid_backend="dense",
-    )
-    dft_res = dft.kernel()
-    assert isinstance(dft_res, DFTResult)
-    assert dft_res.backend == "jax"
-    assert dft_res.relaxed is False
-    assert dft_res.num_atoms == 2
-    assert dft_res.n_electrons == pytest.approx(8.0)
-    assert np.isfinite(dft_res.total_energy_ev)
-    assert np.isfinite(dft_res.fermi_energy_ev)
-
-    dft_bands = dft_res.compute_bands(
-        [("Γ", (0.0, 0.0, 0.0)), ("M", (0.5, 0.0, 0.0)), ("K", (1 / 3, 1 / 3, 0.0))],
-        points_per_segment=6,
-    )
-    assert dft_bands.eigenvalues_ev.shape[0] == 11
-    assert np.all(np.isfinite(dft_bands.eigenvalues_ev))
-
-    # Build a small model with the same `.orb` basis and run decoupled prediction + comparison
-    shells_c = dft_res.element_orbitals[6]
-    cfg = GenerativeHConfig(
-        shell_ls=shells_c,
-        species_table=(6,),
-        species_shell_ls=(shells_c,),
-        universal_basis=True,
-        lmax=2 * max(shells_c),
-        c_model=8,
-        channels_by_l=tuple(max(2, 8 // (2**l)) for l in range(2 * max(shells_c) + 1)),
-        num_layers=1,
-        num_heads=2,
-        ffn_hidden=16,
-        num_radial_basis=8,
-        radial_dim=16,
-        cutoff=float(dft.cutoff) if dft.cutoff is not None else 8.7,
-    )
-    model = GenerativeHModel(cfg, dtype=jnp.float64, key=jax.random.PRNGKey(3))
-    predictor = HamiltonianPredictor(model, basis_dir=pp_orb_dir, dtype=jnp.float64)
-    pred_res = predictor.predict(struct, compute_fermi=True, kmesh=(3, 3, 1))
-    cmp = compare_hamiltonians(pred_res, dft_res)
-    assert cmp["h_mae_overall_mev"] > 0.0
-    assert np.isfinite(cmp["potential_shift_ev"])
-
-
-def test_kohn_sham_dft_openmx_backend_reuse_and_relax_params(tmp_path: Path) -> None:
-    """`KohnShamDFT(backend='openmx')` emits explicit static/relax parameters and parses outputs cleanly."""
-    _write_synthetic_openmx_pao_and_vps(tmp_path)
-    cfg = GenerativeHConfig(
-        shell_ls=(0, 0, 1, 1, 2),
-        species_table=(6,),
-        species_shell_ls=((0, 0, 1, 1, 2),),
-        universal_basis=True,
-        lmax=4,
-        c_model=8,
-        channels_by_l=(8, 4, 4, 2, 2),
-        num_layers=1,
-        num_heads=2,
-        ffn_hidden=16,
-        num_radial_basis=8,
-        radial_dim=16,
-        cutoff=6.5,
-    )
-    model = GenerativeHModel(cfg, dtype=jnp.float64, key=jax.random.PRNGKey(19))
-    pred = HamiltonianPredictor(model, basis_dir=tmp_path, dtype=jnp.float64).predict(
-        _graphene_structure(), compute_fermi=False
-    )
-
-    work = tmp_path / "openmx_run"
-    work.mkdir()
-    write_openmx_scfout(pred.to_sample("c_test"), work / "openmx.scfout")
-    (work / "openmx.out").write_text(
-        "  SCF=14  NormRD= 3.2000e-09\n  Utot.   -11.250000000000\n",
-        encoding="utf-8",
-    )
-
-    res = run_dft(
-        _graphene_structure(),
-        backend="openmx",
-        basis_dir=tmp_path,
-        work_dir=work,
-        xc="PBE",
-        ecut=300.0,
-        conv_tol=1e-8,
-        max_cycle=120,
-        max_ionic_steps=0,
-        reuse_existing=True,
-    )
-    assert isinstance(res, DFTResult)
-    assert res.backend == "openmx"
-    assert res.converged is True
-    assert res.scf_iterations == 14
-    assert res.total_energy_ev == pytest.approx(-11.25 * 27.211396, rel=1e-5)
-    assert res.n_electrons == pytest.approx(8.0)

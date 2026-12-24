@@ -7,30 +7,95 @@ on:
     branches: [main]
 
 jobs:
-  lint-and-test:
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      run_dft: ${{ steps.scope.outputs.run_dft }}
+      run_hamiltonian: ${{ steps.scope.outputs.run_hamiltonian }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Detect DFT vs Hamiltonian changes
+        id: scope
+        run: |
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            git fetch --no-tags --depth=2 origin "${{ github.base_ref }}" || true
+            CHANGED="$(git diff --name-only FETCH_HEAD HEAD 2>/dev/null || echo '__all__')"
+          else
+            CHANGED="$(git diff --name-only HEAD~1 HEAD 2>/dev/null || echo '__all__')"
+          fi
+          if [ -z "$CHANGED" ] || [ "$CHANGED" = "__all__" ]; then
+            echo "run_dft=true" >> "$GITHUB_OUTPUT"
+            echo "run_hamiltonian=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          RUN_DFT=false
+          RUN_HAM=false
+          while IFS= read -r f; do
+            [ -z "$f" ] && continue
+            case "$f" in
+              src/generative_h/dft/*|tests/dft/*)
+                RUN_DFT=true
+                ;;
+              tests/hamiltonian/*|src/generative_h/elct.py|src/generative_h/so2_ops.py|src/generative_h/norm.py|src/generative_h/activation.py|src/generative_h/heads.py|src/generative_h/magnetic.py|src/generative_h/model.py|src/generative_h/train.py|src/generative_h/physics/*)
+                RUN_HAM=true
+                ;;
+              *.md|docs/*)
+                ;;
+              *)
+                RUN_DFT=true
+                RUN_HAM=true
+                ;;
+            esac
+          done <<< "$CHANGED"
+          echo "run_dft=$RUN_DFT" >> "$GITHUB_OUTPUT"
+          echo "run_hamiltonian=$RUN_HAM" >> "$GITHUB_OUTPUT"
+
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install ruff>=0.4.0
+      - run: ruff check src tests examples
+
+  test-dft:
+    needs: [changes, lint]
+    if: needs.changes.outputs.run_dft == 'true'
     runs-on: ubuntu-latest
     strategy:
       matrix:
         python-version: ["3.11", "3.12"]
-
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v5
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
-
-      - name: Install GenerativeH and dev dependencies
-        run: |
+      - run: |
           python -m pip install --upgrade pip
           pip install -e ".[dev]"
+      - name: Run DFT unit tests
+        run: pytest tests/dft
 
-      - name: Run Ruff linter & formatting check
-        run: |
-          ruff check src tests examples
-
-      - name: Run Pytest symmetry, SOC, ABACUS & Bloch band suite
-        run: |
-          pytest
+  test-hamiltonian:
+    needs: [changes, lint]
+    if: needs.changes.outputs.run_hamiltonian == 'true'
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.11", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+      - name: Run Hamiltonian unit tests
+        run: pytest tests/hamiltonian
