@@ -29,9 +29,7 @@ from generative_h.dft.ks_engine import (
     AnyKSContext,
     PeriodicKSContext,
     SCFResult,
-    _dense_pot_energy_ev,
     build_label_free_atomic_density,
-    evaluate_dense_grid_density_jax,
 )
 from generative_h.dft.orb_upf import NormConservingUPF, NumericalOrbitalBasis
 from generative_h.dft.otf_blocks import (
@@ -317,8 +315,6 @@ def _lobpcg_single_k_generalized(
         it, lam_c, x_c, hx_c, sx_c, p_c, hp_c, sp_c, _max_r = state
         # Residual R = H X - S X Lambda
         res = hx_c - sx_c * lam_c[None, :]
-        res_norms = jnp.linalg.norm(res, axis=0)
-        max_r = jnp.max(res_norms)
 
         # Preconditioned residual W = T(R), S-orthogonalized against X
         w_raw = apply_precond(res, lam_c)
@@ -658,10 +654,12 @@ def _density_matrix_from_partial_bands_jax(
 def _gpu_diis_update(
     v_in: Array,
     v_out: Array,
-    h_hist: Array,  # (H, N_vec)
-    r_hist: Array,  # (H, N_vec)
+    h_hist: Array,  # (H, N_vec), H >= 2
+    r_hist: Array,  # (H, N_vec), H >= 2
     count: Array,  # () int32
-    mix_beta: float,
+    mix_beta: float | Array,
+    *,
+    use_diis: bool = True,
 ) -> tuple[Array, Array, Array, Array]:
     """100% on-device GPU Pulay-DIIS extrapolation (zero host transfers, static shapes)."""
     h_cap = h_hist.shape[0]
@@ -671,6 +669,9 @@ def _gpu_diis_update(
     h_new = jnp.concatenate([h_hist[1:], v_out[None, :]], axis=0)
     r_new = jnp.concatenate([r_hist[1:], res[None, :]], axis=0)
     new_count = jnp.minimum(count + 1, jnp.int32(h_cap))
+    v_next_lin = (1.0 - mix_beta) * v_in + mix_beta * v_out
+    if not use_diis:
+        return v_next_lin, h_new, r_new, new_count
 
     # Active slots are the last `new_count` rows of r_new
     slot_ids = jnp.arange(h_cap, dtype=jnp.int32)
@@ -697,7 +698,6 @@ def _gpu_diis_update(
     v_diis = coeffs @ h_new
     r_diis = coeffs @ r_new
     v_next_diis = v_diis - (1.0 - mix_beta) * r_diis
-    v_next_lin = (1.0 - mix_beta) * v_in + mix_beta * v_out
     valid_diis = (new_count >= 2) & jnp.all(jnp.isfinite(v_next_diis))
     v_next = jnp.where(valid_diis, v_next_diis, v_next_lin)
     return v_next, h_new, r_new, new_count
@@ -766,14 +766,14 @@ def _run_scf_loop_core(
     n_electrons: float,
     smearing_ev: float,
     smearing_type: SmearingType,
-    max_iter: int,
-    mix_beta: float,
+    max_iter: int | Array,
+    mix_beta: float | Array,
     diis_history: int,
-    tol_fock_ev: float,
+    tol_fock_ev: float | Array,
     solver_eff: str,
     n_bands: int,
-    lobpcg_max_iter: int,
-    lobpcg_tol: float,
+    lobpcg_max_iter: int | Array,
+    lobpcg_tol: float | Array,
 ):
     rho_on_shape = r_on_init.shape
     rho_off_shape = r_off_init.shape
@@ -832,8 +832,10 @@ def _run_scf_loop_core(
         x_init = jnp.zeros((1,), dtype=jnp.complex128)
         lam_init = jnp.zeros((1,), dtype=jnp.float64)
 
-    h_hist0 = jnp.zeros((diis_history, n_tot_vec), dtype=jnp.float64)
-    r_hist0 = jnp.zeros((diis_history, n_tot_vec), dtype=jnp.float64)
+    h_cap = max(2, int(diis_history))
+    use_diis = int(diis_history) >= 2
+    h_hist0 = jnp.zeros((h_cap, n_tot_vec), dtype=jnp.float64)
+    r_hist0 = jnp.zeros((h_cap, n_tot_vec), dtype=jnp.float64)
 
     def _cond(state):
         it, converged, *_ = state
@@ -948,7 +950,7 @@ def _run_scf_loop_core(
         is_conv = max_r_new < tol_fock_ev
 
         v_next, h_hist_n, r_hist_n, cnt_n = _gpu_diis_update(
-            v_in, v_out, h_hist, r_hist, cnt, mix_beta
+            v_in, v_out, h_hist, r_hist, cnt, mix_beta, use_diis=use_diis
         )
         h_on_mix, h_off_mix = _unpack(v_next)
         h_on_next = jnp.where(is_conv, h_on_new, h_on_mix)
@@ -1004,14 +1006,9 @@ def _run_scf_loop_core(
         "n_electrons",
         "smearing_ev",
         "smearing_type",
-        "max_iter",
-        "mix_beta",
         "diis_history",
-        "tol_fock_ev",
         "solver_eff",
         "n_bands",
-        "lobpcg_max_iter",
-        "lobpcg_tol",
     ),
 )
 def _whole_scf_otf_jit(
@@ -1106,14 +1103,9 @@ def _whole_scf_otf_jit(
         "n_electrons",
         "smearing_ev",
         "smearing_type",
-        "max_iter",
-        "mix_beta",
         "diis_history",
-        "tol_fock_ev",
         "solver_eff",
         "n_bands",
-        "lobpcg_max_iter",
-        "lobpcg_tol",
     ),
 )
 def _whole_scf_dense_jit(
@@ -1255,6 +1247,11 @@ def run_nao_scf_fast_jax(
 
     rho_on_0, rho_off_0 = build_label_free_atomic_density(ctx, basis_map, upf_map)
     n_nodes_pad = int(ctx.s_onsite.shape[0])
+    max_iter_j = jnp.int32(max_iter)
+    mix_beta_j = jnp.float64(mix_beta)
+    tol_fock_j = jnp.float64(tol_fock_ev)
+    lob_iter_j = jnp.int32(lobpcg_max_iter)
+    lob_tol_j = jnp.float64(lobpcg_tol)
 
     if is_otf:
         assert isinstance(ctx, PeriodicOTFContext)
@@ -1305,14 +1302,14 @@ def run_nao_scf_fast_jax(
             n_electrons=ctx.n_electrons,
             smearing_ev=smearing_ev,
             smearing_type=sm_type,
-            max_iter=max_iter,
-            mix_beta=mix_beta,
-            diis_history=diis_history,
-            tol_fock_ev=tol_fock_ev,
+            max_iter=max_iter_j,
+            mix_beta=mix_beta_j,
+            diis_history=int(diis_history),
+            tol_fock_ev=tol_fock_j,
             solver_eff=solver_eff,
             n_bands=n_bands,
-            lobpcg_max_iter=lobpcg_max_iter,
-            lobpcg_tol=lobpcg_tol,
+            lobpcg_max_iter=lob_iter_j,
+            lobpcg_tol=lob_tol_j,
         )
     else:
         assert isinstance(ctx, PeriodicKSContext)
@@ -1361,14 +1358,14 @@ def run_nao_scf_fast_jax(
             n_electrons=ctx.n_electrons,
             smearing_ev=smearing_ev,
             smearing_type=sm_type,
-            max_iter=max_iter,
-            mix_beta=mix_beta,
-            diis_history=diis_history,
-            tol_fock_ev=tol_fock_ev,
+            max_iter=max_iter_j,
+            mix_beta=mix_beta_j,
+            diis_history=int(diis_history),
+            tol_fock_ev=tol_fock_j,
             solver_eff=solver_eff,
             n_bands=n_bands,
-            lobpcg_max_iter=lobpcg_max_iter,
-            lobpcg_tol=lobpcg_tol,
+            lobpcg_max_iter=lob_iter_j,
+            lobpcg_tol=lob_tol_j,
         )
 
     jax.block_until_ready(h_on_f)

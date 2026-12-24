@@ -19,10 +19,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
+import equinox as eqx
 import jax.numpy as jnp
 import numpy as np
 
 from generative_h.dft.density_matrix import SmearingType
+from generative_h.dft.gpu_eigensolver import EigensolverMode, enable_xla_persistent_cache
 from generative_h.dft.ks_engine import build_periodic_ks_contexts, run_nao_scf
 from generative_h.dft.orb_upf import (
     NormConservingUPF,
@@ -184,6 +186,9 @@ class KohnShamDFT:
         cutoff: float | None = None,
         species_table: Sequence[int] | None = None,
         jax_grid_backend: Literal["otf", "dense"] = "otf",
+        eigensolver: EigensolverMode = "auto",
+        cache_phi_max_gb: float = 8.0,
+        compilation_cache_dir: str | Path | None = None,
         reuse_existing: bool = True,
         verbose: bool = False,
     ) -> None:
@@ -218,6 +223,13 @@ class KohnShamDFT:
         self.cutoff = cutoff
         self.species_table = tuple(int(z) for z in species_table) if species_table is not None else None
         self.jax_grid_backend: Literal["otf", "dense"] = jax_grid_backend
+        self.eigensolver: EigensolverMode = eigensolver
+        self.cache_phi_max_gb = float(cache_phi_max_gb)
+        self.compilation_cache_dir = (
+            Path(compilation_cache_dir).expanduser().resolve()
+            if compilation_cache_dir is not None
+            else None
+        )
         self.reuse_existing = bool(reuse_existing)
         self.verbose = bool(verbose)
 
@@ -226,6 +238,8 @@ class KohnShamDFT:
             raise NotImplementedError(
                 "Collinear spin polarization is not yet supported in the pure-JAX NAO-DFT backend."
             )
+        if self.compilation_cache_dir is not None:
+            enable_xla_persistent_cache(self.compilation_cache_dir)
         zs = [int(z) for z in np.asarray(self.structure.atomic_numbers, dtype=np.int32).tolist()]
         uniq_z = sorted(set(zs))
 
@@ -315,6 +329,8 @@ class KohnShamDFT:
             mix_beta=self.mix_beta,
             diis_history=self.diis_space,
             tol_fock_ev=self.conv_tol,
+            eigensolver=self.eigensolver,
+            cache_phi_max_gb=self.cache_phi_max_gb,
         )
 
         # Slice padded context arrays back to exact real atom/edge counts
@@ -323,6 +339,8 @@ class KohnShamDFT:
         e_real = int(np.sum(e_mask))
         elem_orbs = {z: bmap[z].shell_ls for z in uniq_z}
         d_loc = max(bmap[z].num_orbitals for z in uniq_z)
+        s_on_np = np.asarray(ctx.s_onsite[:n_real, :d_loc, :d_loc], dtype=np.float64)
+        s_off_np = np.asarray(ctx.s_offsite[:e_real, :d_loc, :d_loc], dtype=np.float64)
 
         final_struct = CrystalStructure(
             lattice=np.asarray(active_struct.lattice, dtype=np.float64),
@@ -332,13 +350,11 @@ class KohnShamDFT:
             magnetic_moments=active_struct.magnetic_moments,
             net_charge=self.net_charge,
         )
-        clean_graph = build_periodic_graph(
-            structure=final_struct,
-            cutoff=cutoff_ang,
-            species_table=sp_table,
-            dtype=jnp.float64,
-            s_onsite=np.asarray(ctx.s_onsite[:n_real, :d_loc, :d_loc], dtype=np.float64),
-            s_offsite=np.asarray(ctx.s_offsite[:e_real, :d_loc, :d_loc], dtype=np.float64),
+        clean_graph = eqx.tree_at(
+            lambda g: (g.s_onsite, g.s_offsite),
+            raw_graph,
+            (jnp.asarray(s_on_np, dtype=jnp.float64), jnp.asarray(s_off_np, dtype=jnp.float64)),
+            is_leaf=lambda x: x is None,
         )
 
         return DFTResult(
@@ -347,8 +363,8 @@ class KohnShamDFT:
             element_orbitals=elem_orbs,
             h_onsite=np.asarray(scf.h_onsite_ev[:n_real, :d_loc, :d_loc], dtype=np.float64),
             h_offsite=np.asarray(scf.h_offsite_ev[:e_real, :d_loc, :d_loc], dtype=np.float64),
-            s_onsite=np.asarray(ctx.s_onsite[:n_real, :d_loc, :d_loc], dtype=np.float64),
-            s_offsite=np.asarray(ctx.s_offsite[:e_real, :d_loc, :d_loc], dtype=np.float64),
+            s_onsite=s_on_np,
+            s_offsite=s_off_np,
             spinful=False,
             fermi_energy_ev=float(scf.fermi_energy_ev),
             n_electrons=float(ctx.n_electrons),

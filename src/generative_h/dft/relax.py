@@ -463,6 +463,133 @@ def compute_ks_forces_and_stress_jax(
     return float(e_tot), float(f_free), np.asarray(forces), np.asarray(stress)
 
 
+@eqx.filter_jit
+def _run_cell_scf_while_loop(
+    dctx: DifferentiableKSContext,
+    rf_tbl: ReciprocalFormFactorTable,
+    chol_inv_sk: Array,
+    coords: Array,
+    lattice: Array,
+    h1_on: Array,
+    h1_off: Array,
+    h_on0: Array,
+    h_off0: Array,
+    r_on0: Array,
+    r_off0: Array,
+    e0: Array,
+    phi_blocks: Array | None,
+    g_cart_m: Array,
+    coul_k: Array,
+    vloc_r: Array,
+    rho_core_r: Array | None,
+    e_ii_ev: Array,
+    max_iter_j: Array,
+    mix_beta_j: Array,
+    tol_fock_j: Array,
+    xc_functional: XCFunctionalName = "PBE",
+    smearing_ev: float = 0.05,
+    smearing_type: SmearingType = "fd",
+    diis_history: int = 6,
+) -> tuple[Array, Array, Array, Array, Array, Array, Array, Array, Array]:
+    """Single-compiled on-device Pulay-DIIS SCF loop for variable-cell relaxation."""
+    from generative_h.dft.ad_forces import (
+        _fock_from_rho_cached_phi_core,
+        _solve_rho_from_precomputed_chol_jax,
+    )
+    from generative_h.dft.gpu_eigensolver import _gpu_diis_update
+
+    on_shape = h_on0.shape
+    off_shape = h_off0.shape
+    n_on_flat = int(np.prod(on_shape))
+    n_tot_vec = n_on_flat + int(np.prod(off_shape))
+    h_cap = max(2, int(diis_history))
+    use_diis = int(diis_history) >= 2
+
+    def _pack(a_on: Array, a_off: Array) -> Array:
+        return jnp.concatenate([a_on.reshape(-1), a_off.reshape(-1)], axis=0)
+
+    def _unpack(vec: Array) -> tuple[Array, Array]:
+        return vec[:n_on_flat].reshape(on_shape), vec[n_on_flat:].reshape(off_shape)
+
+    def _eval_fock(rn: Array, rf: Array) -> tuple[Array, Array, Array]:
+        if phi_blocks is not None:
+            return _fock_from_rho_cached_phi_core(
+                dctx,
+                phi_blocks,
+                vloc_r,
+                rho_core_r,
+                g_cart_m,
+                coul_k,
+                lattice,
+                rn,
+                rf,
+                h1_on,
+                h1_off,
+                e_ii_ev,
+                xc_functional,
+            )
+        return _jit_cell_fock_from_rho(
+            dctx, rf_tbl, rn, rf, coords, lattice, h1_on, h1_off, xc_functional
+        )
+
+    h_hist0 = jnp.zeros((h_cap, n_tot_vec), dtype=jnp.float64)
+    r_hist0 = jnp.zeros((h_cap, n_tot_vec), dtype=jnp.float64)
+
+    def _cond(state):
+        it, is_conv, *_ = state
+        return (it < max_iter_j) & (~is_conv)
+
+    def _body(state):
+        it, _conv, h_on, h_off, _r_on, _r_off, _e_tot, _mu, _max_r, h_hist, r_hist, cnt = state
+        r_on_out, r_off_out, mu_j = _solve_rho_from_precomputed_chol_jax(
+            dctx, h_on, h_off, chol_inv_sk, smearing_ev, smearing_type
+        )
+        e_new, h_on_new, h_off_new = _eval_fock(r_on_out, r_off_out)
+        v_in = _pack(h_on, h_off)
+        v_out = _pack(h_on_new, h_off_new)
+        max_r_new = jnp.max(jnp.abs(v_out - v_in))
+        is_conv = max_r_new < tol_fock_j
+
+        v_next, h_hist_n, r_hist_n, cnt_n = _gpu_diis_update(
+            v_in, v_out, h_hist, r_hist, cnt, mix_beta_j, use_diis=use_diis
+        )
+        h_on_mix, h_off_mix = _unpack(v_next)
+        h_on_next = jnp.where(is_conv, h_on_new, h_on_mix)
+        h_off_next = jnp.where(is_conv, h_off_new, h_off_mix)
+        return (
+            it + 1,
+            is_conv,
+            h_on_next,
+            h_off_next,
+            r_on_out,
+            r_off_out,
+            e_new,
+            mu_j,
+            max_r_new,
+            h_hist_n,
+            r_hist_n,
+            cnt_n,
+        )
+
+    init_state = (
+        jnp.int32(0),
+        jnp.bool_(False),
+        h_on0,
+        h_off0,
+        r_on0,
+        r_off0,
+        e0,
+        jnp.float64(0.0),
+        jnp.float64(jnp.inf),
+        h_hist0,
+        r_hist0,
+        jnp.int32(0),
+    )
+    final_state = jax.lax.while_loop(_cond, _body, init_state)
+    it_f, conv_f, h_on_f, h_off_f, r_on_f, r_off_f, e_f, mu_f, max_r_f, *_ = final_state
+    return it_f, conv_f, h_on_f, h_off_f, r_on_f, r_off_f, e_f, mu_f, max_r_f
+
+
 def _run_cell_scf(
     dctx: DifferentiableKSContext,
     rf_tbl: ReciprocalFormFactorTable,
@@ -479,10 +606,26 @@ def _run_cell_scf(
     diis_history: int = 6,
     tol_fock_ev: float = 1.0e-7,
     init_h: tuple[Array, Array] | None = None,
+    device_loop: bool = True,
 ) -> SCFResult:
     """Pulay-DIIS SCF at arbitrary `(coords, lattice)` reusing a single compiled context."""
+    from generative_h.dft.ad_forces import (
+        _can_cache_phi_blocks,
+        _compute_chol_inv_sk_jax,
+        _fock_from_rho_cached_phi_core,
+        _precompute_block_phi_jax,
+    )
+
     sm_type = normalize_smearing_type(smearing_type)
     s_on, s_off, h1_on, h1_off = compute_one_electron_matrices_jax(dctx.one_e_ctx, coords, lattice)
+    e_ii_j = compute_ewald_ion_energy_jax(dctx.ewald_ctx, coords, lattice)
+    g_cart_m, coul_k, vloc_r, rho_core_r = _eval_dynamic_recip_tensors_and_vloc_jax(
+        dctx, rf_tbl, coords, lattice
+    )
+    phi_blocks: Array | None = (
+        _precompute_block_phi_jax(dctx, coords, lattice) if _can_cache_phi_blocks(dctx) else None
+    )
+
     if init_h is None:
 
         @dataclass
@@ -492,19 +635,90 @@ def _run_cell_scf(
             d_orb: int
             n_real_atoms: int
             atomic_numbers_tuple: tuple[int, ...]
+            n_electrons: float
 
         rho_on, rho_off = build_label_free_atomic_density(
-            _Stub(s_on, s_off, dctx.d_orb, dctx.n_real_atoms, dctx.atomic_numbers_tuple),  # type: ignore[arg-type]
+            _Stub(
+                s_on,
+                s_off,
+                dctx.d_orb,
+                dctx.n_real_atoms,
+                dctx.atomic_numbers_tuple,
+                dctx.n_electrons,
+            ),  # type: ignore[arg-type]
             basis_map,
             upf_map,
         )
-        e_tot, h_on, h_off = _jit_cell_fock_from_rho(
-            dctx, rf_tbl, rho_on, rho_off, coords, lattice, h1_on, h1_off, xc_functional
-        )
+        if phi_blocks is not None:
+            e_tot, h_on, h_off = _fock_from_rho_cached_phi_core(
+                dctx,
+                phi_blocks,
+                vloc_r,
+                rho_core_r,
+                g_cart_m,
+                coul_k,
+                lattice,
+                rho_on,
+                rho_off,
+                h1_on,
+                h1_off,
+                e_ii_j,
+                xc_functional,
+            )
+        else:
+            e_tot, h_on, h_off = _jit_cell_fock_from_rho(
+                dctx, rf_tbl, rho_on, rho_off, coords, lattice, h1_on, h1_off, xc_functional
+            )
     else:
         h_on, h_off = init_h
         rho_on, rho_off = jnp.zeros_like(h_on), jnp.zeros_like(h_off)
         e_tot = jnp.asarray(0.0, dtype=jnp.float64)
+
+    if device_loop:
+        chol_inv_sk = _compute_chol_inv_sk_jax(dctx, s_on, s_off)
+        it_f, conv_f, h_on_f, h_off_f, r_on_f, r_off_f, e_f, mu_f, max_r_f = (
+            _run_cell_scf_while_loop(
+                dctx,
+                rf_tbl,
+                chol_inv_sk,
+                coords,
+                lattice,
+                h1_on,
+                h1_off,
+                h_on,
+                h_off,
+                rho_on,
+                rho_off,
+                e_tot,
+                phi_blocks,
+                g_cart_m,
+                coul_k,
+                vloc_r,
+                rho_core_r,
+                e_ii_j,
+                jnp.int32(max_iter),
+                jnp.float64(mix_beta),
+                jnp.float64(tol_fock_ev),
+                xc_functional=xc_functional,
+                smearing_ev=float(smearing_ev),
+                smearing_type=sm_type,
+                diis_history=int(diis_history),
+            )
+        )
+        e_ew_f = float(e_ii_j)
+        return SCFResult(
+            converged=bool(conv_f),
+            iterations=int(it_f),
+            total_energy_ev=float(e_f),
+            electronic_energy_ev=float(e_f) - e_ew_f,
+            ewald_energy_ev=e_ew_f,
+            fermi_energy_ev=float(mu_f),
+            max_fock_residual_ev=float(max_r_f),
+            h_onsite_ev=np.asarray(h_on_f),
+            h_offsite_ev=np.asarray(h_off_f),
+            rho_onsite=np.asarray(r_on_f),
+            rho_offsite=np.asarray(r_off_f),
+        )
 
     @eqx.filter_jit
     def _solve_rho(hon_in: Array, hoff_in: Array) -> tuple[Array, Array, Array]:

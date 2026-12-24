@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import hashlib
 import math
+from collections import deque
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial
@@ -46,7 +47,7 @@ from generative_h.graph import (
     enumerate_lattice_translations,
 )
 from generative_h.io.abacus import BOHR_TO_ANGSTROM, HARTREE_TO_EV
-from generative_h.symmetry import PHYS_TO_E3NN, _get_cg_step
+from generative_h.symmetry import _get_cg_step
 
 
 class OTFCapacityOverflowError(ValueError):
@@ -623,6 +624,194 @@ def compute_active_grid_indices(
     return flat_idx, i1, i2, i3
 
 
+def _enumerate_candidate_atom_images_np(
+    all_shifts: np.ndarray,
+    lat_bohr: np.ndarray,
+    coords_bohr: np.ndarray,
+    atom_sp: np.ndarray,
+    atom_rcuts: np.ndarray,
+    glob_min: np.ndarray,
+    glob_max: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Vectorized periodic candidate atom-image filter matching `(shift, atom)` C-order."""
+    n_sh = int(len(all_shifts))
+    n_real = int(len(coords_bohr))
+    if n_sh == 0 or n_real == 0:
+        return (
+            np.zeros((0, 3), dtype=np.float64),
+            np.zeros((0,), dtype=np.int32),
+            np.zeros((0,), dtype=np.int32),
+            np.zeros((0,), dtype=np.float64),
+            np.zeros((0, 3), dtype=np.int32),
+        )
+    sh_int = np.asarray(all_shifts, dtype=np.int32)
+    sh_cart = sh_int.astype(np.float64) @ lat_bohr
+    all_pos = (coords_bohr[None, :, :] + sh_cart[:, None, :]).reshape(-1, 3)
+    all_rc = np.broadcast_to(atom_rcuts[None, :], (n_sh, n_real)).reshape(-1)
+    keep = ~np.any(
+        (all_pos < (glob_min[None, :] - all_rc[:, None]))
+        | (all_pos > (glob_max[None, :] + all_rc[:, None])),
+        axis=-1,
+    )
+    if not np.any(keep):
+        return (
+            np.zeros((0, 3), dtype=np.float64),
+            np.zeros((0,), dtype=np.int32),
+            np.zeros((0,), dtype=np.int32),
+            np.zeros((0,), dtype=np.float64),
+            np.zeros((0, 3), dtype=np.int32),
+        )
+    all_ia = np.broadcast_to(np.arange(n_real, dtype=np.int32)[None, :], (n_sh, n_real)).reshape(-1)
+    all_sp = np.broadcast_to(atom_sp[None, :], (n_sh, n_real)).reshape(-1)
+    all_sh = np.broadcast_to(sh_int[:, None, :], (n_sh, n_real, 3)).reshape(-1, 3)
+    return (
+        np.ascontiguousarray(all_pos[keep], dtype=np.float64),
+        np.ascontiguousarray(all_ia[keep], dtype=np.int32),
+        np.ascontiguousarray(all_sp[keep], dtype=np.int32),
+        np.ascontiguousarray(all_rc[keep], dtype=np.float64),
+        np.ascontiguousarray(all_sh[keep], dtype=np.int32),
+    )
+
+
+def _lookup_periodic_graph_edges_np(
+    padded_graph: PeriodicCrystalGraph,
+    query_src: np.ndarray,
+    query_dst: np.ndarray,
+    query_shifts: np.ndarray,
+) -> np.ndarray:
+    """Vectorized sorted-key edge lookup `(src, dst, dq0, dq1, dq2) -> edge_idx` (`-1` if absent)."""
+    n_q = int(query_src.shape[0])
+    out = np.full((n_q,), -1, dtype=np.int32)
+    if n_q == 0:
+        return out
+
+    em_np = np.asarray(padded_graph.edge_mask, dtype=bool)
+    valid_e = np.nonzero(em_np)[0].astype(np.int32)
+    if len(valid_e) == 0:
+        return out
+
+    src_v = np.asarray(padded_graph.edge_src, dtype=np.int64)[valid_e]
+    dst_v = np.asarray(padded_graph.edge_dst, dtype=np.int64)[valid_e]
+    sh_v = np.asarray(padded_graph.cell_shifts, dtype=np.int64)[valid_e]
+
+    n_at = int(max(int(src_v.max()), int(dst_v.max()))) + 1
+    s_min = sh_v.min(axis=0)
+    s_max = sh_v.max(axis=0)
+    r0 = int(s_max[0] - s_min[0]) + 1
+    r1 = int(s_max[1] - s_min[1]) + 1
+    r2 = int(s_max[2] - s_min[2]) + 1
+
+    q_src = np.asarray(query_src, dtype=np.int64)
+    q_dst = np.asarray(query_dst, dtype=np.int64)
+    q_sh = np.asarray(query_shifts, dtype=np.int64)
+    in_box = (
+        (q_src >= 0)
+        & (q_src < n_at)
+        & (q_dst >= 0)
+        & (q_dst < n_at)
+        & (q_sh[:, 0] >= s_min[0])
+        & (q_sh[:, 0] <= s_max[0])
+        & (q_sh[:, 1] >= s_min[1])
+        & (q_sh[:, 1] <= s_max[1])
+        & (q_sh[:, 2] >= s_min[2])
+        & (q_sh[:, 2] <= s_max[2])
+    )
+    q_sel = np.nonzero(in_box)[0]
+    if len(q_sel) == 0:
+        return out
+
+    if n_at * n_at * r0 * r1 * r2 <= (1 << 62):
+        e_keys = (
+            (((src_v * n_at + dst_v) * r0 + (sh_v[:, 0] - s_min[0])) * r1 + (sh_v[:, 1] - s_min[1]))
+            * r2
+            + (sh_v[:, 2] - s_min[2])
+        )
+        q_keys = (
+            (
+                ((q_src[q_sel] * n_at + q_dst[q_sel]) * r0 + (q_sh[q_sel, 0] - s_min[0])) * r1
+                + (q_sh[q_sel, 1] - s_min[1])
+            )
+            * r2
+            + (q_sh[q_sel, 2] - s_min[2])
+        )
+    else:
+        key_dt = np.dtype(
+            [("i", "<i4"), ("j", "<i4"), ("x", "<i4"), ("y", "<i4"), ("z", "<i4")]
+        )
+        e_keys = np.empty(len(valid_e), dtype=key_dt)
+        e_keys["i"], e_keys["j"] = src_v, dst_v
+        e_keys["x"], e_keys["y"], e_keys["z"] = sh_v[:, 0], sh_v[:, 1], sh_v[:, 2]
+        q_keys = np.empty(len(q_sel), dtype=key_dt)
+        q_keys["i"], q_keys["j"] = q_src[q_sel], q_dst[q_sel]
+        q_keys["x"], q_keys["y"], q_keys["z"] = q_sh[q_sel, 0], q_sh[q_sel, 1], q_sh[q_sel, 2]
+
+    order = np.argsort(e_keys, kind="stable")
+    sorted_keys = e_keys[order]
+    sorted_e = valid_e[order]
+    pos = np.searchsorted(sorted_keys, q_keys, side="right") - 1
+    safe_pos = np.maximum(pos, 0)
+    matched = (pos >= 0) & (sorted_keys[safe_pos] == q_keys)
+    if np.any(matched):
+        out[q_sel[matched]] = sorted_e[safe_pos[matched]]
+    return out
+
+
+def _fill_block_pair_tables_np(
+    padded_graph: PeriodicCrystalGraph,
+    blk_img_atom: np.ndarray,
+    blk_img_shift: np.ndarray,
+    blk_img_valid: np.ndarray,
+    max_img_obs: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, int, int]:
+    """Vectorized `(B, img_cap, img_cap)` onsite/offsite pair table construction."""
+    n_blocks_pad, img_cap = blk_img_valid.shape
+    blk_pair_on = np.zeros((n_blocks_pad, img_cap, img_cap), dtype=bool)
+    blk_pair_off = np.zeros((n_blocks_pad, img_cap, img_cap), dtype=bool)
+    blk_pair_idx = np.zeros((n_blocks_pad, img_cap, img_cap), dtype=np.int32)
+    if n_blocks_pad == 0 or max_img_obs == 0:
+        return blk_pair_on, blk_pair_off, blk_pair_idx, 0, 0
+
+    m_trim = min(img_cap, int(max_img_obs))
+    val_trim = blk_img_valid[:, :m_trim]
+    b_idx, m1_idx, m2_idx = np.nonzero(val_trim[:, :, None] & val_trim[:, None, :])
+    if len(b_idx) == 0:
+        return blk_pair_on, blk_pair_off, blk_pair_idx, 0, 0
+
+    i_at = blk_img_atom[b_idx, m1_idx]
+    j_at = blk_img_atom[b_idx, m2_idx]
+    dq = blk_img_shift[b_idx, m2_idx] - blk_img_shift[b_idx, m1_idx]
+
+    # R2.3: Same atom in DIFFERENT unit cells (dq != 0) must NEVER map to onsite!
+    is_on = (i_at == j_at) & (dq[:, 0] == 0) & (dq[:, 1] == 0) & (dq[:, 2] == 0)
+    if np.any(is_on):
+        on_b, on_m1, on_m2 = b_idx[is_on], m1_idx[is_on], m2_idx[is_on]
+        blk_pair_on[on_b, on_m1, on_m2] = True
+        blk_pair_idx[on_b, on_m1, on_m2] = i_at[is_on]
+
+    off_cand = np.nonzero(~is_on)[0]
+    matched_mask = is_on.copy()
+    if len(off_cand) > 0:
+        ee = _lookup_periodic_graph_edges_np(
+            padded_graph, i_at[off_cand], j_at[off_cand], dq[off_cand]
+        )
+        hit = ee >= 0
+        if np.any(hit):
+            hit_sel = off_cand[hit]
+            off_b, off_m1, off_m2 = b_idx[hit_sel], m1_idx[hit_sel], m2_idx[hit_sel]
+            blk_pair_off[off_b, off_m1, off_m2] = True
+            blk_pair_idx[off_b, off_m1, off_m2] = ee[hit]
+            matched_mask[hit_sel] = True
+
+    if np.any(matched_mask):
+        per_blk = np.bincount(b_idx[matched_mask], minlength=n_blocks_pad)
+        total_pairs_used = int(per_blk.sum())
+        max_pairs_obs = int(per_blk.max())
+    else:
+        total_pairs_used = 0
+        max_pairs_obs = 0
+    return blk_pair_on, blk_pair_off, blk_pair_idx, total_pairs_used, max_pairs_obs
+
+
 def partition_active_grid_blocks(
     structure: CrystalStructure,
     padded_graph: PeriodicCrystalGraph,
@@ -649,7 +838,6 @@ def partition_active_grid_blocks(
     n1, n2, n3 = grid_shape
     lat_bohr = structure.lattice / BOHR_TO_ANGSTROM
     coords_bohr = structure.cart_coords / BOHR_TO_ANGSTROM
-    n_real = len(structure.atomic_numbers)
     z_to_sp = {int(z): i for i, z in enumerate(species_table)}
     atom_sp = np.array([z_to_sp[int(z)] for z in structure.atomic_numbers], dtype=np.int32)
     atom_rcuts = np.array(
@@ -673,39 +861,11 @@ def partition_active_grid_blocks(
 
     cell_diag = float(np.linalg.norm(np.abs(lat_bohr).sum(axis=0)))
     all_shifts = enumerate_lattice_translations(lat_bohr, max_rc + cell_diag + 0.5)
-
-    cand_centers_list: list[np.ndarray] = []
-    cand_atom_list: list[int] = []
-    cand_sp_list: list[int] = []
-    cand_rcut_list: list[float] = []
-    cand_shift_list: list[tuple[int, int, int]] = []
-
-    for sh in all_shifts:
-        sh_cart = sh @ lat_bohr
-        sh_t = (int(sh[0]), int(sh[1]), int(sh[2]))
-        for ia in range(n_real):
-            rc = float(atom_rcuts[ia])
-            c_pos = coords_bohr[ia] + sh_cart
-            if np.any(c_pos < glob_min - rc) or np.any(c_pos > glob_max + rc):
-                continue
-            cand_centers_list.append(c_pos)
-            cand_atom_list.append(ia)
-            cand_sp_list.append(int(atom_sp[ia]))
-            cand_rcut_list.append(rc)
-            cand_shift_list.append(sh_t)
-
-    if cand_centers_list:
-        cand_centers = np.stack(cand_centers_list, axis=0)
-        cand_atoms = np.array(cand_atom_list, dtype=np.int32)
-        cand_sps = np.array(cand_sp_list, dtype=np.int32)
-        cand_rcuts = np.array(cand_rcut_list, dtype=np.float64)
-        cand_shifts = np.array(cand_shift_list, dtype=np.int32)
-    else:
-        cand_centers = np.zeros((0, 3), dtype=np.float64)
-        cand_atoms = np.zeros((0,), dtype=np.int32)
-        cand_sps = np.zeros((0,), dtype=np.int32)
-        cand_rcuts = np.zeros((0,), dtype=np.float64)
-        cand_shifts = np.zeros((0, 3), dtype=np.int32)
+    cand_centers, cand_atoms, cand_sps, cand_rcuts, cand_shifts = (
+        _enumerate_candidate_atom_images_np(
+            all_shifts, lat_bohr, coords_bohr, atom_sp, atom_rcuts, glob_min, glob_max
+        )
+    )
 
     pt_buckets = tuple(sorted(set(cfg.point_bucket_caps)))
     img_buckets = tuple(sorted(set(cfg.image_bucket_caps)))
@@ -718,16 +878,6 @@ def partition_active_grid_blocks(
     target_pts = min(cfg.target_block_points, max_allowed_pts)
     max_allowed_img = cfg.max_image_cap if cfg.max_image_cap is not None else img_buckets[-1]
     base_img_target = next((c for c in img_buckets if c >= 32), img_buckets[0])
-
-    src_np = np.asarray(padded_graph.edge_src, dtype=np.int32)
-    dst_np = np.asarray(padded_graph.edge_dst, dtype=np.int32)
-    sh_np = np.asarray(padded_graph.cell_shifts, dtype=np.int32)
-    em_np = np.asarray(padded_graph.edge_mask, dtype=bool)
-    edge_lookup: dict[tuple[int, int, int, int, int], int] = {
-        (int(src_np[e]), int(dst_np[e]), int(sh_np[e, 0]), int(sh_np[e, 1]), int(sh_np[e, 2])): e
-        for e in range(len(src_np))
-        if em_np[e]
-    }
 
     if n_act > 0:
         ext1 = max(1, int(act_i1.max() - act_i1.min() + 1))
@@ -774,17 +924,18 @@ def partition_active_grid_blocks(
     subsplit_count = 0
     overflow_count = 0
     final_blocks: list[tuple[np.ndarray, np.ndarray]] = []
-    work_queue: list[np.ndarray] = [g for g in initial_groups if len(g) > 0]
+    work_queue: deque[np.ndarray] = deque(g for g in initial_groups if len(g) > 0)
 
     while work_queue:
-        grp = work_queue.pop(0)
+        grp = work_queue.popleft()
         if len(grp) > target_pts:
             subsplit_count += 1
             pts_g = act_cart[grp]
             ax_split = int(np.argmax(pts_g.max(axis=0) - pts_g.min(axis=0)))
             ord_ax = np.argsort(pts_g[:, ax_split], kind="stable")
             mid = len(grp) // 2
-            work_queue = [grp[ord_ax[:mid]], grp[ord_ax[mid:]], *work_queue]
+            work_queue.appendleft(grp[ord_ax[mid:]])
+            work_queue.appendleft(grp[ord_ax[:mid]])
             continue
 
         imgs = _find_intersecting_images(grp)
@@ -795,7 +946,8 @@ def partition_active_grid_blocks(
                 ax_split = int(np.argmax(pts_g.max(axis=0) - pts_g.min(axis=0)))
                 ord_ax = np.argsort(pts_g[:, ax_split], kind="stable")
                 mid = len(grp) // 2
-                work_queue = [grp[ord_ax[:mid]], grp[ord_ax[mid:]], *work_queue]
+                work_queue.appendleft(grp[ord_ax[mid:]])
+                work_queue.appendleft(grp[ord_ax[:mid]])
                 continue
             overflow_count += 1
             raise OTFCapacityOverflowError(
@@ -849,13 +1001,10 @@ def partition_active_grid_blocks(
     blk_img_centers = np.zeros((n_blocks_pad, img_cap, 3), dtype=np.float64)
     blk_img_sp = np.zeros((n_blocks_pad, img_cap), dtype=np.int32)
     blk_img_valid = np.zeros((n_blocks_pad, img_cap), dtype=bool)
-    blk_pair_on = np.zeros((n_blocks_pad, img_cap, img_cap), dtype=bool)
-    blk_pair_off = np.zeros((n_blocks_pad, img_cap, img_cap), dtype=bool)
-    blk_pair_idx = np.zeros((n_blocks_pad, img_cap, img_cap), dtype=np.int32)
+    blk_img_atom = np.zeros((n_blocks_pad, img_cap), dtype=np.int32)
+    blk_img_shift = np.zeros((n_blocks_pad, img_cap, 3), dtype=np.int32)
 
     total_img_used = 0
-    total_pairs_used = 0
-    max_pairs_obs = 0
     covered_points = 0
 
     for bi, (grp, imgs) in enumerate(final_blocks):
@@ -872,31 +1021,18 @@ def partition_active_grid_blocks(
             blk_img_centers[bi, :m_b] = cand_centers[imgs]
             blk_img_sp[bi, :m_b] = cand_sps[imgs]
             blk_img_valid[bi, :m_b] = True
+            blk_img_atom[bi, :m_b] = cand_atoms[imgs]
+            blk_img_shift[bi, :m_b] = cand_shifts[imgs]
 
-            ia_b = cand_atoms[imgs]
-            sh_b = cand_shifts[imgs]
-            pairs_here = 0
-            for m1 in range(m_b):
-                i_at = int(ia_b[m1])
-                r1, r2, r3 = int(sh_b[m1, 0]), int(sh_b[m1, 1]), int(sh_b[m1, 2])
-                for m2 in range(m_b):
-                    j_at = int(ia_b[m2])
-                    dq1 = int(sh_b[m2, 0]) - r1
-                    dq2 = int(sh_b[m2, 1]) - r2
-                    dq3 = int(sh_b[m2, 2]) - r3
-                    # R2.3: Same atom in DIFFERENT unit cells (dq != 0) must NEVER map to onsite!
-                    if i_at == j_at and dq1 == 0 and dq2 == 0 and dq3 == 0:
-                        blk_pair_on[bi, m1, m2] = True
-                        blk_pair_idx[bi, m1, m2] = i_at
-                        pairs_here += 1
-                    else:
-                        ee = edge_lookup.get((i_at, j_at, dq1, dq2, dq3), -1)
-                        if ee >= 0:
-                            blk_pair_off[bi, m1, m2] = True
-                            blk_pair_idx[bi, m1, m2] = ee
-                            pairs_here += 1
-            total_pairs_used += pairs_here
-            max_pairs_obs = max(max_pairs_obs, pairs_here)
+    (
+        blk_pair_on,
+        blk_pair_off,
+        blk_pair_idx,
+        total_pairs_used,
+        max_pairs_obs,
+    ) = _fill_block_pair_tables_np(
+        padded_graph, blk_img_atom, blk_img_shift, blk_img_valid, max_img_obs
+    )
 
     if covered_points != n_act:
         raise AssertionError(

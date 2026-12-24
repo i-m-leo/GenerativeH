@@ -215,18 +215,47 @@ def _pad_periodic_graph_fast_np(
     )
 
 
+def _next_5smooth(target: int) -> int:
+    """Return the smallest `{2, 3, 5}`-smooth integer `>= max(1, target)` via exact integer math."""
+    t = int(target)
+    if t <= 1:
+        return 1
+    best = 1 << (t - 1).bit_length()
+    p5 = 1
+    while p5 < best:
+        p35 = p5
+        while p35 < best:
+            if p35 >= t:
+                best = p35
+                break
+            rem = (t + p35 - 1) // p35
+            cand = p35 << (rem - 1).bit_length()
+            if cand < best:
+                best = cand
+            p35 *= 3
+        p5 *= 5
+    return best
+
+
+def _next_smooth_fft_len(min_len: int, multiple: int = 2) -> int:
+    """Return the smallest `{2, 3, 5}`-smooth multiple of `multiple` that is `>= max(12, min_len)`."""
+    m = max(1, int(multiple))
+    req = max(12, int(min_len))
+    q_min = (req + m - 1) // m
+    return m * _next_5smooth(q_min)
+
+
 def _choose_fft_grid_shape(
     lat_bohr: np.ndarray,
     ecut_rho_ry: float,
 ) -> tuple[int, int, int]:
-    """Choose smooth FFT grid dimensions `(N1, N2, N3)` satisfying `G_inscribed^2 >= ecut_rho_ry`."""
+    """Choose `{2, 3, 5}`-smooth even FFT grid dimensions `(N1, N2, N3)` satisfying `G_inscribed^2 >= ecut_rho_ry`."""
     g_target = math.sqrt(float(ecut_rho_ry))
     dims: list[int] = []
     for axis in range(3):
         a_norm = float(np.linalg.norm(lat_bohr[axis]))
         raw_n = int(math.ceil(g_target * a_norm / math.pi)) + 2
-        n_fft = int(math.ceil(raw_n / 2.0)) * 2
-        dims.append(max(12, n_fft))
+        dims.append(_next_smooth_fft_len(raw_n, multiple=2))
     return (dims[0], dims[1], dims[2])
 
 
@@ -259,8 +288,9 @@ def _compute_local_pseudopotential_and_nlcc_grid_ha(
     sph_mask = g2_norm < (g_inscribed**2)
 
     uniq_g, g_inv = np.unique(np.round(np.sqrt(g2_norm).ravel(), 10), return_inverse=True)
-    species_z = [int(z) for z in structure.atomic_numbers]
-    uniq_z = sorted(set(species_z))
+    species_arr = np.asarray(structure.atomic_numbers, dtype=np.int32)
+    uniq_z = sorted(set(int(z) for z in species_arr.tolist()))
+    g_flat = g_cart.reshape(-1, 3)
 
     alpha_ew = 1.0
     vloc_g_tot = np.zeros((n1, n2, n3), dtype=np.complex128)
@@ -300,10 +330,11 @@ def _compute_local_pseudopotential_and_nlcc_grid_ha(
             form_u[nz_idx] = sr_part + lr_part
 
         form_3d = form_u[g_inv].reshape(n1, n2, n3)
-        sf_z = np.zeros((n1, n2, n3), dtype=np.complex128)
-        for ia, za in enumerate(species_z):
-            if za == z:
-                sf_z += np.exp(-1.0j * (g_cart @ coords_bohr[ia]))
+        pos_z = coords_bohr[species_arr == z]
+        sf_flat = np.zeros((g_flat.shape[0],), dtype=np.complex128)
+        for a0 in range(0, len(pos_z), 32):
+            sf_flat += np.sum(np.exp(-1.0j * (g_flat @ pos_z[a0 : a0 + 32].T)), axis=-1)
+        sf_z = sf_flat.reshape(n1, n2, n3)
         vloc_g_tot += form_3d * sf_z
 
         if rho_core_g_tot is not None and upf.has_nlcc and upf.rho_core_bohr3 is not None:
@@ -643,34 +674,45 @@ def build_periodic_ks_contexts(
                 _compute_local_pseudopotential_and_nlcc_grid_ha(st, upf_map, grid_shape)
             )
 
-            src_np = np.asarray(p_graph.edge_src)
-            dst_np = np.asarray(p_graph.edge_dst)
-            sh_np = np.asarray(p_graph.cell_shifts)
-            emask_np = np.asarray(p_graph.edge_mask, dtype=bool)
-            edge_lookup = {
-                (
-                    int(src_np[ee]),
-                    int(dst_np[ee]),
-                    int(sh_np[ee, 0]),
-                    int(sh_np[ee, 1]),
-                    int(sh_np[ee, 2]),
-                ): ee
-                for ee in range(len(src_np))
-                if emask_np[ee]
-            }
+            from generative_h.dft.otf_blocks import _lookup_periodic_graph_edges_np
 
-            on_m, on_ia = [], []
-            off_m1, off_m2, off_ee = [], [], []
-            for m1, (ia, r1, r2, r3) in enumerate(img_atoms):
-                for m2, (ja, q1, q2, q3) in enumerate(img_atoms):
-                    dq = (q1 - r1, q2 - r2, q3 - r3)
-                    if ia == ja and dq == (0, 0, 0):
-                        on_m.append(m1)
-                        on_ia.append(ia)
-                    elif (ia, ja, *dq) in edge_lookup:
-                        off_m1.append(m1)
-                        off_m2.append(m2)
-                        off_ee.append(edge_lookup[(ia, ja, *dq)])
+            n_imgs = len(img_atoms)
+            if n_imgs > 0:
+                img_arr = np.asarray(img_atoms, dtype=np.int32)
+                img_ia = img_arr[:, 0]
+                img_sh = img_arr[:, 1:4]
+                m1_grid, m2_grid = np.meshgrid(
+                    np.arange(n_imgs, dtype=np.int32),
+                    np.arange(n_imgs, dtype=np.int32),
+                    indexing="ij",
+                )
+                m1_f = m1_grid.ravel()
+                m2_f = m2_grid.ravel()
+                ia_f = img_ia[m1_f]
+                ja_f = img_ia[m2_f]
+                dq_f = img_sh[m2_f] - img_sh[m1_f]
+                is_on_f = (
+                    (ia_f == ja_f)
+                    & (dq_f[:, 0] == 0)
+                    & (dq_f[:, 1] == 0)
+                    & (dq_f[:, 2] == 0)
+                )
+                on_m = m1_f[is_on_f].tolist()
+                on_ia = ia_f[is_on_f].tolist()
+                off_cand = np.nonzero(~is_on_f)[0]
+                if len(off_cand) > 0:
+                    ee_f = _lookup_periodic_graph_edges_np(
+                        p_graph, ia_f[off_cand], ja_f[off_cand], dq_f[off_cand]
+                    )
+                    hit_f = ee_f >= 0
+                    hit_sel = off_cand[hit_f]
+                    off_m1 = m1_f[hit_sel].tolist()
+                    off_m2 = m2_f[hit_sel].tolist()
+                    off_ee = ee_f[hit_f].tolist()
+                else:
+                    off_m1, off_m2, off_ee = [], [], []
+            else:
+                on_m, on_ia, off_m1, off_m2, off_ee = [], [], [], [], []
 
             raw_entries.append(
                 (
@@ -1487,8 +1529,13 @@ def build_label_free_atomic_density(
                 rho_on[ia, m_idx, m_idx] = occ_per_orb
 
     z_ion_tot = sum(float(upf_map[int(z_tuple[ia])].z_valence) for ia in range(ctx.n_real_atoms))
-    if z_ion_tot > 0.0 and abs(float(ctx.n_electrons) - z_ion_tot) > 1e-9:
-        rho_on = rho_on * (float(ctx.n_electrons) / z_ion_tot)
+    n_elec_target = getattr(ctx, "n_electrons", None)
+    if (
+        n_elec_target is not None
+        and z_ion_tot > 0.0
+        and abs(float(n_elec_target) - z_ion_tot) > 1e-9
+    ):
+        rho_on = rho_on * (float(n_elec_target) / z_ion_tot)
 
     return jnp.asarray(rho_on), jnp.asarray(rho_off)
 
@@ -1505,11 +1552,37 @@ def run_nao_scf(
     mix_beta: float = 0.35,
     diis_history: int = 6,
     tol_fock_ev: float = 1e-4,
+    device_loop: bool = True,
+    eigensolver: str = "auto",
+    cache_phi_max_gb: float = 8.0,
 ) -> SCFResult:
-    """Standalone Pulay-DIIS periodic NAO Kohn-Sham SCF solver supporting both `dense` and `otf` contexts."""
+    """Standalone Pulay-DIIS periodic NAO Kohn-Sham SCF solver supporting both `dense` and `otf` contexts.
+
+    When `device_loop=True` (default), executes the entire SCF fixed-point iteration on device
+    via `run_nao_scf_fast_jax` (`jax.lax.while_loop` + on-device Pulay-DIIS + OTF `Phi` block
+    caching) with zero per-iteration host-device synchronization.
+    """
     sm_type = normalize_smearing_type(smearing_type)
     backend_name: DFTBackend = "otf" if isinstance(ctx, PeriodicOTFContext) else "dense"
     validate_dft_backend_options(backend_name, xc_functional=xc_functional, dtype=jnp.float64)
+
+    if device_loop:
+        from generative_h.dft.gpu_eigensolver import run_nao_scf_fast_jax
+
+        return run_nao_scf_fast_jax(
+            ctx,
+            basis_map,
+            upf_map,
+            xc_functional=xc_functional,
+            smearing_ev=smearing_ev,
+            smearing_type=sm_type,
+            max_iter=max_iter,
+            mix_beta=mix_beta,
+            diis_history=diis_history,
+            tol_fock_ev=tol_fock_ev,
+            eigensolver=eigensolver,  # type: ignore[arg-type]
+            cache_phi_max_gb=cache_phi_max_gb,
+        )
 
     rho_on, rho_off = build_label_free_atomic_density(ctx, basis_map, upf_map)
     n_nodes_pad = int(ctx.s_onsite.shape[0])

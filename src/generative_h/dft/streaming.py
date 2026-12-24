@@ -64,6 +64,7 @@ from generative_h.dft.ks_engine import (
     AnyKSContext,
     _choose_fft_grid_shape,
     _jit_diag_density_step,
+    _next_smooth_fft_len,
     _pad_periodic_graph_fast_np,
     build_label_free_atomic_density,
     build_periodic_ks_contexts,
@@ -377,7 +378,7 @@ def _choose_bucketed_grid_shape(
 ) -> tuple[int, int, int]:
     raw = _choose_fft_grid_shape(lat_bohr, ecut_rho_ry)
     mult = max(2, int(grid_multiple))
-    dims = tuple(int(math.ceil(n / float(mult))) * mult for n in raw)
+    dims = tuple(_next_smooth_fft_len(n, multiple=mult) for n in raw)
     return (dims[0], dims[1], dims[2])
 
 

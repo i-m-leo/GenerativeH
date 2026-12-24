@@ -24,9 +24,8 @@ import jax.numpy as jnp
 import numpy as np
 from jax import Array
 from scipy.interpolate import CubicSpline
-from scipy.linalg import solve_triangular
 from scipy.sparse.linalg import LinearOperator, gmres
-from scipy.special import erf, spherical_jn
+from scipy.special import erf
 
 from generative_h.dft.density_matrix import (
     SmearingType,
@@ -37,6 +36,7 @@ from generative_h.dft.density_matrix import (
     make_monkhorst_pack_kmesh,
     normalize_smearing_type,
     smearing_occ_deriv_entropy_jax,
+    solve_bloch_density_matrix_jax,
 )
 from generative_h.dft.integrals import (
     _YLM_ALPHA_CACHE,
@@ -876,7 +876,7 @@ def compile_one_electron_context(
                 sl_s = on_slot_l[ca_ord]
                 _, starts, counts = np.unique(ca_s, return_index=True, return_counts=True)
                 n_ek = len(e_keys_sorted)
-                for st_i, cnt_i in zip(starts, counts):
+                for st_i, cnt_i in zip(starts, counts, strict=True):
                     en_i = st_i + cnt_i
                     ia_c = ia_s[st_i:en_i]
                     sh_c = sh_s[st_i:en_i]
@@ -918,7 +918,7 @@ def compile_one_electron_context(
                 ll_s = ll_all[p_ord]
                 rr_s = rr_all[p_ord]
                 u_pk, p_starts, p_counts = np.unique(pk_s, return_index=True, return_counts=True)
-                for code_v, ps_i, pc_i in zip(u_pk, p_starts, p_counts):
+                for code_v, ps_i, pc_i in zip(u_pk, p_starts, p_counts, strict=True):
                     off_keys_here_list.append((int(code_v // 256), int(code_v % 256)))
                     off_e_here.append(jnp.asarray(ee_s[ps_i : ps_i + pc_i], dtype=jnp.int32))
                     off_l_here.append(jnp.asarray(ll_s[ps_i : ps_i + pc_i], dtype=jnp.int32))
@@ -1724,10 +1724,16 @@ def _partition_dynamic_otf_blocks(
     disp_margin_bohr: float = 0.45,
     target_block_points: int = 2048,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    from collections import deque
+
+    from generative_h.dft.otf_blocks import (
+        _enumerate_candidate_atom_images_np,
+        _fill_block_pair_tables_np,
+    )
+
     n1, n2, n3 = grid_shape
     lat_bohr = structure.lattice / BOHR_TO_ANGSTROM
     coords_bohr = structure.cart_coords / BOHR_TO_ANGSTROM
-    n_real = len(structure.atomic_numbers)
     z_to_sp = {int(z): i for i, z in enumerate(species_table)}
     atom_sp = np.array([z_to_sp[int(z)] for z in structure.atomic_numbers], dtype=np.int32)
     atom_rcuts = np.array(
@@ -1747,36 +1753,11 @@ def _partition_dynamic_otf_blocks(
 
     cell_diag = float(np.linalg.norm(np.abs(lat_bohr).sum(axis=0)))
     all_shifts = enumerate_lattice_translations(lat_bohr, max_rc + cell_diag + 0.5)
-
-    c_centers, c_atoms, c_sps, c_rcuts, c_shifts = [], [], [], [], []
-    for sh in all_shifts:
-        sh_cart = sh @ lat_bohr
-        for ia in range(n_real):
-            rc = float(atom_rcuts[ia])
-            c_pos = coords_bohr[ia] + sh_cart
-            if np.any(c_pos < glob_min - rc) or np.any(c_pos > glob_max + rc):
-                continue
-            c_centers.append(c_pos)
-            c_atoms.append(ia)
-            c_sps.append(int(atom_sp[ia]))
-            c_rcuts.append(rc)
-            c_shifts.append((int(sh[0]), int(sh[1]), int(sh[2])))
-
-    cand_centers = np.stack(c_centers, axis=0) if c_centers else np.zeros((0, 3), dtype=np.float64)
-    cand_atoms = np.array(c_atoms, dtype=np.int32)
-    cand_sps = np.array(c_sps, dtype=np.int32)
-    cand_rcuts = np.array(c_rcuts, dtype=np.float64)
-    cand_shifts = np.array(c_shifts, dtype=np.int32) if c_shifts else np.zeros((0, 3), dtype=np.int32)
-
-    src_np = np.asarray(padded_graph.edge_src, dtype=np.int32)
-    dst_np = np.asarray(padded_graph.edge_dst, dtype=np.int32)
-    sh_np = np.asarray(padded_graph.cell_shifts, dtype=np.int32)
-    em_np = np.asarray(padded_graph.edge_mask, dtype=bool)
-    edge_lookup = {
-        (int(src_np[e]), int(dst_np[e]), int(sh_np[e, 0]), int(sh_np[e, 1]), int(sh_np[e, 2])): e
-        for e in range(len(src_np))
-        if em_np[e]
-    }
+    cand_centers, cand_atoms, cand_sps, cand_rcuts, cand_shifts = (
+        _enumerate_candidate_atom_images_np(
+            all_shifts, lat_bohr, coords_bohr, atom_sp, atom_rcuts, glob_min, glob_max
+        )
+    )
 
     if n_act > 0:
         ext1 = max(1, int(act_i1.max() - act_i1.min() + 1))
@@ -1793,9 +1774,9 @@ def _partition_dynamic_otf_blocks(
         tile_keys = (t1.astype(np.int64) * nt2 + t2.astype(np.int64)) * nt3 + t3.astype(np.int64)
         order = np.argsort(tile_keys, kind="stable")
         split_pos = np.where(np.diff(tile_keys[order]) != 0)[0] + 1
-        work_queue = [g for g in np.split(order, split_pos) if len(g) > 0]
+        work_queue: deque[np.ndarray] = deque(g for g in np.split(order, split_pos) if len(g) > 0)
     else:
-        work_queue = []
+        work_queue = deque()
 
     def _intersect(pt_idx: np.ndarray) -> np.ndarray:
         if len(pt_idx) == 0 or len(cand_centers) == 0:
@@ -1813,13 +1794,14 @@ def _partition_dynamic_otf_blocks(
 
     final_blocks: list[tuple[np.ndarray, np.ndarray]] = []
     while work_queue:
-        grp = work_queue.pop(0)
+        grp = work_queue.popleft()
         if len(grp) > target_block_points:
             pts_g = act_cart[grp]
             ax = int(np.argmax(pts_g.max(axis=0) - pts_g.min(axis=0)))
             ord_ax = np.argsort(pts_g[:, ax], kind="stable")
             mid = len(grp) // 2
-            work_queue = [grp[ord_ax[:mid]], grp[ord_ax[mid:]], *work_queue]
+            work_queue.appendleft(grp[ord_ax[mid:]])
+            work_queue.appendleft(grp[ord_ax[:mid]])
             continue
         final_blocks.append((grp, _intersect(grp)))
 
@@ -1828,7 +1810,8 @@ def _partition_dynamic_otf_blocks(
 
     n_blk = len(final_blocks)
     pts_cap = max(1, max(len(g) for g, _ in final_blocks))
-    img_cap = max(1, max(len(im) for _, im in final_blocks))
+    max_img_obs = max(len(im) for _, im in final_blocks)
+    img_cap = max(1, max_img_obs)
 
     if n_act < n1 * n2 * n3:
         used = np.zeros((n1 * n2 * n3,), dtype=bool)
@@ -1843,9 +1826,6 @@ def _partition_dynamic_otf_blocks(
     blk_img_shift = np.zeros((n_blk, img_cap, 3), dtype=np.int32)
     blk_img_sp = np.zeros((n_blk, img_cap), dtype=np.int32)
     blk_img_valid = np.zeros((n_blk, img_cap), dtype=bool)
-    blk_pair_on = np.zeros((n_blk, img_cap, img_cap), dtype=bool)
-    blk_pair_off = np.zeros((n_blk, img_cap, img_cap), dtype=bool)
-    blk_pair_idx = np.zeros((n_blk, img_cap, img_cap), dtype=np.int32)
 
     for bi, (grp, imgs) in enumerate(final_blocks):
         kb, mb = len(grp), len(imgs)
@@ -1857,22 +1837,10 @@ def _partition_dynamic_otf_blocks(
             blk_img_shift[bi, :mb] = cand_shifts[imgs]
             blk_img_sp[bi, :mb] = cand_sps[imgs]
             blk_img_valid[bi, :mb] = True
-            ia_b = cand_atoms[imgs]
-            sh_b = cand_shifts[imgs]
-            for m1 in range(mb):
-                i_at = int(ia_b[m1])
-                r1, r2, r3 = int(sh_b[m1, 0]), int(sh_b[m1, 1]), int(sh_b[m1, 2])
-                for m2 in range(mb):
-                    j_at = int(ia_b[m2])
-                    dq = (int(sh_b[m2, 0]) - r1, int(sh_b[m2, 1]) - r2, int(sh_b[m2, 2]) - r3)
-                    if i_at == j_at and dq == (0, 0, 0):
-                        blk_pair_on[bi, m1, m2] = True
-                        blk_pair_idx[bi, m1, m2] = i_at
-                    else:
-                        ee = edge_lookup.get((i_at, j_at, *dq))
-                        if ee is not None:
-                            blk_pair_off[bi, m1, m2] = True
-                            blk_pair_idx[bi, m1, m2] = ee
+
+    blk_pair_on, blk_pair_off, blk_pair_idx, _, _ = _fill_block_pair_tables_np(
+        padded_graph, blk_img_atom, blk_img_shift, blk_img_valid, max_img_obs
+    )
 
     return (
         blk_grid_idx,
@@ -2462,6 +2430,190 @@ def compute_ks_forces_jax(
     return e_tot, -grad_r
 
 
+@eqx.filter_jit
+def _compute_chol_inv_sk_jax(
+    dctx: DifferentiableKSContext,
+    s_on: Array,
+    s_off: Array,
+) -> Array:
+    """Compute inverse Cholesky factors `W_k = L_k^{-1}` of `S(k)` once at fixed geometry."""
+    sk = assemble_bloch_jax(
+        s_on,
+        s_off,
+        dctx.phases_fwd,
+        dctx.graph.edge_src,
+        dctx.graph.edge_dst,
+        dctx.n_real_atoms,
+        edge_mask=dctx.graph.edge_mask,
+        valid_orb_indices=dctx.valid_orb_indices,
+    )
+    sk = 0.5 * (sk + jnp.conj(jnp.swapaxes(sk, -1, -2)))
+    chol_l = jax.vmap(jnp.linalg.cholesky)(sk)
+    eye_m = jnp.broadcast_to(jnp.eye(sk.shape[-1], dtype=sk.dtype), sk.shape)
+    return jax.vmap(lambda lm, em: jax.scipy.linalg.solve_triangular(lm, em, lower=True))(
+        chol_l, eye_m
+    )
+
+
+def _solve_rho_from_precomputed_chol_jax(
+    dctx: DifferentiableKSContext,
+    hon: Array,
+    hoff: Array,
+    chol_inv_sk: Array,
+    smearing_ev: float,
+    smearing_type: SmearingType,
+) -> tuple[Array, Array, Array]:
+    """Solve real-space `(rho_on, rho_off, mu)` from `(H_on, H_off)` reusing fixed `chol_inv_sk`."""
+    hk = assemble_bloch_jax(
+        hon,
+        hoff,
+        dctx.phases_fwd,
+        dctx.graph.edge_src,
+        dctx.graph.edge_dst,
+        dctx.n_real_atoms,
+        edge_mask=dctx.graph.edge_mask,
+        valid_orb_indices=dctx.valid_orb_indices,
+    )
+    rk, _, mu_v = solve_bloch_density_matrix_jax(
+        hk,
+        chol_inv_sk,
+        dctx.k_weights,
+        n_electrons=dctx.n_electrons,
+        smearing_ev=smearing_ev,
+        smearing_type=smearing_type,
+    )
+    r_on, r_off = bloch_to_real_space_density_jax(
+        rk,
+        dctx.k_weights,
+        dctx.phases_fwd,
+        dctx.graph.edge_src,
+        dctx.graph.edge_dst,
+        dctx.n_real_atoms,
+        dctx.n_nodes_pad,
+        edge_mask=dctx.graph.edge_mask,
+        d_orb=dctx.d_orb,
+        valid_orb_indices=dctx.valid_orb_indices,
+    )
+    return r_on, r_off, mu_v
+
+
+@eqx.filter_jit
+def _run_dctx_scf_while_loop(
+    dctx: DifferentiableKSContext,
+    chol_inv_sk: Array,
+    coords: Array,
+    h1_on: Array,
+    h1_off: Array,
+    h_on0: Array,
+    h_off0: Array,
+    r_on0: Array,
+    r_off0: Array,
+    e0: Array,
+    phi_blocks: Array | None,
+    vloc_r: Array | None,
+    rho_core_r: Array | None,
+    e_ii_ev: Array | None,
+    max_iter_j: Array,
+    mix_beta_j: Array,
+    tol_fock_j: Array,
+    xc_functional: XCFunctionalName = "PBE",
+    smearing_ev: float = 0.02,
+    smearing_type: SmearingType = "fd",
+    diis_history: int = 6,
+) -> tuple[Array, Array, Array, Array, Array, Array, Array, Array, Array]:
+    """Single-compiled on-device Pulay-DIIS SCF loop for `DifferentiableKSContext`."""
+    from generative_h.dft.gpu_eigensolver import _gpu_diis_update
+
+    on_shape = r_on0.shape
+    off_shape = r_off0.shape
+    n_on_flat = int(np.prod(on_shape))
+    n_tot_vec = n_on_flat + int(np.prod(off_shape))
+    h_cap = max(2, int(diis_history))
+    use_diis = int(diis_history) >= 2
+
+    def _pack(a_on: Array, a_off: Array) -> Array:
+        return jnp.concatenate([a_on.reshape(-1), a_off.reshape(-1)], axis=0)
+
+    def _unpack(vec: Array) -> tuple[Array, Array]:
+        return vec[:n_on_flat].reshape(on_shape), vec[n_on_flat:].reshape(off_shape)
+
+    def _eval_fock(rn: Array, rf: Array) -> tuple[Array, Array, Array]:
+        if phi_blocks is not None and vloc_r is not None and e_ii_ev is not None:
+            return _fock_from_rho_cached_phi_core(
+                dctx,
+                phi_blocks,
+                vloc_r,
+                rho_core_r,
+                dctx.g_cart_masked,
+                dctx.coulomb_kernel,
+                dctx.lattice_angstrom,
+                rn,
+                rf,
+                h1_on,
+                h1_off,
+                e_ii_ev,
+                xc_functional,
+            )
+        return _jit_fock_from_rho(dctx, rn, rf, coords, h1_on, h1_off, xc_functional)
+
+    h_hist0 = jnp.zeros((h_cap, n_tot_vec), dtype=jnp.float64)
+    r_hist0 = jnp.zeros((h_cap, n_tot_vec), dtype=jnp.float64)
+
+    def _cond(state):
+        it, is_conv, *_ = state
+        return (it < max_iter_j) & (~is_conv)
+
+    def _body(state):
+        it, _conv, h_on, h_off, _r_on, _r_off, _e_tot, _mu, _max_r, h_hist, r_hist, cnt = state
+        r_on_out, r_off_out, mu_j = _solve_rho_from_precomputed_chol_jax(
+            dctx, h_on, h_off, chol_inv_sk, smearing_ev, smearing_type
+        )
+        e_new, h_on_new, h_off_new = _eval_fock(r_on_out, r_off_out)
+        v_in = _pack(h_on, h_off)
+        v_out = _pack(h_on_new, h_off_new)
+        max_r_new = jnp.max(jnp.abs(v_out - v_in))
+        is_conv = max_r_new < tol_fock_j
+
+        v_next, h_hist_n, r_hist_n, cnt_n = _gpu_diis_update(
+            v_in, v_out, h_hist, r_hist, cnt, mix_beta_j, use_diis=use_diis
+        )
+        h_on_mix, h_off_mix = _unpack(v_next)
+        h_on_next = jnp.where(is_conv, h_on_new, h_on_mix)
+        h_off_next = jnp.where(is_conv, h_off_new, h_off_mix)
+        return (
+            it + 1,
+            is_conv,
+            h_on_next,
+            h_off_next,
+            r_on_out,
+            r_off_out,
+            e_new,
+            mu_j,
+            max_r_new,
+            h_hist_n,
+            r_hist_n,
+            cnt_n,
+        )
+
+    init_state = (
+        jnp.int32(0),
+        jnp.bool_(False),
+        h_on0,
+        h_off0,
+        r_on0,
+        r_off0,
+        e0,
+        jnp.float64(0.0),
+        jnp.float64(jnp.inf),
+        h_hist0,
+        r_hist0,
+        jnp.int32(0),
+    )
+    final_state = jax.lax.while_loop(_cond, _body, init_state)
+    it_f, conv_f, h_on_f, h_off_f, r_on_f, r_off_f, e_f, mu_f, max_r_f, *_ = final_state
+    return it_f, conv_f, h_on_f, h_off_f, r_on_f, r_off_f, e_f, mu_f, max_r_f
+
+
 def run_differentiable_scf(
     dctx: DifferentiableKSContext,
     basis_map: Mapping[int, NumericalOrbitalBasis],
@@ -2475,6 +2627,7 @@ def run_differentiable_scf(
     mix_beta: float = 0.35,
     diis_history: int = 6,
     tol_fock_ev: float = 1.0e-5,
+    device_loop: bool = True,
 ) -> SCFResult:
     """Pulay-DIIS SCF reusing single-compiled top-level PyTree XLA kernels across any geometry."""
     sm_type = normalize_smearing_type(smearing_type)
@@ -2490,29 +2643,83 @@ def run_differentiable_scf(
         d_orb: int
         n_real_atoms: int
         atomic_numbers_tuple: tuple[int, ...]
+        n_electrons: float
 
     rho_on, rho_off = build_label_free_atomic_density(
-        _Stub(s_on, s_off, dctx.d_orb, dctx.n_real_atoms, dctx.atomic_numbers_tuple),  # type: ignore[arg-type]
+        _Stub(
+            s_on,
+            s_off,
+            dctx.d_orb,
+            dctx.n_real_atoms,
+            dctx.atomic_numbers_tuple,
+            dctx.n_electrons,
+        ),  # type: ignore[arg-type]
         basis_map,
         upf_map,
     )
 
     use_cached_phi = _can_cache_phi_blocks(dctx)
+    e_ii_j = compute_ewald_ion_energy_jax(dctx.ewald_ctx, coords, dctx.lattice_angstrom)
     if use_cached_phi:
-        phi_blocks = _precompute_block_phi_jax(dctx, coords, dctx.lattice_angstrom)
+        phi_blocks: Array | None = _precompute_block_phi_jax(dctx, coords, dctx.lattice_angstrom)
         vloc_r, rho_core_r = _eval_vloc_and_nlcc_jax(dctx, coords, dctx.lattice_angstrom)
-        e_ii_j = compute_ewald_ion_energy_jax(dctx.ewald_ctx, coords, dctx.lattice_angstrom)
 
         def _eval_fock(rn: Array, rf: Array) -> tuple[Array, Array, Array]:
+            assert phi_blocks is not None
             return _jit_fock_from_rho_cached_phi(
                 dctx, phi_blocks, vloc_r, rho_core_r, rn, rf, h1_on, h1_off, e_ii_j, xc_functional
             )
     else:
+        phi_blocks = None
+        vloc_r = None
+        rho_core_r = None
 
         def _eval_fock(rn: Array, rf: Array) -> tuple[Array, Array, Array]:
             return _jit_fock_from_rho(dctx, rn, rf, coords, h1_on, h1_off, xc_functional)
 
     e_tot, h_on, h_off = _eval_fock(rho_on, rho_off)
+    if device_loop:
+        chol_inv_sk = _compute_chol_inv_sk_jax(dctx, s_on, s_off)
+        it_f, conv_f, h_on_f, h_off_f, r_on_f, r_off_f, e_f, mu_f, max_r_f = (
+            _run_dctx_scf_while_loop(
+                dctx,
+                chol_inv_sk,
+                coords,
+                h1_on,
+                h1_off,
+                h_on,
+                h_off,
+                rho_on,
+                rho_off,
+                e_tot,
+                phi_blocks,
+                vloc_r,
+                rho_core_r,
+                e_ii_j,
+                jnp.int32(max_iter),
+                jnp.float64(mix_beta),
+                jnp.float64(tol_fock_ev),
+                xc_functional=xc_functional,
+                smearing_ev=float(smearing_ev),
+                smearing_type=sm_type,
+                diis_history=int(diis_history),
+            )
+        )
+        e_ew_f = float(e_ii_j)
+        return SCFResult(
+            converged=bool(conv_f),
+            iterations=int(it_f),
+            total_energy_ev=float(e_f),
+            electronic_energy_ev=float(e_f) - e_ew_f,
+            ewald_energy_ev=e_ew_f,
+            fermi_energy_ev=float(mu_f),
+            max_fock_residual_ev=float(max_r_f),
+            h_onsite_ev=np.asarray(h_on_f),
+            h_offsite_ev=np.asarray(h_off_f),
+            rho_onsite=np.asarray(r_on_f),
+            rho_offsite=np.asarray(r_off_f),
+        )
+
     h_hist: list[np.ndarray] = []
     res_hist: list[np.ndarray] = []
     converged = False
@@ -2757,12 +2964,14 @@ def _can_cache_phi_blocks(
     return (n_blk * m_pad * d_orb * n_pts * 8) <= limit_bytes
 
 
-@eqx.filter_jit
-def _jit_fock_from_rho_cached_phi(
+def _fock_from_rho_cached_phi_core(
     dctx: DifferentiableKSContext,
     phi_blocks: Array,
     vloc_r: Array,
     rho_core_r: Array | None,
+    g_cart_masked: Array,
+    coulomb_kernel: Array,
+    lattice_angstrom: Array,
     r_on: Array,
     r_off: Array,
     h1_on: Array,
@@ -2770,8 +2979,8 @@ def _jit_fock_from_rho_cached_phi(
     e_ii_ev: Array,
     xc_functional: XCFunctionalName = "PBE",
 ) -> tuple[Array, Array, Array]:
-    """Fast analytic Fock build reusing cached `phi_blocks` and static `(vloc_r, rho_core_r)`."""
-    lat_bohr = dctx.lattice_angstrom / BOHR_TO_ANGSTROM
+    """Analytic Fock build reusing cached `phi_blocks` at arbitrary `(lattice_angstrom, g_cart_masked)`."""
+    lat_bohr = lattice_angstrom / BOHR_TO_ANGSTROM
     omega = jnp.abs(jnp.linalg.det(lat_bohr))
     n1, n2, n3 = dctx.grid_shape
     dv = omega / float(n1 * n2 * n3)
@@ -2781,8 +2990,8 @@ def _jit_fock_from_rho_cached_phi(
     def _e_hxc(n_arr: Array) -> Array:
         eh, exc = ks_hartree_and_xc_ev(
             n_arr,
-            dctx.g_cart_masked,
-            dctx.coulomb_kernel,
+            g_cart_masked,
+            coulomb_kernel,
             omega,
             dv,
             xc_functional,
@@ -2805,6 +3014,37 @@ def _jit_fock_from_rho_cached_phi(
     hon = 0.5 * (hon + jnp.swapaxes(hon, -1, -2))
     hoff = 0.5 * (hoff + jnp.swapaxes(hoff[dctx.graph.conj_edge_index], -1, -2))
     return e_tot, hon, hoff
+
+
+@eqx.filter_jit
+def _jit_fock_from_rho_cached_phi(
+    dctx: DifferentiableKSContext,
+    phi_blocks: Array,
+    vloc_r: Array,
+    rho_core_r: Array | None,
+    r_on: Array,
+    r_off: Array,
+    h1_on: Array,
+    h1_off: Array,
+    e_ii_ev: Array,
+    xc_functional: XCFunctionalName = "PBE",
+) -> tuple[Array, Array, Array]:
+    """Fast analytic Fock build reusing cached `phi_blocks` and static `(vloc_r, rho_core_r)`."""
+    return _fock_from_rho_cached_phi_core(
+        dctx,
+        phi_blocks,
+        vloc_r,
+        rho_core_r,
+        dctx.g_cart_masked,
+        dctx.coulomb_kernel,
+        dctx.lattice_angstrom,
+        r_on,
+        r_off,
+        h1_on,
+        h1_off,
+        e_ii_ev,
+        xc_functional,
+    )
 
 
 class _LinearizedDFPTCache(eqx.Module):
